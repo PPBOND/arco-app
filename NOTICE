@@ -15,10 +15,11 @@ Moly Kit (https://github.com/moly-ai/moly-ai)
     app/src/kit/chat_line.rs            from moly-kit/src/widgets/chat_line.rs
     app/src/kit/messages.rs             from moly-kit/src/widgets/messages.rs
     app/src/kit/prompt_input.rs         from moly-kit/src/widgets/prompt_input.rs
-  Unmodified resources: app/resources/kit/copy.svg, send.svg, stop.svg and jump_to_bottom.svg
-  from moly-kit/resources.
-  Changes: the widgets render Arco timeline items instead of AITK chat messages. They never send
-  model requests, run tools, read phone files or use AITK, MCP, speech or realtime features.
+  Unmodified resources: app/resources/kit/copy.svg and jump_to_bottom.svg from
+  moly-kit/resources.
+  Changes: the widgets render Arco timeline items instead of AITK chat messages, restyled after
+  Kettu's phone app. They never send model requests, run tools, read phone files or use AITK,
+  MCP, speech or realtime features.
 
 Makepad (https://github.com/makepad/makepad, fork https://github.com/wyeworks/makepad)
   Revision 1aa19396cc42763865deecbe8b5de2b5ddabc67a, used as a Cargo dependency.

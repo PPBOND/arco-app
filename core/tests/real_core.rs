@@ -26,7 +26,7 @@ use std::{
 use arco_mobile_core::{
     hosts::{HostBook, HostRecord, MemorySecrets, SecretStore},
     http,
-    net::{self, Connection, Endpoint, NetEvent},
+    net::{self, Connection, Endpoint, NetEvent, Route},
     pairing::{self, HostOrigin, PairFailure, PairRequest},
     proto::{ItemKind, RequestResolution, StopReason},
     random,
@@ -213,14 +213,13 @@ impl Phone {
     fn connect(endpoint: Endpoint, credential: &str) -> Self {
         let device = pairing::device_id(credential).unwrap().to_owned();
         let (sink, events) = mpsc::channel();
-        let connection = Connection::start(
+        let route = Route::Direct {
             endpoint,
-            credential.to_owned(),
-            "arco-mobile-test".into(),
-            move |event| {
-                let _ = sink.send(event);
-            },
-        )
+            session: credential.to_owned(),
+        };
+        let connection = Connection::start(route, "arco-mobile-test".into(), move |event| {
+            let _ = sink.send(event);
+        })
         .unwrap();
         Self {
             session: Session::new(&device),
@@ -392,6 +391,7 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
     let record = HostRecord {
         id: random::hex(8),
         origin: link.origin.clone(),
+        relay: None,
         label: "fixture".into(),
         device_name: "Test phone".into(),
         device_id: pairing::device_id(&credential).unwrap().to_owned(),

@@ -4,13 +4,16 @@ use std::{collections::BTreeMap, fs, path::PathBuf, sync::mpsc, time::Instant};
 
 use arco_mobile_core::{
     drafts::DraftStore,
-    hosts::{HostBook, HostRecord, SecretStore},
-    net::{self, Connection, Endpoint, NetEvent},
+    hosts::{HostBook, HostRecord, RelayHost, SecretStore},
+    i18n,
+    net::{self, Connection, Endpoint, NetEvent, RelayRoute, Route},
     now_ms,
     pairing::{self, HostOrigin, PairFailure, PairRequest},
     proto::{RequestBody, RequestResolution, rpc::AuthSession},
     random,
+    relay::{self, RelayPairFailure, RelaySecret},
     session::{Link, NoticeKind, Refusal, Session},
+    tr, trf,
 };
 use makepad_widgets::*;
 
@@ -20,12 +23,29 @@ use crate::{
     scan::Scanner,
     screens::sheet,
     state::{Active, AppAction, AppState, Confirm, PairForm, Picker, QuestionsDraft, Screen},
+    style,
 };
 
-const SCAN_AIM: &str =
-    "Point the camera at the QR code in the desktop app's remote access settings.";
-const SCAN_ASK: &str = "Allow camera access to scan the code. If no prompt appears, turn the camera on for Arco Mobile in the system settings, or type the link instead.";
-const SCAN_DENIED: &str = "Camera access is off for Arco Mobile. Turn it on in the system settings, or type the link instead.";
+fn scan_aim() -> &'static str {
+    tr!(
+        "把摄像头对准电脑上「远程访问」里显示的二维码。",
+        "Point the camera at the QR code in the desktop app's remote access settings."
+    )
+}
+
+fn scan_ask() -> &'static str {
+    tr!(
+        "扫码需要摄像头权限。如果没有弹出授权提示，请在系统设置里为 Arco Mobile 打开摄像头，或改为粘贴邀请。",
+        "Allow camera access to scan the code. If no prompt appears, turn the camera on for Arco Mobile in the system settings, or paste the invitation instead."
+    )
+}
+
+fn scan_denied() -> &'static str {
+    tr!(
+        "Arco Mobile 的摄像头权限已关闭。请在系统设置里打开，或改为粘贴邀请。",
+        "Camera access is off for Arco Mobile. Turn it on in the system settings, or paste the invitation instead."
+    )
+}
 
 /// Network events redraw the screen at most this often. A streamed reply lays its Markdown out
 /// again on every draw, so the cap bounds that work; input from the user still redraws at once.
@@ -61,29 +81,32 @@ live_design! {
                     shell = <View> {
                         width: Fill, height: Fill
                         flow: Down
+                        // Like Kettu: a round back button, the title and its context centred, and
+                        // at most one action on the right.
                         header = <View> {
                             width: Fill, height: Fit
-                            padding: {left: 6, right: 12, top: 8, bottom: 8}
-                            spacing: 6
+                            padding: {left: 12, right: 12, top: 10, bottom: 8}
+                            spacing: 8
                             align: {y: 0.5}
-                            show_bg: true
-                            draw_bg: { color: (ARCO_SURFACE) }
                             back = <IconButton> {
                                 draw_icon: { svg_file: dep("crate://self/resources/icons/back.svg") }
-                            }
-                            logo = <Image> {
-                                width: 30, height: 30
-                                margin: {left: 6}
-                                source: dep("crate://self/resources/arco.png")
                             }
                             <View> {
                                 width: Fill, height: Fit
                                 flow: Down, spacing: 2
-                                padding: {left: 4}
-                                title = <TitleText> { width: Fill, draw_text: { wrap: Ellipsis } }
-                                subtitle = <MutedText> { width: Fill, draw_text: { wrap: Ellipsis } }
+                                title = <TitleText> {
+                                    width: Fill
+                                    align: {x: 0.5}
+                                    draw_text: { wrap: Ellipsis }
+                                }
+                                subtitle = <MutedText> {
+                                    width: Fill
+                                    align: {x: 0.5}
+                                    draw_text: { wrap: Ellipsis, text_style: { font_size: 9.0 } }
+                                }
                             }
-                            action = <QuietButton> { text: "Disconnect" }
+                            action = <ChipButton> {}
+                            balance = <View> { width: 40, height: 40 }
                         }
                         screens = <View> {
                             width: Fill, height: Fill
@@ -106,13 +129,13 @@ live_design! {
                         padding: {left: 16, right: 16, bottom: 110}
                         card = <RoundedView> {
                             width: Fill, height: Fit
-                            padding: 12
+                            padding: {left: 16, right: 16, top: 13, bottom: 13}
                             cursor: Hand
-                            draw_bg: { color: #101828E6, border_radius: 8.0 }
+                            draw_bg: { color: #1C1C1AEE, border_radius: 7.0 }
                             text = <Label> {
                                 width: Fill
                                 padding: 0
-                                draw_text: { wrap: Word, color: #FFFFFF, text_style: <THEME_FONT_REGULAR> { font_size: 10.5 } }
+                                draw_text: { wrap: Word, color: #FFFFFF, text_style: <THEME_FONT_REGULAR> { font_size: 10.0, line_spacing: 1.35 } }
                             }
                         }
                     }
@@ -123,20 +146,21 @@ live_design! {
                         <View> {
                             width: Fill, height: Fill
                             show_bg: true
-                            draw_bg: { color: #10182880 }
+                            draw_bg: { color: #1C1C1A66 }
                         }
                         <View> {
                             width: Fill, height: Fill
                             align: {x: 0.5, y: 0.5}
-                            padding: 24
+                            padding: 22
                             <Card> {
+                                padding: 20, spacing: 16
+                                draw_bg: { border_radius: 10.0 }
                                 text = <ArcoText> { width: Fill }
                                 <View> {
                                     width: Fill, height: Fit
-                                    spacing: 8
-                                    align: {x: 1.0}
-                                    cancel = <QuietButton> { height: 40, text: "Cancel" }
-                                    confirm = <DangerButton> { text: "Continue" }
+                                    spacing: 10
+                                    cancel = <QuietButton> { width: Fill, height: 46 }
+                                    confirm = <DangerButton> { width: Fill, height: 46 }
                                 }
                             }
                         }
@@ -162,6 +186,18 @@ enum Inbound {
         /// The pairing screen generation that asked, see [`AppState::pair_generation`].
         generation: u64,
         result: Result<AuthSession, PairFailure>,
+    },
+    /// A relay pairing has its encrypted channel: both screens show these code groups now.
+    RelayCode {
+        host_id: String,
+        generation: u64,
+        code: String,
+    },
+    /// The computer answered a relay pairing, or the pairing ended without an answer.
+    RelayPaired {
+        host_id: String,
+        generation: u64,
+        result: Result<String, RelayPairFailure>,
     },
 }
 
@@ -246,13 +282,21 @@ impl AppMain for App {
 
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
+        // Chinese unless the phone prefers another language, like the Kotlin and Swift apps.
+        let english = platform::preferred_language().is_some_and(|tag| i18n::tag_is_english(&tag));
+        i18n::set_english(english);
         let data_dir = data_dir(cx);
         let _ = fs::create_dir_all(&data_dir);
         let book = match HostBook::open(&data_dir) {
             Ok(book) => book,
             Err(error) => {
-                self.state
-                    .toast(format!("Could not read the saved hosts: {error}"), true);
+                self.state.toast(
+                    trf!(
+                        "无法读取已保存的电脑：{error}",
+                        "Could not read the saved hosts: {error}"
+                    ),
+                    true,
+                );
                 HostBook::open(&data_dir.join("recovered")).expect("a new host list opens")
             }
         };
@@ -295,6 +339,8 @@ impl MatchEvent for App {
         let active_id = self.state.active.as_ref().map(|active| active.record.id.clone());
         let mut events = Vec::new();
         let mut paired = Vec::new();
+        let mut relay_codes = Vec::new();
+        let mut relay_paired = Vec::new();
         while let Ok(message) = runtime.inbox.try_recv() {
             match message {
                 Inbound::Net {
@@ -312,6 +358,16 @@ impl MatchEvent for App {
                     generation,
                     result,
                 } => paired.push((origin, device_name, generation, result)),
+                Inbound::RelayCode {
+                    host_id,
+                    generation,
+                    code,
+                } => relay_codes.push((host_id, generation, code)),
+                Inbound::RelayPaired {
+                    host_id,
+                    generation,
+                    result,
+                } => relay_paired.push((host_id, generation, result)),
             }
         }
         if !events.is_empty()
@@ -322,6 +378,15 @@ impl MatchEvent for App {
         }
         for (origin, device_name, generation, result) in paired {
             self.on_paired(cx, origin, device_name, generation, result);
+        }
+        for (_, generation, code) in relay_codes {
+            if generation == self.state.pair_generation && self.state.screen == Screen::Pair {
+                self.state.pair.code_groups = Some(code);
+                self.state.revision += 1;
+            }
+        }
+        for (host_id, generation, result) in relay_paired {
+            self.on_relay_paired(cx, &host_id, generation, result);
         }
         self.collect_platform(cx);
         self.settle(cx);
@@ -398,6 +463,11 @@ impl MatchEvent for App {
         if let Some(session) = self.state.session_mut() {
             session.set_visible(false);
         }
+        // An invitation is a secret until it expires: never leave it on screen in the
+        // background, where the app switcher can show it.
+        if self.state.pair.is_relay() && !self.state.pair.busy {
+            self.state.pair.link.clear();
+        }
         // The system takes the camera from a background app; the scan restarts on return.
         self.scanner.stop(cx);
         self.refresh(cx);
@@ -469,6 +539,11 @@ impl App {
                     ..Default::default()
                 };
                 self.state.show(Screen::Pair);
+            }
+            AppAction::ScanNewHost => {
+                // The pairing form sits under the camera, so a scan lands on it.
+                self.dispatch(cx, AppAction::AddHost);
+                self.dispatch(cx, AppAction::ScanPairing);
             }
             AppAction::SubmitPairing => self.submit_pairing(),
             AppAction::ScanPairing => {
@@ -557,7 +632,7 @@ impl App {
                 if !text.is_empty() {
                     cx.copy_to_clipboard(&text);
                 }
-                self.state.toast("Copied", false);
+                self.state.toast(tr!("已复制", "Copied"), false);
             }
             AppAction::Respond {
                 request_id,
@@ -694,6 +769,11 @@ impl App {
             // An answer still on its way belongs to a form the user left.
             self.state.pair_generation += 1;
             self.state.pair.busy = false;
+            self.state.pair.relaying = false;
+            self.state.pair.code_groups = None;
+            if self.state.pair.is_relay() {
+                self.state.pair.link.clear();
+            }
         }
         if leaving == Screen::Scan {
             self.end_scan(cx);
@@ -882,22 +962,37 @@ impl App {
         let credential = match runtime.secrets.load(&record.id) {
             Ok(Some(credential)) => credential,
             Ok(None) => {
-                self.state.pair = PairForm {
-                    link: record.origin.to_string(),
-                    device_name: record.device_name.clone(),
-                    ..Default::default()
-                };
+                if record.relay.is_none() {
+                    self.state.pair = PairForm {
+                        link: record.origin.to_string(),
+                        device_name: record.device_name.clone(),
+                        ..Default::default()
+                    };
+                }
                 self.state.toast(
-                    "This phone has no valid pairing for that host. Remove it and pair again.",
+                    tr!(
+                        "这台手机没有与这台电脑的有效配对，请移除后重新配对。",
+                        "This phone has no valid pairing for that host. Remove it and pair again."
+                    ),
                     true,
                 );
                 return;
             }
             Err(error) => {
                 self.state.toast(
-                    format!("Could not read the saved credential: {error}"),
+                    trf!(
+                        "无法读取保存的凭据：{error}",
+                        "Could not read the saved credential: {error}"
+                    ),
                     true,
                 );
+                return;
+            }
+        };
+        let route = match route_for(&record, credential) {
+            Ok(route) => route,
+            Err(error) => {
+                self.state.toast(error, true);
                 return;
             }
         };
@@ -906,8 +1001,7 @@ impl App {
         let sender = runtime.sender.clone();
         let tagged = record.id.clone();
         let connection = Connection::start(
-            Endpoint::new(record.origin.clone()),
-            credential,
+            route,
             format!("arco-mobile/{}", env!("CARGO_PKG_VERSION")),
             move |event| {
                 let _ = sender.send(Inbound::Net {
@@ -921,8 +1015,13 @@ impl App {
         let connection = match connection {
             Ok(connection) => connection,
             Err(error) => {
-                self.state
-                    .toast(format!("Could not start the connection: {error}"), true);
+                self.state.toast(
+                    trf!(
+                        "无法建立连接：{error}",
+                        "Could not start the connection: {error}"
+                    ),
+                    true,
+                );
                 return;
             }
         };
@@ -963,8 +1062,11 @@ impl App {
     }
 
     fn remove_host(&mut self, host_id: &str) {
+        // A relay pairing the computer never confirmed has no device to revoke there.
         let ready_here = self.state.active.as_ref().is_some_and(|active| {
-            active.record.id == host_id && active.session.link() == &Link::Ready
+            active.record.id == host_id
+                && active.session.link() == &Link::Ready
+                && !active.session.device_id().is_empty()
         });
         if ready_here {
             // The host forgets the device first; the local copy goes once it confirms.
@@ -982,7 +1084,10 @@ impl App {
         }
         match self.forget_host(host_id) {
             Ok(()) => self.state.toast(
-                "Removed from this phone. The host still lists the device until you revoke it there under Remote access.",
+                tr!(
+                    "已从这台手机移除。在电脑的「远程访问」里撤销之前，电脑仍会列出这台设备。",
+                    "Removed from this phone. The host still lists the device until you revoke it there under Remote access."
+                ),
                 false,
             ),
             Err(error) => self.state.toast(error, true),
@@ -998,7 +1103,8 @@ impl App {
         let removed = runtime.book.remove(host_id, runtime.secrets.as_ref());
         self.state.hosts = runtime.book.hosts().to_vec();
         if let Err(error) = removed {
-            return Err(format!(
+            return Err(trf!(
+                "没能从这台手机移除这台电脑：{error}。请重试。",
                 "Could not remove the host from this phone: {error}. Try again."
             ));
         }
@@ -1006,11 +1112,18 @@ impl App {
         DraftStore::new(&runtime.data_dir, host_id)
             .remove()
             .map_err(|error| {
-                format!("The host was removed, but its saved drafts could not be deleted: {error}")
+                trf!(
+                    "电脑已移除，但它保存的草稿没能删除：{error}",
+                    "The host was removed, but its saved drafts could not be deleted: {error}"
+                )
             })
     }
 
     fn submit_pairing(&mut self) {
+        if self.state.pair.is_relay() {
+            self.submit_relay_pairing();
+            return;
+        }
         let Some(runtime) = self.runtime.as_ref() else {
             return;
         };
@@ -1027,7 +1140,13 @@ impl App {
             }
         };
         if link.origin.is_insecure() && !form.trusts(&link.origin) {
-            form.error = Some("Confirm that you trust this network first.".into());
+            form.error = Some(
+                tr!(
+                    "请先确认你信任这个网络。",
+                    "Confirm that you trust this network first."
+                )
+                .into(),
+            );
             return;
         }
         let code = match pairing::normalize_code(&form.code) {
@@ -1044,8 +1163,18 @@ impl App {
                 return;
             }
         };
-        if runtime.book.find_origin(&link.origin).is_some() {
-            form.error = Some("This host is already paired. Remove it first to pair again.".into());
+        let probe = HostRecord {
+            id: String::new(),
+            origin: link.origin.clone(),
+            relay: None,
+            label: String::new(),
+            device_name: String::new(),
+            device_id: String::new(),
+            paired_at: 0,
+            last_connected_at: None,
+        };
+        if runtime.book.find_same(&probe).is_some() {
+            form.error = Some(already_paired().into());
             return;
         }
         let attempt = format!("{}|{code}|{device_name}", link.origin);
@@ -1112,6 +1241,7 @@ impl App {
             id: random::hex(8),
             label: origin.host().to_owned(),
             origin,
+            relay: None,
             device_name,
             device_id,
             paired_at: now_ms(),
@@ -1122,7 +1252,8 @@ impl App {
                 .book
                 .add(record.clone(), &session.session, runtime.secrets.as_ref())
         {
-            let text = format!(
+            let text = trf!(
+                "电脑已与这台手机配对，但保存配对失败：{error}。请在电脑上撤销这台设备。",
                 "The host paired this phone, but saving the pairing failed: {error}. Revoke the device on the host."
             );
             if current {
@@ -1141,9 +1272,172 @@ impl App {
             self.connect(&record.id);
         } else {
             self.state.toast(
-                format!(
+                trf!(
+                    "已与 {} 配对，可在电脑列表中找到。",
                     "Paired with {}. It is in the list of hosts.",
                     record.origin
+                ),
+                false,
+            );
+        }
+    }
+
+    /// Pairs through a relay: saves the new device key first, so a lost answer can be completed
+    /// by the next connection, then runs the handshake off the UI thread.
+    fn submit_relay_pairing(&mut self) {
+        let Some(runtime) = self.runtime.as_mut() else {
+            return;
+        };
+        let generation = self.state.pair_generation;
+        let form = &mut self.state.pair;
+        if form.busy {
+            return;
+        }
+        let invitation = match relay::parse_invitation(&form.link) {
+            Ok(invitation) => invitation,
+            Err(error) => {
+                form.error = Some(error.to_string());
+                return;
+            }
+        };
+        let target = invitation.target();
+        let Ok(origin) = HostOrigin::parse(&target.origin) else {
+            form.error = Some(relay::InvalidInvitation.to_string());
+            return;
+        };
+        let record = HostRecord {
+            id: random::hex(8),
+            // Replaced by the computer's host name on the first connection.
+            label: tr!("新电脑", "New computer").to_owned(),
+            origin,
+            relay: Some(RelayHost {
+                host_key: target.host_key.clone(),
+            }),
+            device_name: String::new(),
+            device_id: String::new(),
+            paired_at: now_ms(),
+            last_connected_at: None,
+        };
+        if runtime.book.find_same(&record).is_some() {
+            form.error = Some(already_paired().into());
+            return;
+        }
+        let secret = match RelaySecret::generate(&target.route) {
+            Ok(secret) => secret,
+            Err(error) => {
+                form.error = Some(trf!(
+                    "无法生成设备密钥：{error}",
+                    "Could not create the device key: {error}"
+                ));
+                return;
+            }
+        };
+        // Nothing is sent before the key and the record are stored.
+        if let Err(error) =
+            runtime
+                .book
+                .add(record.clone(), &secret.encode(), runtime.secrets.as_ref())
+        {
+            form.error = Some(trf!(
+                "无法保存配对：{error}",
+                "Could not save the pairing: {error}"
+            ));
+            return;
+        }
+        self.state.hosts = runtime.book.hosts().to_vec();
+        // The invitation is single-use and secret: it leaves the form now.
+        form.link.clear();
+        form.busy = true;
+        form.relaying = true;
+        form.error = None;
+        form.code_groups = None;
+        let sender = runtime.sender.clone();
+        let host_id = record.id;
+        std::thread::spawn(move || {
+            let code_sender = sender.clone();
+            let code_host = host_id.clone();
+            let result = relay::pair(invitation, &secret.key, move |code| {
+                let _ = code_sender.send(Inbound::RelayCode {
+                    host_id: code_host,
+                    generation,
+                    code,
+                });
+                SignalToUI::set_ui_signal();
+            });
+            let _ = sender.send(Inbound::RelayPaired {
+                host_id,
+                generation,
+                result,
+            });
+            SignalToUI::set_ui_signal();
+        });
+    }
+
+    /// The computer's answer to a relay pairing. An approval is always recorded; only the form
+    /// that asked, still on screen, connects to it.
+    fn on_relay_paired(
+        &mut self,
+        cx: &mut Cx,
+        host_id: &str,
+        generation: u64,
+        result: Result<String, RelayPairFailure>,
+    ) {
+        let current =
+            generation == self.state.pair_generation && self.state.screen == Screen::Pair;
+        if current {
+            self.state.pair.busy = false;
+            self.state.pair.relaying = false;
+            self.state.pair.code_groups = None;
+        }
+        let Some(runtime) = self.runtime.as_mut() else {
+            return;
+        };
+        let device_id = match result {
+            Ok(device_id) => device_id,
+            Err(failure) => {
+                let mut text = failure.to_string();
+                if matches!(failure, RelayPairFailure::Unreachable(_)) {
+                    // Nothing reached the computer: no grant can exist, so the new key goes.
+                    let removed = runtime.book.remove(host_id, runtime.secrets.as_ref());
+                    self.state.hosts = runtime.book.hosts().to_vec();
+                    if let Err(error) = removed {
+                        text = trf!(
+                            "{text}（这条待确认记录没能删除：{error}）",
+                            "{text} (The waiting record could not be removed: {error})"
+                        );
+                    }
+                }
+                // Otherwise the record stays, marked as waiting: the computer may have approved.
+                if current {
+                    self.state.pair.error = Some(text);
+                } else {
+                    self.state.toast(text, true);
+                }
+                return;
+            }
+        };
+        let saved = runtime.book.update(host_id, |host| host.device_id = device_id);
+        self.state.hosts = runtime.book.hosts().to_vec();
+        if let Err(error) = saved {
+            self.state.toast(
+                trf!(
+                    "电脑已允许，但保存结果失败：{error}。点这台电脑即可完成连接。",
+                    "The computer allowed this phone, but saving that failed: {error}. Tap the computer to finish."
+                ),
+                true,
+            );
+        }
+        if current {
+            self.state.pair = PairForm {
+                device_name: default_device_name(cx),
+                ..Default::default()
+            };
+            self.connect(host_id);
+        } else {
+            self.state.toast(
+                tr!(
+                    "电脑已允许这台手机，可在电脑列表中连接。",
+                    "The computer allowed this phone. Connect from the list."
                 ),
                 false,
             );
@@ -1155,16 +1449,16 @@ impl App {
     /// Opens the camera for the pairing QR code, asking for access first when needed.
     fn begin_scan(&mut self, cx: &mut Cx) {
         self.scanner.prepare(cx);
-        self.state.scan_status = SCAN_AIM.into();
+        self.state.scan_status = scan_aim().into();
         match platform::camera_access() {
             CameraAccess::Granted => {
                 self.scanner.start(cx);
             }
             CameraAccess::Unknown => {
                 platform::request_camera();
-                self.state.scan_status = SCAN_ASK.into();
+                self.state.scan_status = scan_ask().into();
             }
-            CameraAccess::Denied => self.state.scan_status = SCAN_DENIED.into(),
+            CameraAccess::Denied => self.state.scan_status = scan_denied().into(),
         }
         cx.stop_timer(self.scan_timer);
         self.scan_timer = cx.start_interval(0.5);
@@ -1187,10 +1481,10 @@ impl App {
             return;
         }
         let status = match platform::camera_access() {
-            CameraAccess::Granted if self.scanner.start(cx) => SCAN_AIM,
-            CameraAccess::Granted => "Starting the camera…",
-            CameraAccess::Unknown => SCAN_ASK,
-            CameraAccess::Denied => SCAN_DENIED,
+            CameraAccess::Granted if self.scanner.start(cx) => scan_aim(),
+            CameraAccess::Granted => tr!("正在打开摄像头…", "Starting the camera…"),
+            CameraAccess::Unknown => scan_ask(),
+            CameraAccess::Denied => scan_denied(),
         };
         if self.state.scan_status != status {
             self.state.scan_status = status.into();
@@ -1209,8 +1503,13 @@ impl App {
             if self.state.screen == Screen::Scan {
                 self.back(cx);
             }
-            self.state
-                .toast("Code scanned. Check the address below, then pair.", false);
+            self.state.toast(
+                tr!(
+                    "已识别二维码。请核对下方地址，再开始配对。",
+                    "Code scanned. Check the address below, then pair."
+                ),
+                false,
+            );
         }
         if let Some(picked) = platform::take_picked() {
             self.on_picked(picked);
@@ -1308,7 +1607,8 @@ impl App {
         if let Err(error) = self.save_drafts(submitting) {
             if submitting {
                 if let Some(session) = self.state.session_mut() {
-                    session.withdraw_new_submits(&format!(
+                    session.withdraw_new_submits(&trf!(
+                        "这台手机没能先保存它（{error}）",
                         "this phone could not save it first ({error})"
                     ));
                 }
@@ -1353,6 +1653,13 @@ impl App {
         let revoked = active.session.is_revoked();
         let rejected = active.session.link() == &Link::Rejected;
         let hostname = active.session.info().map(|info| info.hostname.clone());
+        let on_relay = active.record.relay.is_some();
+        // A relay pairing whose answer was lost learns its device ID from the first connection
+        // the computer accepts.
+        let confirmed = (on_relay
+            && active.record.device_id.is_empty()
+            && !active.session.device_id().is_empty())
+        .then(|| active.session.device_id().to_owned());
         if let Some(notice) = notices
             .iter()
             .rev()
@@ -1370,11 +1677,17 @@ impl App {
             self.disconnect();
             match self.forget_host(&host_id) {
                 Ok(()) => self.state.toast(
-                    "The host revoked this device and it was removed here.",
+                    tr!(
+                        "电脑已撤销这台设备，这里也已移除。",
+                        "The host revoked this device and it was removed here."
+                    ),
                     false,
                 ),
                 Err(error) => self.state.toast(
-                    format!("The host revoked this device. {error}"),
+                    trf!(
+                        "电脑已撤销这台设备。{error}",
+                        "The host revoked this device. {error}"
+                    ),
                     true,
                 ),
             }
@@ -1385,12 +1698,14 @@ impl App {
         };
         if rejected {
             if !runtime.rejection_handled {
-                // The host answered 401: the stored credential is dead, so drop it.
                 runtime.rejection_handled = true;
                 runtime.connection = None;
-                if let Err(error) = runtime.secrets.delete(&host_id) {
+                // A direct session the host answered 401 for is dead, so drop it. A relay key
+                // stays: the user decides to retry or to remove the computer.
+                if !on_relay && let Err(error) = runtime.secrets.delete(&host_id) {
                     self.state.toast(
-                        format!(
+                        trf!(
+                            "电脑不再接受这台设备，而且保存的凭据没能删除：{error}。请移除这台电脑后重试。",
                             "The host no longer accepts this device, and its stored credential could not be deleted: {error}. Remove the host to try again."
                         ),
                         true,
@@ -1398,6 +1713,11 @@ impl App {
                 }
             }
             return;
+        }
+        if let Some(device_id) = confirmed {
+            let _ = runtime
+                .book
+                .update(&host_id, |host| host.device_id = device_id);
         }
         if let Some(hostname) = hostname
             && !runtime.labeled
@@ -1430,7 +1750,8 @@ impl App {
         } else {
             session.release_started(&started);
             self.state.toast(
-                format!(
+                trf!(
+                    "已开始“{}”，可在会话列表中打开。",
                     "Started \"{}\". Open it from the conversation list.",
                     started.summary.title
                 ),
@@ -1452,8 +1773,13 @@ impl App {
             && !sheet::request_pending(&self.state, &draft.request_id)
         {
             self.state.questions = None;
-            self.state
-                .toast("These questions were answered or withdrawn elsewhere.", false);
+            self.state.toast(
+                tr!(
+                    "这些问题已在别处回答或撤回。",
+                    "These questions were answered or withdrawn elsewhere."
+                ),
+                false,
+            );
         }
         if let Some(Picker::Request { request_id }) = &self.state.picker
             && !sheet::request_pending(&self.state, request_id)
@@ -1496,8 +1822,13 @@ impl App {
             && !runtime.save_reported
         {
             runtime.save_reported = true;
-            self.state
-                .toast(format!("Could not save drafts on this phone: {error}"), true);
+            self.state.toast(
+                trf!(
+                    "无法在这台手机上保存草稿：{error}",
+                    "Could not save drafts on this phone: {error}"
+                ),
+                true,
+            );
         }
     }
 
@@ -1518,15 +1849,25 @@ impl App {
             self.ui.widget(id).set_visible(cx, candidate == screen);
         }
         let (title, subtitle) = self.titles();
-        self.ui.label(ids!(header.title)).set_text(cx, &title);
-        self.ui.label(ids!(header.subtitle)).set_text(cx, &subtitle);
+        // The home screen draws its own top bar.
         self.ui
-            .button(ids!(header.back))
-            .set_visible(cx, !self.state.back.is_empty());
-        self.ui.button(ids!(header.action)).set_visible(
-            cx,
-            screen == Screen::Projects && self.state.active.is_some(),
-        );
+            .view(ids!(header))
+            .set_visible(cx, screen != Screen::Hosts);
+        style::set_label(cx, &self.ui.label(ids!(header.title)), &title);
+        style::set_label(cx, &self.ui.label(ids!(header.subtitle)), &subtitle);
+        self.ui
+            .label(ids!(header.subtitle))
+            .set_visible(cx, !subtitle.is_empty());
+        let back = !self.state.back.is_empty();
+        self.ui.button(ids!(header.back)).set_visible(cx, back);
+        let action = screen == Screen::Projects && self.state.active.is_some();
+        let button = self.ui.button(ids!(header.action));
+        button.set_visible(cx, action);
+        style::set_button(cx, &button, tr!("断开", "Disconnect"));
+        // Keeps the title centred when the right side has no action.
+        self.ui
+            .view(ids!(header.balance))
+            .set_visible(cx, back && !action);
 
         let toast = self.state.toast.clone();
         self.ui.view(ids!(toast)).set_visible(cx, toast.is_some());
@@ -1544,8 +1885,9 @@ impl App {
             .view(ids!(dialog))
             .set_visible(cx, confirm.is_some());
         if let Some((text, action)) = confirm {
-            self.ui.label(ids!(dialog.text)).set_text(cx, &text);
-            self.ui.button(ids!(dialog.confirm)).set_text(cx, action);
+            style::set_label(cx, &self.ui.label(ids!(dialog.text)), &text);
+            style::set_button(cx, &self.ui.button(ids!(dialog.confirm)), action);
+            style::set_button(cx, &self.ui.button(ids!(dialog.cancel)), tr!("取消", "Cancel"));
         }
     }
 
@@ -1561,92 +1903,211 @@ impl App {
 
     fn titles(&self) -> (String, String) {
         let session = self.state.session();
-        let link = session.map(|session| match session.link() {
-            Link::Ready => "Connected".to_owned(),
-            Link::Connecting { attempt: 0 } => "Connecting…".to_owned(),
-            Link::Connecting { .. } => "Reconnecting…".to_owned(),
-            Link::Offline { reason } => format!("Offline: {reason}"),
-            Link::Rejected => "This device was removed by the host. Pair again.".to_owned(),
-        });
+        let relay = self
+            .state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.record.relay.is_some());
+        let link = session.map(|session| link_text(session.link(), relay));
         let host = self
             .state
             .active
             .as_ref()
             .map_or_else(String::new, |active| active.record.label.clone());
         match self.state.screen {
-            Screen::Hosts => ("Arco".to_owned(), "Paired hosts".to_owned()),
-            Screen::Pair => ("Pair a host".to_owned(), String::new()),
-            Screen::Projects => (host, link.unwrap_or_default()),
+            Screen::Hosts => ("Arco".to_owned(), String::new()),
+            Screen::Pair => (tr!("添加电脑", "Add a computer").to_owned(), String::new()),
+            Screen::Projects => {
+                // The status row under the header tells the connection; the header names the way.
+                let route = self
+                    .state
+                    .active
+                    .as_ref()
+                    .map(|active| crate::screens::hosts::route_text(&active.record))
+                    .unwrap_or_default();
+                (host, route)
+            }
             Screen::Threads => {
                 let project = session
                     .and_then(|session| session.list.project.as_deref())
-                    .map_or("All conversations", |path| {
-                        path.rsplit(['/', '\\'])
-                            .find(|part| !part.is_empty())
-                            .unwrap_or(path)
-                    })
-                    .to_owned();
-                (project, link.unwrap_or_default())
+                    .map_or_else(
+                        || tr!("全部会话", "All conversations").to_owned(),
+                        |path| project_name(path).to_owned(),
+                    );
+                let subtitle = match link {
+                    Some(link) if !self.state.is_ready() => link,
+                    _ => host,
+                };
+                (project, subtitle)
             }
             Screen::Chat => {
                 let summary = session
                     .and_then(|session| session.thread.as_ref())
                     .and_then(|thread| thread.summary.as_ref());
-                let title = summary.map_or("Conversation", |summary| summary.title.as_str());
-                let agent = summary.map_or_else(String::new, |summary| {
-                    format!("{} · {}", summary.agent_id, status_text(summary.status))
+                let title = summary
+                    .map(|summary| summary.title.trim())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(tr!("会话", "Conversation"))
+                    .to_owned();
+                let context = summary.map_or_else(String::new, |summary| {
+                    let project = summary.cwd.as_deref().map(project_name);
+                    [Some(host.as_str()), project, Some(summary.agent_id.as_str())]
+                        .into_iter()
+                        .flatten()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
                 });
                 let subtitle = match link {
-                    Some(link) if link != "Connected" => link,
-                    _ => agent,
+                    Some(link) if !self.state.is_ready() => link,
+                    _ => context,
                 };
-                (title.to_owned(), subtitle)
+                (title, subtitle)
             }
-            Screen::NewThread => ("New conversation".to_owned(), link.unwrap_or_default()),
+            Screen::NewThread => {
+                let project = session
+                    .and_then(|session| session.new_thread.cwd.as_deref())
+                    .map(project_name)
+                    .unwrap_or_default();
+                let subtitle = match link {
+                    Some(link) if !self.state.is_ready() => link,
+                    _ => [host.as_str(), project]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                };
+                (tr!("新会话", "New conversation").to_owned(), subtitle)
+            }
             Screen::Files => {
                 let cwd = session
                     .and_then(|session| session.files.cwd.clone())
                     .unwrap_or_default();
-                ("Files".to_owned(), cwd)
+                let dir = session.map_or_else(String::new, |session| session.files.dir.clone());
+                let title = if self.state.attach_to.is_some() {
+                    tr!("附加文件", "Attach a file")
+                } else {
+                    tr!("文件与改动", "Files and changes")
+                };
+                let place = if dir.is_empty() {
+                    project_name(&cwd).to_owned()
+                } else {
+                    format!("{} / {dir}", project_name(&cwd))
+                };
+                (title.to_owned(), place)
             }
             Screen::Preview => {
                 let path = session
                     .and_then(|session| session.files.preview.as_ref())
                     .map_or_else(String::new, |preview| preview.path.clone());
-                (path, "Read-only".to_owned())
+                let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                (name, tr!("只读预览", "Read-only").to_owned())
             }
-            Screen::Scan => ("Scan the pairing code".to_owned(), String::new()),
+            Screen::Scan => (tr!("扫描二维码", "Scan the QR code").to_owned(), String::new()),
         }
     }
 }
 
-fn status_text(status: arco_mobile_core::proto::ThreadStatus) -> &'static str {
+/// What the header says about the connection.
+fn link_text(link: &Link, relay: bool) -> String {
+    match link {
+        Link::Ready if relay => tr!("已通过中继连接", "Connected through the relay").to_owned(),
+        Link::Ready => tr!("已连接", "Connected").to_owned(),
+        Link::Connecting { attempt: 0 } => tr!("正在连接…", "Connecting…").to_owned(),
+        Link::Connecting { .. } => tr!("正在重新连接…", "Reconnecting…").to_owned(),
+        Link::Offline { reason } => trf!("离线：{reason}", "Offline: {reason}"),
+        Link::Rejected if relay => tr!(
+            "电脑拒绝了这台设备：可能尚未允许、已被撤销或身份已变化。请移除后重新配对。",
+            "The computer refused this device: not yet allowed, revoked or changed. Remove it and pair again."
+        )
+        .to_owned(),
+        Link::Rejected => tr!(
+            "电脑已移除这台设备，请重新配对。",
+            "This device was removed by the host. Pair again."
+        )
+        .to_owned(),
+    }
+}
+
+/// The last folder of a project path.
+pub fn project_name(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
+}
+
+/// How to reach a saved computer with its stored credential.
+fn route_for(record: &HostRecord, credential: String) -> Result<Route, String> {
+    let Some(relay) = &record.relay else {
+        return Ok(Route::Direct {
+            endpoint: Endpoint::new(record.origin.clone()),
+            session: credential,
+        });
+    };
+    let damaged = || {
+        tr!(
+            "这台电脑的配对记录已损坏，请移除后重新配对。",
+            "The pairing record of this computer is damaged. Remove it and pair again."
+        )
+        .to_owned()
+    };
+    let secret = RelaySecret::decode(&credential).ok_or_else(damaged)?;
+    drop(credential);
+    let target = secret.target(&record.origin.to_string(), &relay.host_key)?;
+    Ok(Route::Relay(RelayRoute {
+        target,
+        key: secret.key,
+        device_id: (!record.device_id.is_empty()).then(|| record.device_id.clone()),
+    }))
+}
+
+fn already_paired() -> &'static str {
+    tr!(
+        "这台电脑已经在列表里了。要重新配对，请先移除它。",
+        "This computer is already in the list. Remove it first to pair again."
+    )
+}
+
+pub fn status_text(status: arco_mobile_core::proto::ThreadStatus) -> &'static str {
     use arco_mobile_core::proto::ThreadStatus;
     match status {
-        ThreadStatus::Idle => "idle",
-        ThreadStatus::Running => "working",
-        ThreadStatus::AwaitingInput => "waiting for you",
-        ThreadStatus::Error => "error",
+        ThreadStatus::Idle => tr!("空闲", "Idle"),
+        ThreadStatus::Running => tr!("进行中", "Working"),
+        ThreadStatus::AwaitingInput => tr!("等待你处理", "Needs you"),
+        ThreadStatus::Error => tr!("出错", "Error"),
     }
 }
 
 fn confirm_text(confirm: &Confirm) -> (String, &'static str) {
     match confirm {
         Confirm::RemoveHost { label, .. } => (
-            format!("Remove {label}? If the host is connected it also revokes this phone there; otherwise revoke it on the host afterwards."),
-            "Remove",
+            trf!(
+                "移除“{label}”？如果正连着这台电脑，也会在电脑上撤销这台手机；否则之后请在电脑上撤销。",
+                "Remove {label}? If the host is connected it also revokes this phone there; otherwise revoke it on the host afterwards."
+            ),
+            tr!("移除", "Remove"),
         ),
         Confirm::DangerOption { label, .. } => (
-            format!("\"{label}\" relaxes the agent's approval or file safeguards on the host. Use it only for work you trust."),
-            "Use it",
+            trf!(
+                "“{label}”会放宽智能体在电脑上的审批或文件限制。只在你信任的工作中使用。",
+                "\"{label}\" relaxes the agent's approval or file safeguards on the host. Use it only for work you trust."
+            ),
+            tr!("仍要使用", "Use it"),
         ),
         Confirm::SendAsNew { .. } => (
-            "The host could not confirm the earlier attempt. Sending again may duplicate it. Check the conversation first.".to_owned(),
-            "Send again",
+            tr!(
+                "电脑无法确认上一次是否收到。再次发送可能会重复，请先查看会话。",
+                "The host could not confirm the earlier attempt. Sending again may duplicate it. Check the conversation first."
+            )
+            .to_owned(),
+            tr!("再次发送", "Send again"),
         ),
         Confirm::Stop { queued } => (
-            format!("Stop the current turn? {queued} queued message(s) may be cleared by the host: ordinary conversations clear the queue on Stop, managed ones keep it. Cancel single messages in the queue instead if you want to keep the others."),
-            "Stop",
+            trf!(
+                "停止当前回合？队列中的 {queued} 条消息可能会被电脑清空：普通会话在停止时清空队列，托管会话会保留。若想保留其他消息，可以只取消队列里的单条消息。",
+                "Stop the current turn? {queued} queued message(s) may be cleared by the host: ordinary conversations clear the queue on Stop, managed ones keep it. Cancel single messages in the queue instead if you want to keep the others."
+            ),
+            tr!("停止", "Stop"),
         ),
     }
 }

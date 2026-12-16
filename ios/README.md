@@ -38,8 +38,10 @@ it. Check bundle resources with the device build or with
 The pinned `cargo makepad apple ios … run-sim` writes device metadata and a default permission list,
 omits the bundle resource copy and immediately invokes Simulator installation. The Arco bundle
 includes `NSLocalNetworkUsageDescription` for user-selected LAN hosts and `NSCameraUsageDescription`
-for scanning the pairing QR code. The Rust transport makes direct sockets and enforces the shared
-HTTPS and private-IPv4 rules itself. The scan screen asks for the camera with
+for scanning the relay invitation or pairing QR code, in English and in `zh-Hans.lproj`. The Rust
+transport makes direct sockets and enforces the shared HTTPS and private-IPv4 rules itself; relay
+connections verify the relay's certificate with the platform verifier. The interface language
+follows the first of `NSLocale.preferredLanguages`. The scan screen asks for the camera with
 `requestAccessForMediaType:` and starts it only once access is granted, because the pinned Makepad
 capture session cannot start without it. Phone images come from `UIImagePickerController` (photo
 library, no permission prompt on iOS 11 and later), drawn upright at most 1568 px long and

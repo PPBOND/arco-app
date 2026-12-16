@@ -10,6 +10,10 @@ license = "MIT"
 
 [dependencies]
 arco-proto.workspace = true
+# Relay transport shared with the desktop and the Kotlin and Swift controllers: invitations, the
+# Noise handshake and record framing. Its own TLS setup uses the platform verifier on iOS and the
+# Mozilla roots on Android, like this crate.
+arco-relay-client = { path = "../../../crates/arco-relay-client" }
 serde.workspace = true
 serde_json.workspace = true
 getrandom = "0.3"
@@ -23,7 +27,11 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["h
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 webpki-roots = "1"
 base64 = "0.22"
+zeroize = "1"
+anyhow = "1"
 
 [dev-dependencies]
+arco-relay-channel = { path = "../../../crates/arco-relay-channel" }
+arco-relay-client = { path = "../../../crates/arco-relay-client", features = ["test-support"] }
 rcgen = "0.14"
 tempfile = "3"

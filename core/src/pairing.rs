@@ -10,6 +10,8 @@ use std::{fmt, net::Ipv4Addr, str::FromStr};
 use arco_proto::rpc::AuthSession;
 use serde::{Deserialize, Serialize};
 
+use crate::{tr, trf};
+
 /// Longest device name the host accepts.
 pub const DEVICE_NAME_MAX_CHARS: usize = 100;
 
@@ -36,15 +38,22 @@ pub enum PairingError {
 impl fmt::Display for PairingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidAddress(reason) => write!(f, "Not a valid host address: {reason}"),
-            Self::InsecureAddress => f.write_str(
-                "Plain HTTP is only allowed for a private network address such as 192.168.x.x",
-            ),
-            Self::InvalidCode => f.write_str("Enter the pairing code shown on the host"),
-            Self::InvalidDeviceName => write!(
-                f,
+            Self::InvalidAddress(reason) => f.write_str(&trf!(
+                "不是有效的电脑地址：{reason}",
+                "Not a valid host address: {reason}"
+            )),
+            Self::InsecureAddress => f.write_str(tr!(
+                "只有 192.168.x.x 这类局域网地址可以使用不加密的 HTTP",
+                "Plain HTTP is only allowed for a private network address such as 192.168.x.x"
+            )),
+            Self::InvalidCode => f.write_str(tr!(
+                "请输入电脑上显示的配对码",
+                "Enter the pairing code shown on the host"
+            )),
+            Self::InvalidDeviceName => f.write_str(&trf!(
+                "请输入不超过 {DEVICE_NAME_MAX_CHARS} 个字符的设备名称",
                 "Enter a device name of up to {DEVICE_NAME_MAX_CHARS} characters"
-            ),
+            )),
         }
     }
 }
@@ -61,7 +70,7 @@ impl HostOrigin {
             Some(end) => {
                 if &rest[end..] != "/" {
                     return Err(PairingError::InvalidAddress(
-                        "remove the path, query or fragment",
+                        tr!("请去掉路径、查询或片段", "remove the path, query or fragment"),
                     ));
                 }
                 &rest[..end]
@@ -73,11 +82,11 @@ impl HostOrigin {
 
     fn from_authority(secure: bool, authority: &str) -> Result<Self, PairingError> {
         if authority.is_empty() {
-            return Err(PairingError::InvalidAddress("the host is missing"));
+            return Err(PairingError::InvalidAddress(tr!("缺少主机名", "the host is missing")));
         }
         if authority.contains(['@', '\\', ' ']) {
             return Err(PairingError::InvalidAddress(
-                "credentials and spaces are not allowed",
+                tr!("不能包含账号信息或空格", "credentials and spaces are not allowed"),
             ));
         }
         let (host, port) = split_port(authority)?;
@@ -87,12 +96,12 @@ impl HostOrigin {
             let inner = &host[1..host.len() - 1];
             if inner.parse::<std::net::Ipv6Addr>().is_err() {
                 return Err(PairingError::InvalidAddress(
-                    "the IPv6 address is not valid",
+                    tr!("IPv6 地址无效", "the IPv6 address is not valid"),
                 ));
             }
         } else if ipv4.is_none() && !is_dns_name(&host) {
             return Err(PairingError::InvalidAddress(
-                "use letters, digits, dots and hyphens in the host name",
+                tr!("主机名只能包含字母、数字、点和连字符", "use letters, digits, dots and hyphens in the host name"),
             ));
         }
         if !secure && !ipv4.is_some_and(|ip| ip.is_private() || ip.is_loopback()) {
@@ -165,14 +174,14 @@ fn split_scheme(input: &str) -> Result<(bool, &str), PairingError> {
     match scheme.to_ascii_lowercase().as_str() {
         "https" => Ok((true, rest)),
         "http" => Ok((false, rest)),
-        _ => Err(PairingError::InvalidAddress("use an https:// address")),
+        _ => Err(PairingError::InvalidAddress(tr!("请使用 https:// 地址", "use an https:// address"))),
     }
 }
 
 fn split_port(authority: &str) -> Result<(&str, Option<u16>), PairingError> {
     let (host, port) = if authority.starts_with('[') {
         let end = authority.find(']').ok_or(PairingError::InvalidAddress(
-            "the IPv6 address is not closed",
+            tr!("IPv6 地址缺少右方括号", "the IPv6 address is not closed"),
         ))?;
         let rest = &authority[end + 1..];
         let port = match rest.strip_prefix(':') {
@@ -180,7 +189,7 @@ fn split_port(authority: &str) -> Result<(&str, Option<u16>), PairingError> {
             None if rest.is_empty() => None,
             None => {
                 return Err(PairingError::InvalidAddress(
-                    "unexpected text after the host",
+                    tr!("主机名后有多余内容", "unexpected text after the host"),
                 ));
             }
         };
@@ -197,7 +206,7 @@ fn split_port(authority: &str) -> Result<(&str, Option<u16>), PairingError> {
                 .ok()
                 .filter(|port| *port != 0)
                 .ok_or(PairingError::InvalidAddress(
-                    "the port is not a number from 1 to 65535",
+                    tr!("端口必须是 1 到 65535 之间的数字", "the port is not a number from 1 to 65535"),
                 ))
         })
         .transpose()?;
@@ -239,7 +248,7 @@ pub fn parse_link(text: &str) -> Result<PairingLink, PairingError> {
         .unwrap_or((before_fragment, ""));
     if !path.is_empty() && path != "/" {
         return Err(PairingError::InvalidAddress(
-            "a pairing link has no path after the host",
+            tr!("配对链接在主机名后不应有路径", "a pairing link has no path after the host"),
         ));
     }
     let code = form_value(fragment, "pair").or_else(|| form_value(query, "code"));
@@ -308,12 +317,30 @@ pub enum PairFailure {
 impl fmt::Display for PairFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Rejected => f.write_str("The host rejected the code. It may be wrong, expired or already used."),
-            Self::RateLimited => f.write_str("Too many pairing attempts. Create a new code on the host and try again later."),
-            Self::BadRequest => f.write_str("The host refused this device name or session proposal."),
-            Self::Forbidden => f.write_str("The host does not accept paired devices at this address. Check that remote access is on and the address matches."),
-            Self::Network(error) => write!(f, "Could not reach the host: {error}"),
-            Self::Unexpected(status) => write!(f, "The host answered with HTTP {status}."),
+            Self::Rejected => f.write_str(tr!(
+                "电脑拒绝了这个配对码，它可能有误、已过期或已被使用。",
+                "The host rejected the code. It may be wrong, expired or already used."
+            )),
+            Self::RateLimited => f.write_str(tr!(
+                "配对尝试次数过多。请在电脑上生成新的配对码，稍后再试。",
+                "Too many pairing attempts. Create a new code on the host and try again later."
+            )),
+            Self::BadRequest => f.write_str(tr!(
+                "电脑拒绝了这个设备名称或会话请求。",
+                "The host refused this device name or session proposal."
+            )),
+            Self::Forbidden => f.write_str(tr!(
+                "电脑没有在这个地址开放已配对设备的访问。请确认远程访问已开启且地址一致。",
+                "The host does not accept paired devices at this address. Check that remote access is on and the address matches."
+            )),
+            Self::Network(error) => f.write_str(&trf!(
+                "无法连接到电脑：{error}",
+                "Could not reach the host: {error}"
+            )),
+            Self::Unexpected(status) => f.write_str(&trf!(
+                "电脑返回了 HTTP {status}。",
+                "The host answered with HTTP {status}."
+            )),
         }
     }
 }
@@ -322,11 +349,19 @@ impl fmt::Display for PairFailure {
 pub fn pair_outcome(status: u16, body: &[u8]) -> Result<AuthSession, PairFailure> {
     match status {
         200 => {
-            let session: AuthSession = serde_json::from_slice(body)
-                .map_err(|error| PairFailure::Network(format!("unreadable response: {error}")))?;
+            let session: AuthSession = serde_json::from_slice(body).map_err(|error| {
+                PairFailure::Network(trf!(
+                    "回复无法识别：{error}",
+                    "unreadable response: {error}"
+                ))
+            })?;
             if !session.remote_client || device_id(&session.session).is_none() {
                 return Err(PairFailure::Network(
-                    "the host returned an unexpected session".into(),
+                    tr!(
+                        "电脑返回了意外的会话",
+                        "the host returned an unexpected session"
+                    )
+                    .into(),
                 ));
             }
             Ok(session)

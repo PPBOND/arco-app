@@ -19,6 +19,7 @@ use crate::{net::NetEvent, rpc::Failure, timeline::tests::message};
 
 fn info() -> AppInfo {
     AppInfo {
+        relay_actions_v1: false,
         version: "1.1.3".into(),
         protocol_version: 1,
         platform: "windows".into(),
@@ -187,7 +188,10 @@ fn event(session: &mut Session, thread_id: &str, seq: u64, event: ThreadEvent) {
 
 fn ready() -> Session {
     let mut session = Session::new("device-1");
-    session.on_net(NetEvent::Ready { info: info() });
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
     session
 }
 
@@ -248,7 +252,10 @@ fn actions_need_a_connection() {
     assert!(sent(&mut session).is_empty());
     assert_eq!(session.send(), Err(Refusal::Offline));
     assert_eq!(session.interrupt(), Err(Refusal::Offline));
-    session.on_net(NetEvent::Ready { info: info() });
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
     let requests = sent(&mut session);
     assert_eq!(find(&requests, "threads.open").1["threadId"], "fake:a");
 }
@@ -405,7 +412,10 @@ fn a_lost_send_is_checked_with_recover_only_and_never_resent() {
     assert_eq!(session.draft("fake:a").unwrap().text, "Ship it");
     assert_eq!(session.send(), Err(Refusal::Offline));
 
-    session.on_net(NetEvent::Ready { info: info() });
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
     let requests = sent(&mut session);
     let sends: Vec<_> = requests
         .iter()
@@ -750,7 +760,10 @@ fn drafts_survive_a_restart_and_unresolved_receipts_are_checked() {
     let mut restarted = Session::new("device-1");
     restarted.import_drafts(serde_json::from_str(&saved).unwrap());
     assert!(sent(&mut restarted).is_empty());
-    restarted.on_net(NetEvent::Ready { info: info() });
+    restarted.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
     let requests = sent(&mut restarted);
     let (_, params) = find(&requests, "threads.send");
     assert_eq!(params["recoverOnly"], true);
@@ -967,7 +980,10 @@ fn a_recovered_start_settles_without_navigating() {
         reason: "gone".into(),
         retry_in: std::time::Duration::from_secs(1),
     });
-    session.on_net(NetEvent::Ready { info: info() });
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
     let (check, params) = find(&sent(&mut session), "threads.start");
     assert_eq!(params["recoverOnly"], true);
     assert_eq!(params["clientMessageId"], message_id);
@@ -1001,7 +1017,7 @@ fn an_unreadable_start_answer_still_settles_the_receipt() {
     assert_eq!(session.draft(&key), None);
     let notices = session.take_notices();
     assert!(notices.iter().all(|notice| notice.kind == NoticeKind::Info));
-    assert!(notices[0].text.contains("accepted"));
+    assert!(notices[0].text.contains("电脑已收到消息"));
     find(&sent(&mut session), "threads.list");
 }
 
@@ -1149,7 +1165,7 @@ fn queued_messages_cancel_one_at_a_time_and_refusals_are_explained() {
         session
             .take_notices()
             .iter()
-            .any(|notice| notice.text.contains("another device"))
+            .any(|notice| notice.text.contains("另一台设备"))
     );
     session.cancel_queued("q2").unwrap();
     let (second, _) = find(&sent(&mut session), "threads.cancelQueued");
@@ -1158,7 +1174,7 @@ fn queued_messages_cancel_one_at_a_time_and_refusals_are_explained() {
         session
             .take_notices()
             .iter()
-            .any(|notice| notice.text.contains("being delivered"))
+            .any(|notice| notice.text.contains("正在发送"))
     );
     session.cancel_queued("q2").unwrap();
     let (third, _) = find(&sent(&mut session), "threads.cancelQueued");
@@ -1348,4 +1364,257 @@ fn clearing_attachments_takes_out_inserted_mentions() {
     let draft = session.draft("fake:a").unwrap();
     assert_eq!(draft.text, "Read ");
     assert!(draft.files.is_empty() && draft.images.is_empty() && draft.inserted.is_empty());
+}
+
+// --- relay ---------------------------------------------------------------------------------
+
+fn relay_ready() -> Session {
+    let mut session = Session::new("");
+    session.on_net(NetEvent::Ready {
+        info: AppInfo {
+            relay_actions_v1: true,
+            ..info()
+        },
+        device_id: Some("relay:phone".into()),
+    });
+    session.take_outbox();
+    session
+}
+
+fn guards(actions: &[(&str, &str, bool)], turn: Option<&str>) -> arco_proto::rpc::RelayActions {
+    arco_proto::rpc::RelayActions {
+        incarnation: Some("incarnation-1".into()),
+        turn_id: turn.map(str::to_owned),
+        pending_actions: actions
+            .iter()
+            .enumerate()
+            .map(|(index, (request_id, action_id, uncertain))| {
+                let ItemKind::Request(request) = permission(request_id, index as u64).kind else {
+                    unreachable!()
+                };
+                arco_proto::rpc::RelayPendingAction {
+                    action_id: (*action_id).into(),
+                    request_id: (*request_id).into(),
+                    request,
+                    uncertain: *uncertain,
+                }
+            })
+            .collect(),
+    }
+}
+
+/// A relay session showing thread `t` with a pending request `req` at seq 4.
+fn relay_viewing(actions: &[(&str, &str, bool)]) -> Session {
+    let mut session = relay_ready();
+    session.open_thread("t");
+    let requests = sent(&mut session);
+    let (open, _) = find(&requests, "threads.open");
+    let mut running = snapshot("t", vec![message("m1", 1, "Hi"), permission("req", 2)], 4, false);
+    running.thread.status = ThreadStatus::AwaitingInput;
+    reply(
+        &mut session,
+        open,
+        Ok(Reply::RelayOpen(
+            Box::new(running),
+            Box::new(guards(actions, Some("turn-1"))),
+        )),
+    );
+    session
+}
+
+#[test]
+fn a_relay_connection_learns_its_device_and_opens_threads_with_guards() {
+    let mut session = relay_ready();
+    assert_eq!(session.device_id(), "relay:phone");
+    assert!(session.on_relay());
+    session.open_thread("t");
+    let requests = sent(&mut session);
+    let (open, _) = find(&requests, "threads.open");
+    assert_eq!(session.answerable("req"), Answerable::Syncing);
+    reply(
+        &mut session,
+        open,
+        Ok(Reply::RelayOpen(
+            Box::new(snapshot("t", vec![permission("req", 1)], 2, false)),
+            Box::new(guards(&[("req", "action-1", false)], None)),
+        )),
+    );
+    assert_eq!(session.answerable("req"), Answerable::Yes);
+    // A direct connection answers without guards.
+    assert_eq!(viewing("t", vec![permission("req", 1)], 2).answerable("req"), Answerable::Yes);
+}
+
+#[test]
+fn relay_answers_and_stops_name_the_guards_they_were_shown_with() {
+    let mut session = relay_viewing(&[("req", "action-1", false)]);
+    session
+        .respond(
+            "req",
+            RequestResolution::Selected {
+                option_id: "allow".into(),
+            },
+        )
+        .unwrap();
+    let requests = sent(&mut session);
+    let (_, params) = find(&requests, "threads.respond");
+    assert_eq!(params["threadId"], "t");
+    assert_eq!(params["requestId"], "req");
+    assert_eq!(params["incarnation"], "incarnation-1");
+    assert_eq!(params["actionId"], "action-1");
+    assert_eq!(params["resolution"]["optionId"], "allow");
+    // Until the host settles it, the same request is never answered twice.
+    assert_eq!(session.answerable("req"), Answerable::Uncertain);
+    assert_eq!(
+        session.respond(
+            "req",
+            RequestResolution::Selected {
+                option_id: "deny".into()
+            }
+        ),
+        Err(Refusal::Busy)
+    );
+
+    session.interrupt().unwrap();
+    let requests = sent(&mut session);
+    let (_, params) = find(&requests, "threads.interrupt");
+    assert_eq!(params["incarnation"], "incarnation-1");
+    assert_eq!(params["turnId"], "turn-1");
+}
+
+#[test]
+fn relay_requests_the_host_does_not_list_stay_on_the_computer() {
+    let mut session = relay_viewing(&[]);
+    assert_eq!(session.answerable("req"), Answerable::OnHost);
+    assert_eq!(
+        session.respond(
+            "req",
+            RequestResolution::Selected {
+                option_id: "allow".into()
+            }
+        ),
+        Err(Refusal::OnHost)
+    );
+    // It looks again in case the list was older than the request; nothing was answered.
+    let requests = sent(&mut session);
+    assert!(requests.iter().all(|(_, method, _)| method != "threads.respond"));
+    let (refresh, params) = find(&requests, "threads.relayActions");
+    assert_eq!(params["threadId"], "t");
+    assert_eq!(session.answerable("req"), Answerable::Syncing);
+    reply(
+        &mut session,
+        refresh,
+        Ok(Reply::RelayActions(Box::new(guards(
+            &[("req", "action-2", false)],
+            Some("turn-1"),
+        )))),
+    );
+    assert_eq!(session.answerable("req"), Answerable::Yes);
+}
+
+#[test]
+fn relay_guards_refresh_after_request_and_turn_events_one_at_a_time() {
+    let mut session = relay_viewing(&[("req", "action-1", false)]);
+    // Prose does not change the guards.
+    event(
+        &mut session,
+        "t",
+        5,
+        ThreadEvent::ItemAdded {
+            item: message("m2", 3, "Working"),
+        },
+    );
+    assert!(sent(&mut session).is_empty());
+    event(
+        &mut session,
+        "t",
+        6,
+        ThreadEvent::ItemAdded {
+            item: permission("next", 4),
+        },
+    );
+    let requests = sent(&mut session);
+    let (first, _) = find(&requests, "threads.relayActions");
+    // A second change while the first refresh runs asks for exactly one more afterwards.
+    event(
+        &mut session,
+        "t",
+        7,
+        ThreadEvent::Summary {
+            thread: summary("t", "/work", ThreadStatus::Running),
+        },
+    );
+    event(
+        &mut session,
+        "t",
+        8,
+        ThreadEvent::Summary {
+            thread: summary("t", "/work", ThreadStatus::AwaitingInput),
+        },
+    );
+    assert!(sent(&mut session).is_empty());
+    reply(
+        &mut session,
+        first,
+        Ok(Reply::RelayActions(Box::new(guards(
+            &[("req", "action-1", false), ("next", "action-9", false)],
+            Some("turn-2"),
+        )))),
+    );
+    assert_eq!(session.answerable("next"), Answerable::Yes);
+    let requests = sent(&mut session);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(_, method, _)| method == "threads.relayActions")
+            .count(),
+        1
+    );
+    session.interrupt().unwrap();
+    let (_, params) = find(&sent(&mut session), "threads.interrupt");
+    assert_eq!(params["turnId"], "turn-2");
+}
+
+#[test]
+fn relay_guards_from_an_older_open_are_dropped() {
+    let mut session = relay_viewing(&[("req", "action-1", false)]);
+    event(
+        &mut session,
+        "t",
+        5,
+        ThreadEvent::ItemAdded {
+            item: permission("next", 3),
+        },
+    );
+    let (stale, _) = find(&sent(&mut session), "threads.relayActions");
+    // A reconnect reopens the thread; the refresh asked before it no longer applies.
+    session.reopen_thread();
+    let (open, _) = find(&sent(&mut session), "threads.open");
+    reply(
+        &mut session,
+        stale,
+        Ok(Reply::RelayActions(Box::new(guards(
+            &[("next", "stale-action", false)],
+            None,
+        )))),
+    );
+    reply(
+        &mut session,
+        open,
+        Ok(Reply::RelayOpen(
+            Box::new(snapshot("t", vec![permission("next", 1)], 9, false)),
+            Box::new(guards(&[("next", "fresh-action", false)], None)),
+        )),
+    );
+    session
+        .respond(
+            "next",
+            RequestResolution::Selected {
+                option_id: "allow".into(),
+            },
+        )
+        .unwrap();
+    let (_, params) = find(&sent(&mut session), "threads.respond");
+    assert_eq!(params["actionId"], "fresh-action");
+    // Without a running turn there is nothing a relay stop could name.
+    assert_eq!(session.interrupt(), Err(Refusal::Syncing));
 }

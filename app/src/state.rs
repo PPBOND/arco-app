@@ -7,6 +7,7 @@ use arco_mobile_core::{
     hosts::HostRecord,
     pairing::{self, HostOrigin},
     proto::{ConfigOption, RequestResolution},
+    relay,
     session::{Link, Session},
 };
 use makepad_widgets::*;
@@ -47,13 +48,31 @@ pub struct PairForm {
     /// The session proposal is reused while origin, code and name stay the same, so retrying
     /// after a lost answer recovers the device instead of spending another code.
     pub proposal: Option<(String, String)>,
+    /// A relay pairing runs. Its invitation already left the form.
+    pub relaying: bool,
+    /// While a relay pairing waits for the computer: the code groups both screens show.
+    pub code_groups: Option<String>,
 }
 
 impl PairForm {
+    /// The text is a relay invitation rather than a direct pairing link.
+    pub fn is_relay(&self) -> bool {
+        relay::invitation_text(&self.link).is_some()
+    }
+
     /// A pasted or typed link. Its code fills the code field; a link without one clears a code
     /// that came from an earlier link, never one the user typed.
     pub fn set_link(&mut self, text: String) {
         self.link = text;
+        self.code_groups = None;
+        if self.is_relay() {
+            if self.code_from_link {
+                self.code.clear();
+                self.code_from_link = false;
+            }
+            self.error = None;
+            return;
+        }
         match pairing::parse_link(&self.link).ok().and_then(|link| link.code) {
             Some(code) => {
                 self.code = code;
@@ -263,6 +282,8 @@ pub enum AppAction {
     ConnectHost(String),
     AskRemoveHost(String),
     AddHost,
+    /// Add a computer by scanning its QR code right away.
+    ScanNewHost,
     SubmitPairing,
     ScanPairing,
     Disconnect,
@@ -332,6 +353,19 @@ mod tests {
         assert_eq!(form.code, "2222bbbb", "a typed code stays");
         form.set_link("https://four.example.test/#pair=4444dddd".into());
         assert_eq!(form.code, "4444dddd");
+    }
+
+    #[test]
+    fn a_relay_invitation_is_recognized_and_keeps_typed_codes_out() {
+        let mut form = PairForm::default();
+        form.set_link("https://one.example.test/#pair=1111aaaa".into());
+        form.set_link("https://web.example.test/relay.html#ARCO1.abc".into());
+        assert!(form.is_relay());
+        assert_eq!(form.code, "", "a code from a direct link does not stay");
+        form.set_link("ARCO1.def".into());
+        assert!(form.is_relay());
+        form.set_link("https://one.example.test/".into());
+        assert!(!form.is_relay());
     }
 
     #[test]

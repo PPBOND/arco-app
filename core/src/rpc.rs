@@ -12,12 +12,15 @@ use arco_proto::{
     ThreadSummary, ThreadUsage,
     rpc::{
         AgentOptionsResult, AgentsResult, AppInfo, ErrorCode, FsEntry, GitDiffResult,
-        GitStatusResult, OptionsResult, ProjectsResult, RemoteStatus, RpcError, ServerEvent,
-        ThreadItemsResult, ThreadOpenResult, ThreadResult, ThreadsListResult, WorkspaceFileResult,
+        GitStatusResult, OptionsResult, ProjectsResult, RelayActions, RemoteStatus, RpcError,
+        ServerEvent, ThreadItemsResult, ThreadOpenResult, ThreadResult, ThreadsListResult,
+        WorkspaceFileResult,
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
+
+use crate::{tr, trf};
 
 /// Which result type a request returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +32,10 @@ pub enum ReplyKind {
     Projects,
     ThreadsList,
     ThreadOpen,
+    /// `threads.open` on a relay connection: the snapshot plus the approval guards.
+    RelayOpen,
+    /// `threads.relayActions`.
+    RelayActions,
     ThreadItems,
     Thread,
     Options,
@@ -48,6 +55,8 @@ pub enum Reply {
     Projects(ProjectsResult),
     ThreadsList(ThreadsListResult),
     ThreadOpen(Box<ThreadOpenResult>),
+    RelayOpen(Box<ThreadOpenResult>, Box<RelayActions>),
+    RelayActions(Box<RelayActions>),
     ThreadItems(ThreadItemsResult),
     Thread(ThreadResult),
     Options(OptionsResult),
@@ -90,9 +99,15 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rpc { message, .. } => f.write_str(message),
-            Self::Disconnected => f.write_str("The connection closed before the host answered."),
-            Self::NotSent => f.write_str("Not connected to the host."),
-            Self::Malformed(error) => write!(f, "Unexpected answer from the host: {error}"),
+            Self::Disconnected => f.write_str(tr!(
+                "主机回答之前连接已断开。",
+                "The connection closed before the host answered."
+            )),
+            Self::NotSent => f.write_str(tr!("没有连接到主机。", "Not connected to the host.")),
+            Self::Malformed(error) => f.write_str(&trf!(
+                "主机的回答无法识别：{error}",
+                "Unexpected answer from the host: {error}"
+            )),
         }
     }
 }
@@ -118,6 +133,53 @@ struct OpenPage {
     usage: ThreadUsage,
     #[serde(default)]
     queue: Vec<QueuedMessage>,
+    /// The relay adds its approval guards beside the snapshot.
+    #[serde(default)]
+    incarnation: Option<String>,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    pending_actions: Vec<Box<RawValue>>,
+}
+
+impl OpenPage {
+    fn split(self) -> (ThreadOpenResult, RelayActions) {
+        let actions = RelayActions {
+            incarnation: self.incarnation,
+            turn_id: self.turn_id,
+            pending_actions: decode_actions(&self.pending_actions),
+        };
+        let snapshot = ThreadOpenResult {
+            thread: self.thread,
+            items: self.items.iter().map(|raw| decode_item(raw)).collect(),
+            has_more: self.has_more,
+            seq: self.seq,
+            options: self.options,
+            commands: self.commands,
+            usage: self.usage,
+            queue: self.queue,
+        };
+        (snapshot, actions)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Guards {
+    #[serde(default)]
+    incarnation: Option<String>,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    pending_actions: Vec<Box<RawValue>>,
+}
+
+/// Pending actions one by one: one this build cannot read is left out, so its request stays
+/// unanswerable here instead of failing the whole page.
+fn decode_actions(raw: &[Box<RawValue>]) -> Vec<arco_proto::rpc::RelayPendingAction> {
+    raw.iter()
+        .filter_map(|raw| serde_json::from_str(raw.get()).ok())
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -141,16 +203,19 @@ pub fn decode(kind: ReplyKind, raw: Option<&RawValue>) -> Result<Reply, Failure>
         ReplyKind::Projects => Reply::Projects(parse(raw)?),
         ReplyKind::ThreadsList => Reply::ThreadsList(parse(raw)?),
         ReplyKind::ThreadOpen => {
-            let page: OpenPage = parse(raw)?;
-            Reply::ThreadOpen(Box::new(ThreadOpenResult {
-                thread: page.thread,
-                items: page.items.iter().map(|raw| decode_item(raw)).collect(),
-                has_more: page.has_more,
-                seq: page.seq,
-                options: page.options,
-                commands: page.commands,
-                usage: page.usage,
-                queue: page.queue,
+            let (snapshot, _) = parse::<OpenPage>(raw)?.split();
+            Reply::ThreadOpen(Box::new(snapshot))
+        }
+        ReplyKind::RelayOpen => {
+            let (snapshot, actions) = parse::<OpenPage>(raw)?.split();
+            Reply::RelayOpen(Box::new(snapshot), Box::new(actions))
+        }
+        ReplyKind::RelayActions => {
+            let guards: Guards = parse(raw)?;
+            Reply::RelayActions(Box::new(RelayActions {
+                incarnation: guards.incarnation,
+                turn_id: guards.turn_id,
+                pending_actions: decode_actions(&guards.pending_actions),
             }))
         }
         ReplyKind::ThreadItems => {
@@ -193,7 +258,8 @@ pub fn decode_item(raw: &RawValue) -> Item {
         turn_id: head.turn_id,
         kind: ItemKind::Notice {
             level: NoticeLevel::Warning,
-            text: format!(
+            text: trf!(
+                "这条“{}”记录需要更新版本的 Arco Mobile 才能显示。",
                 "This `{}` entry needs a newer version of Arco Mobile.",
                 head.kind
             ),

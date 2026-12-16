@@ -1,10 +1,11 @@
-//! Network I/O for one host: TLS, the authentication calls and the RPC WebSocket.
+//! Network I/O for one host: TLS, the authentication calls, the RPC WebSocket and the relay.
 //!
 //! Every connection runs on its own thread with a single-threaded Tokio runtime, so a slow host
 //! never blocks the UI and two hosts never share a socket. The thread owns reconnection: it
 //! retries with jittered backoff, completes `app.hello` before reporting [`NetEvent::Ready`],
 //! sends `app.ping` heartbeats like the web client, and decodes replies with the [`ReplyKind`]
-//! the session registered.
+//! the session registered. A [`Route`] reaches the host directly with a session from pairing, or
+//! through an Arco relay with this phone's key; both carry the same RPC frames.
 
 use std::{
     collections::HashMap,
@@ -21,6 +22,7 @@ use arco_proto::{
     PROTOCOL_VERSION,
     rpc::{AppInfo, AuthSession, ErrorCode, HelloParams, ServerEvent},
 };
+use arco_relay_client::{Target, Untrusted};
 use futures_util::{SinkExt, StreamExt};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
@@ -33,16 +35,19 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{
-        self, Message,
+        self, Message, Utf8Bytes,
         client::IntoClientRequest,
         protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
     },
 };
+use zeroize::Zeroizing;
 
 use crate::{
     http,
     pairing::{self, HostOrigin, PairFailure, PairRequest},
+    relay,
     rpc::{self, Failure, Frame, Reply, ReplyKind},
+    tr, trf,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -57,7 +62,7 @@ const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// IDs this module uses for `app.hello` and `app.ping`, far above the session's own counter.
 const INTERNAL_ID_BASE: u64 = 1 << 52;
 
-/// How to reach one host.
+/// The HTTPS address of a host that serves paired devices itself.
 #[derive(Clone)]
 pub struct Endpoint {
     pub origin: HostOrigin,
@@ -174,6 +179,22 @@ async fn open(endpoint: &Endpoint) -> io::Result<Stream> {
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connecting timed out"))?
 }
 
+/// How the connection thread reaches its host.
+pub enum Route {
+    /// The host's own HTTPS listener, with the session from `POST /api/auth/pair`.
+    Direct { endpoint: Endpoint, session: String },
+    /// An Arco relay, authenticated with this phone's key and pinned to the host's key.
+    Relay(RelayRoute),
+}
+
+pub struct RelayRoute {
+    pub target: Target,
+    pub key: Zeroizing<[u8; 32]>,
+    /// The device ID the host assigned. `None` while pairing awaited the host's answer: the first
+    /// connection the host accepts reports it in [`NetEvent::Ready`].
+    pub device_id: Option<String>,
+}
+
 fn runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -230,7 +251,11 @@ pub async fn check_session(endpoint: &Endpoint, session: &str) -> SessionCheck {
         Ok(response) if response.status == 200 => SessionCheck::Valid,
         Ok(response) if response.status == 401 => SessionCheck::Rejected,
         Ok(response) if response.status == 403 => SessionCheck::Forbidden,
-        Ok(response) => SessionCheck::Failed(format!("HTTP {}", response.status)),
+        Ok(response) => SessionCheck::Failed(trf!(
+            "主机返回 HTTP {}",
+            "The host answered HTTP {}",
+            response.status
+        )),
         Err(error) => SessionCheck::Failed(describe_io(&error)),
     }
 }
@@ -251,6 +276,8 @@ pub enum NetEvent {
     /// `app.hello` succeeded. Every earlier request has already been answered or failed.
     Ready {
         info: AppInfo,
+        /// On a relay route, the device ID the host authenticated this phone as.
+        device_id: Option<String>,
     },
     Reply {
         id: u64,
@@ -267,7 +294,8 @@ pub enum NetEvent {
         reason: String,
         retry_in: Duration,
     },
-    /// The host no longer accepts this device's credential. The thread stops retrying.
+    /// The host no longer accepts this device's credential, or a relay peer could not prove the
+    /// host's key. The thread stops retrying.
     CredentialRejected,
 }
 
@@ -291,8 +319,7 @@ pub struct Connection {
 impl Connection {
     /// Starts connecting. `sink` runs on the connection thread for every [`NetEvent`].
     pub fn start(
-        endpoint: Endpoint,
-        session: String,
+        route: Route,
         client_name: String,
         sink: impl Fn(NetEvent) + Send + 'static,
     ) -> io::Result<Self> {
@@ -301,7 +328,7 @@ impl Connection {
         let thread = std::thread::Builder::new()
             .name("arco-host".into())
             .spawn(move || {
-                runtime.block_on(run(endpoint, session, client_name, receiver, &sink));
+                runtime.block_on(run(route, client_name, receiver, &sink));
             })?;
         Ok(Self {
             commands,
@@ -344,8 +371,7 @@ enum Outcome {
 }
 
 async fn run(
-    endpoint: Endpoint,
-    session: String,
+    route: Route,
     client_name: String,
     mut commands: mpsc::UnboundedReceiver<Command>,
     sink: &(impl Fn(NetEvent) + Send),
@@ -353,7 +379,7 @@ async fn run(
     let mut attempt: u32 = 0;
     loop {
         sink(NetEvent::Connecting { attempt });
-        let outcome = serve(&endpoint, &session, &client_name, &mut commands, sink).await;
+        let outcome = serve(&route, &client_name, &mut commands, sink).await;
         match outcome {
             Outcome::Shutdown => return,
             Outcome::CredentialRejected => {
@@ -412,27 +438,99 @@ fn backoff(attempt: u32) -> Duration {
 
 type Socket = WebSocketStream<Stream>;
 
+/// The open link of either route. Both carry whole JSON text frames.
+enum Wire {
+    Direct(Box<Socket>),
+    Relay(Box<arco_relay_client::Connection>),
+}
+
+/// One text frame from the host.
+enum Text {
+    Direct(Utf8Bytes),
+    Relay(String),
+}
+
+impl Text {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Direct(text) => text.as_str(),
+            Self::Relay(text) => text,
+        }
+    }
+}
+
+impl Wire {
+    async fn send(&mut self, text: String) -> Result<(), String> {
+        match self {
+            Self::Direct(socket) => socket
+                .send(Message::Text(text.into()))
+                .await
+                .map_err(|error| error.to_string()),
+            Self::Relay(connection) => connection
+                .send(&text)
+                .await
+                .map_err(|error| relay::describe(&error)),
+        }
+    }
+
+    /// The next text frame, or why the link closed. Cancel-safe: both links keep partial frames
+    /// in their own state.
+    async fn recv(&mut self) -> Result<Text, String> {
+        match self {
+            Self::Direct(socket) => loop {
+                match socket.next().await {
+                    Some(Ok(Message::Text(text))) => return Ok(Text::Direct(text)),
+                    Some(Ok(Message::Close(_))) | None => return Err(host_closed()),
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(error.to_string()),
+                }
+            },
+            Self::Relay(connection) => connection
+                .recv()
+                .await
+                .map(Text::Relay)
+                .map_err(|error| relay::describe(&error)),
+        }
+    }
+
+    /// Closes politely where the link supports it. A relay link just drops.
+    async fn close(&mut self, frame: Option<CloseFrame>) {
+        if let Self::Direct(socket) = self {
+            let _ = socket.close(frame).await;
+        }
+    }
+}
+
+fn host_closed() -> String {
+    tr!("主机关闭了连接。", "The host closed the connection.").to_owned()
+}
+
 async fn serve(
-    endpoint: &Endpoint,
-    session: &str,
+    route: &Route,
     client_name: &str,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     sink: &(impl Fn(NetEvent) + Send),
 ) -> Outcome {
-    let handshake = handshake(endpoint, session, client_name);
+    let handshake = handshake(route, client_name);
     tokio::pin!(handshake);
-    let mut socket = loop {
+    let wire = loop {
         tokio::select! {
             result = &mut handshake => match result {
-                Ok((socket, info)) => {
-                    sink(NetEvent::Ready { info });
-                    break socket;
+                Ok((wire, info, device_id)) => {
+                    sink(NetEvent::Ready { info, device_id });
+                    break wire;
                 }
                 Err(HandshakeError::Rejected) => {
+                    let Route::Direct { endpoint, session } = route else {
+                        return Outcome::CredentialRejected;
+                    };
                     return match check_session(endpoint, session).await {
                         SessionCheck::Rejected => Outcome::CredentialRejected,
-                        SessionCheck::Forbidden => lost(FORBIDDEN, false),
-                        SessionCheck::Valid => lost("The host refused the session for this connection.", false),
+                        SessionCheck::Forbidden => lost(forbidden(), false),
+                        SessionCheck::Valid => lost(
+                            tr!("主机拒绝了这次连接的会话。", "The host refused the session for this connection."),
+                            false,
+                        ),
                         SessionCheck::Failed(reason) => lost(&reason, false),
                     };
                 }
@@ -445,7 +543,15 @@ async fn serve(
             },
         }
     };
+    pump(wire, commands, sink).await
+}
 
+/// Forwards requests and frames on an open link until it closes or the app stops it.
+async fn pump(
+    mut wire: Wire,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    sink: &(impl Fn(NetEvent) + Send),
+) -> Outcome {
     let mut pending: HashMap<u64, ReplyKind> = HashMap::new();
     let fail_pending = |pending: &mut HashMap<u64, ReplyKind>| {
         let mut ids: Vec<u64> = pending.drain().map(|(id, _)| id).collect();
@@ -464,15 +570,15 @@ async fn serve(
         tokio::select! {
             command = commands.recv() => match command {
                 None | Some(Command::Shutdown) => {
-                    let _ = socket.close(None).await;
+                    wire.close(None).await;
                     fail_pending(&mut pending);
                     return Outcome::Shutdown;
                 }
                 Some(Command::Request { id, kind, text }) => {
                     pending.insert(id, kind);
-                    if let Err(error) = socket.send(Message::Text(text.into())).await {
+                    if let Err(error) = wire.send(text).await {
                         fail_pending(&mut pending);
-                        return lost(&error.to_string(), true);
+                        return lost(&error, true);
                     }
                 }
                 Some(Command::Reconnect) => {
@@ -481,8 +587,8 @@ async fn serve(
                     }
                 }
             },
-            message = socket.next() => match message {
-                Some(Ok(Message::Text(text))) => {
+            message = wire.recv() => match message {
+                Ok(text) => {
                     match rpc::parse_frame(text.as_str()) {
                         Ok(Frame::Reply { id, result }) => {
                             if Some(id) == ping {
@@ -503,43 +609,41 @@ async fn serve(
                         Ok(Frame::Ignored) | Err(_) => {}
                     }
                 }
-                Some(Ok(Message::Close(_))) | None => {
+                Err(reason) => {
                     fail_pending(&mut pending);
-                    return lost("The host closed the connection.", true);
-                }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => {
-                    fail_pending(&mut pending);
-                    return lost(&error.to_string(), true);
+                    return lost(&reason, true);
                 }
             },
             _ = sleep_until(deadline) => {
                 if ping.is_some() {
-                    let _ = socket
-                        .close(Some(CloseFrame {
-                            code: CloseCode::from(HEARTBEAT_TIMEOUT_CLOSE_CODE),
-                            reason: "heartbeat timed out".into(),
-                        }))
-                        .await;
+                    wire.close(Some(CloseFrame {
+                        code: CloseCode::from(HEARTBEAT_TIMEOUT_CLOSE_CODE),
+                        reason: "heartbeat timed out".into(),
+                    }))
+                    .await;
                     fail_pending(&mut pending);
-                    return lost("The host stopped answering.", true);
+                    return lost(tr!("主机没有响应。", "The host stopped answering."), true);
                 }
                 let id = next_internal;
                 next_internal += 1;
                 ping = Some(id);
                 deadline = Instant::now() + HEARTBEAT_TIMEOUT;
                 let text = rpc::request_text(id, "app.ping", &serde_json::json!({}));
-                if let Err(error) = socket.send(Message::Text(text.into())).await {
+                if let Err(error) = wire.send(text).await {
                     fail_pending(&mut pending);
-                    return lost(&error.to_string(), true);
+                    return lost(&error, true);
                 }
             }
         }
     }
 }
 
-const FORBIDDEN: &str =
-    "The host does not accept paired devices at this address. Check that remote access is on.";
+fn forbidden() -> &'static str {
+    tr!(
+        "主机没有在这个地址开放已配对设备的访问，请确认电脑上的远程访问已开启。",
+        "The host does not accept paired devices at this address. Check that remote access is on."
+    )
+}
 
 fn lost(reason: &str, was_ready: bool) -> Outcome {
     Outcome::Lost {
@@ -549,16 +653,58 @@ fn lost(reason: &str, was_ready: bool) -> Outcome {
 }
 
 enum HandshakeError {
-    /// `app.hello` refused the session.
+    /// `app.hello` refused the session, or the relay peer refused this phone's key.
     Rejected,
     Failed(String),
 }
 
 async fn handshake(
-    endpoint: &Endpoint,
-    session: &str,
+    route: &Route,
     client_name: &str,
-) -> Result<(Socket, AppInfo), HandshakeError> {
+) -> Result<(Wire, AppInfo, Option<String>), HandshakeError> {
+    match route {
+        Route::Direct { endpoint, session } => {
+            let mut wire = open_direct(endpoint).await?;
+            let hello = HelloParams {
+                client_name: client_name.to_owned(),
+                protocol_version: PROTOCOL_VERSION,
+                session: Some(session.clone()),
+            };
+            let info = say_hello(&mut wire, &hello, false).await?;
+            Ok((wire, info, None))
+        }
+        Route::Relay(relay) => {
+            let connection = arco_relay_client::connect(
+                &relay.target,
+                &relay.key,
+                relay.device_id.as_deref(),
+            )
+            .await
+            .map_err(|error| {
+                if error.is::<Untrusted>() {
+                    HandshakeError::Rejected
+                } else {
+                    HandshakeError::Failed(trf!(
+                        "无法经中继连接：{}",
+                        "Could not connect through the relay: {}",
+                        relay::describe(&error)
+                    ))
+                }
+            })?;
+            let device_id = connection.device_id().to_owned();
+            let mut wire = Wire::Relay(Box::new(connection));
+            // The relay channel authenticates the device: the hello carries no session field.
+            let hello = serde_json::json!({
+                "clientName": client_name,
+                "protocolVersion": PROTOCOL_VERSION,
+            });
+            let info = say_hello(&mut wire, &hello, true).await?;
+            Ok((wire, info, Some(device_id)))
+        }
+    }
+}
+
+async fn open_direct(endpoint: &Endpoint) -> Result<Wire, HandshakeError> {
     let failed = |reason: String| HandshakeError::Failed(reason);
     let stream = open(endpoint)
         .await
@@ -576,65 +722,91 @@ async fn handshake(
         client_async_with_config(request, stream, Some(config)),
     )
     .await
-    .map_err(|_| failed("The WebSocket upgrade timed out.".into()))?;
-    let (mut socket, _) = upgrade.map_err(|error| match error {
-        tungstenite::Error::Http(response) if response.status() == 403 => failed(FORBIDDEN.into()),
+    .map_err(|_| failed(tr!("WebSocket 升级超时。", "The WebSocket upgrade timed out.").into()))?;
+    let (socket, _) = upgrade.map_err(|error| match error {
+        tungstenite::Error::Http(response) if response.status() == 403 => {
+            failed(forbidden().into())
+        }
         error => failed(error.to_string()),
     })?;
-    let hello = HelloParams {
-        client_name: client_name.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        session: Some(session.to_owned()),
-    };
-    let text = rpc::request_text(INTERNAL_ID_BASE, "app.hello", &hello);
-    socket
-        .send(Message::Text(text.into()))
-        .await
-        .map_err(|error| failed(error.to_string()))?;
+    Ok(Wire::Direct(Box::new(socket)))
+}
+
+/// Sends `app.hello` and checks the answer before anything else uses the link.
+async fn say_hello(
+    wire: &mut Wire,
+    hello: &impl serde::Serialize,
+    relay: bool,
+) -> Result<AppInfo, HandshakeError> {
+    let failed = |reason: String| HandshakeError::Failed(reason);
+    let text = rpc::request_text(INTERNAL_ID_BASE, "app.hello", hello);
+    wire.send(text).await.map_err(failed)?;
     let reply = timeout(HELLO_TIMEOUT, async {
-        while let Some(message) = socket.next().await {
-            let message = message.map_err(|error| failed(error.to_string()))?;
-            let Message::Text(text) = message else {
-                continue;
-            };
+        loop {
+            let text = wire.recv().await.map_err(|_| {
+                failed(
+                    tr!(
+                        "登录过程中主机关闭了连接。",
+                        "The host closed the connection during sign-in."
+                    )
+                    .into(),
+                )
+            })?;
             if let Ok(Frame::Reply { id, result }) = rpc::parse_frame(text.as_str())
                 && id == INTERNAL_ID_BASE
             {
                 return Ok(result);
             }
         }
-        Err(failed(
-            "The host closed the connection during sign-in.".into(),
-        ))
     })
     .await
-    .map_err(|_| failed("The host did not answer app.hello in time.".into()))??;
+    .map_err(|_| {
+        failed(
+            tr!(
+                "主机没有及时响应 app.hello。",
+                "The host did not answer app.hello in time."
+            )
+            .into(),
+        )
+    })??;
     match reply {
         Ok(raw) => match rpc::decode(ReplyKind::Hello, raw.as_deref()) {
-            Ok(Reply::Hello(info)) => check_hello(info).map(|info| (socket, info)).map_err(failed),
+            Ok(Reply::Hello(info)) => check_hello(info, relay).map_err(failed),
             Ok(_) => unreachable!("Hello decodes to Reply::Hello"),
             Err(error) => Err(failed(error.to_string())),
         },
-        Err(error) if error.code == ErrorCode::Unauthorized => Err(HandshakeError::Rejected),
+        Err(error) if error.code == ErrorCode::Unauthorized && !relay => {
+            Err(HandshakeError::Rejected)
+        }
         Err(error) => Err(failed(error.message)),
     }
 }
 
 /// Checks every `app.hello` answer, not only the first pairing: the host must see this phone as
-/// a paired remote device speaking this protocol. Otherwise the connection never reports
+/// a paired remote device speaking this protocol, and on the relay it must guard approvals and
+/// stops with the relay action checks. Otherwise the connection never reports
 /// [`NetEvent::Ready`] and no request is sent on it.
-pub fn check_hello(info: AppInfo) -> Result<AppInfo, String> {
+pub fn check_hello(info: AppInfo, relay: bool) -> Result<AppInfo, String> {
     if info.protocol_version != PROTOCOL_VERSION {
-        return Err(format!(
+        return Err(trf!(
+            "主机的协议版本是 {}，本应用是 {PROTOCOL_VERSION}。请更新较旧的一方。",
             "The host speaks protocol version {}, this app version {PROTOCOL_VERSION}. Update the older one.",
             info.protocol_version
         ));
     }
     if !info.remote_client {
-        return Err(
+        return Err(tr!(
+            "主机没有把这次连接当作已配对设备，因此没有发送任何内容。",
             "The host did not treat this connection as a paired device, so nothing was sent."
-                .to_owned(),
-        );
+        )
+        .to_owned());
+    }
+    if relay && !info.relay_actions_v1 {
+        return Err(tr!(
+            "电脑上的 Arco 不支持中继审批保护，请先更新电脑上的 Arco。",
+            "Arco on the computer does not guard relay approvals. Update Arco on the computer first."
+        )
+        .to_owned());
     }
     Ok(info)
 }
@@ -642,11 +814,14 @@ pub fn check_hello(info: AppInfo) -> Result<AppInfo, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arco_relay_channel::{Auth, Handshake, generate_keypair};
+    use arco_relay_client::Link;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use serde_json::{Value, json};
 
     fn hello(protocol_version: u32, remote_client: bool) -> Value {
         json!({
-            "version": "1.1.3",
+            "version": "1.1.5",
             "protocolVersion": protocol_version,
             "platform": "windows",
             "hostname": "desk",
@@ -654,6 +829,10 @@ mod tests {
             "dataDir": "C:/Users/me/.arco",
             "remoteClient": remote_client,
         })
+    }
+
+    fn info(value: Value) -> AppInfo {
+        serde_json::from_value(value).unwrap()
     }
 
     /// A WebSocket host on loopback that answers every request with `result`.
@@ -691,18 +870,20 @@ mod tests {
         let address = fake_host(result);
         let origin = HostOrigin::parse(&format!("http://127.0.0.1:{}", address.port())).unwrap();
         let (sender, events) = std::sync::mpsc::channel();
-        let connection = Connection::start(
-            Endpoint::new(origin),
-            format!("{}.{}", "a".repeat(32), "b".repeat(64)),
-            "test".into(),
-            move |event| {
-                let _ = sender.send(event);
-            },
-        )
+        let route = Route::Direct {
+            endpoint: Endpoint::new(origin),
+            session: format!("{}.{}", "a".repeat(32), "b".repeat(64)),
+        };
+        let connection = Connection::start(route, "test".into(), move |event| {
+            let _ = sender.send(event);
+        })
         .unwrap();
         let outcome = loop {
             match events.recv_timeout(Duration::from_secs(20)).unwrap() {
-                NetEvent::Ready { info } => break Ok(info),
+                NetEvent::Ready { info, device_id } => {
+                    assert_eq!(device_id, None, "a direct route names no relay device");
+                    break Ok(info);
+                }
                 NetEvent::Offline { reason, .. } => break Err(reason),
                 _ => {}
             }
@@ -711,13 +892,63 @@ mod tests {
         outcome
     }
 
+    /// Both ends of an encrypted relay circuit, as the relay would bridge them: the phone's end
+    /// as a [`Wire`] and the host's end to answer on. No TLS bypass and no network.
+    async fn relay_circuit() -> (Wire, arco_relay_client::Connection) {
+        let (host_key, public) = generate_keypair().unwrap();
+        let target = Target {
+            origin: "https://relay.example.org".into(),
+            route: URL_SAFE_NO_PAD.encode([1u8; 24]),
+            host_key: public,
+        };
+        let id = URL_SAFE_NO_PAD.encode([2u8; 16]);
+        let phone_key = generate_keypair().unwrap().0;
+        let mut initiator = Handshake::initiator(&target, &phone_key, &id, None).unwrap();
+        let first = initiator.write(None).unwrap();
+        let (mut responder, message) =
+            Handshake::responder(&target, &host_key, &id, None, &first).unwrap();
+        responder.read(message).unwrap();
+        initiator.read(&responder.write(None).unwrap()).unwrap();
+        let (phone_link, host_link) = Link::test_pair().await.unwrap();
+        let mut phone = initiator.split().unwrap();
+        let mut host = responder.split().unwrap();
+        host.verify(&phone.auth(&Auth::Confirm {}).unwrap()).unwrap();
+        let accepted = Auth::Accepted {
+            device_id: "relay:phone".into(),
+            parent_id: id,
+        };
+        phone.verify(&host.auth(&accepted).unwrap()).unwrap();
+        (
+            Wire::Relay(Box::new(arco_relay_client::Connection::new(
+                phone_link,
+                phone,
+                "relay:phone".into(),
+            ))),
+            arco_relay_client::Connection::new(host_link, host, "relay:phone".into()),
+        )
+    }
+
+    async fn next_request(host: &mut arco_relay_client::Connection) -> Value {
+        let text = timeout(Duration::from_secs(5), host.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
     #[test]
     fn hello_answers_must_name_a_remote_client_of_this_protocol() {
-        assert!(check_hello(serde_json::from_value(hello(PROTOCOL_VERSION, true)).unwrap()).is_ok());
-        let local = check_hello(serde_json::from_value(hello(PROTOCOL_VERSION, false)).unwrap());
-        assert!(local.unwrap_err().contains("paired device"));
-        let newer = check_hello(serde_json::from_value(hello(PROTOCOL_VERSION + 1, true)).unwrap());
-        assert!(newer.unwrap_err().contains("protocol version"));
+        assert!(check_hello(info(hello(PROTOCOL_VERSION, true)), false).is_ok());
+        let local = check_hello(info(hello(PROTOCOL_VERSION, false)), false);
+        assert!(local.unwrap_err().contains("已配对设备"));
+        let newer = check_hello(info(hello(PROTOCOL_VERSION + 1, true)), false);
+        assert!(newer.unwrap_err().contains("协议版本"));
+        // On the relay the host must also guard approvals and stops.
+        let unguarded = check_hello(info(hello(PROTOCOL_VERSION, true)), true);
+        assert!(unguarded.unwrap_err().contains("中继审批保护"));
+        let mut guarded = hello(PROTOCOL_VERSION, true);
+        guarded["relayActionsV1"] = json!(true);
+        assert!(check_hello(info(guarded), true).is_ok());
     }
 
     #[test]
@@ -725,9 +956,85 @@ mod tests {
         let info = first_outcome(hello(PROTOCOL_VERSION, true)).unwrap();
         assert!(info.remote_client);
         let local = first_outcome(hello(PROTOCOL_VERSION, false)).unwrap_err();
-        assert!(local.contains("paired device"), "{local}");
+        assert!(local.contains("已配对设备"), "{local}");
         let newer = first_outcome(hello(PROTOCOL_VERSION + 1, true)).unwrap_err();
-        assert!(newer.contains("protocol version"), "{newer}");
+        assert!(newer.contains("协议版本"), "{newer}");
+    }
+
+    #[tokio::test]
+    async fn relay_hello_sends_no_session_and_needs_the_action_guards() {
+        for guarded in [true, false] {
+            let (mut wire, mut host) = relay_circuit().await;
+            let answer = async {
+                let request = next_request(&mut host).await;
+                assert_eq!(request["method"], "app.hello");
+                assert!(request["params"].get("session").is_none(), "{request}");
+                let mut result = hello(PROTOCOL_VERSION, true);
+                result["relayActionsV1"] = json!(guarded);
+                host.send(&json!({"id": request["id"], "result": result}).to_string())
+                    .await
+                    .unwrap();
+            };
+            let params = json!({"clientName": "test", "protocolVersion": PROTOCOL_VERSION});
+            let (outcome, ()) = tokio::join!(say_hello(&mut wire, &params, true), answer);
+            match outcome {
+                Ok(info) => assert!(guarded && info.relay_actions_v1),
+                Err(HandshakeError::Failed(reason)) => {
+                    assert!(!guarded && reason.contains("中继审批保护"), "{reason}");
+                }
+                Err(HandshakeError::Rejected) => panic!("refused, not rejected"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_frames_reach_the_session_and_a_lost_circuit_fails_pending_requests() {
+        let (wire, mut host) = relay_circuit().await;
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        let (sender, events) = std::sync::mpsc::channel();
+        let sink = move |event: NetEvent| {
+            let _ = sender.send(event);
+        };
+        let text = rpc::request_text(7, "threads.list", &json!({}));
+        commands
+            .send(Command::Request {
+                id: 7,
+                kind: ReplyKind::Empty,
+                text,
+            })
+            .unwrap();
+        commands
+            .send(Command::Request {
+                id: 8,
+                kind: ReplyKind::Empty,
+                text: rpc::request_text(8, "app.presence", &json!({"visible": true})),
+            })
+            .unwrap();
+        let host_side = async {
+            let first = next_request(&mut host).await;
+            assert_eq!(first["id"], 7);
+            host.send(&json!({"event": "app.resync", "data": {}}).to_string())
+                .await
+                .unwrap();
+            host.send(&json!({"id": 7, "result": {}}).to_string())
+                .await
+                .unwrap();
+            let second = next_request(&mut host).await;
+            assert_eq!(second["method"], "app.presence");
+            // The circuit drops before request 8 is answered.
+            drop(host);
+        };
+        let (outcome, ()) = tokio::join!(pump(wire, &mut receiver, &sink), host_side);
+        assert!(matches!(outcome, Outcome::Lost { was_ready: true, .. }));
+        let events: Vec<NetEvent> = events.try_iter().collect();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                NetEvent::Event(event),
+                NetEvent::Reply { id: 7, result: Ok(Reply::Empty) },
+                NetEvent::Reply { id: 8, result: Err(Failure::Disconnected) },
+            ] if matches!(**event, ServerEvent::AppResync {})
+        ), "{events:?}");
     }
 
     #[test]

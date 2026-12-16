@@ -58,6 +58,7 @@ fn main() {
     let record = HostRecord {
         id: random::hex(8),
         origin: link.origin.clone(),
+        relay: None,
         label: link.origin.host().to_owned(),
         device_name: request.device_name,
         device_id: pairing::device_id(&session.session).unwrap().to_owned(),

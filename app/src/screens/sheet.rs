@@ -1,7 +1,10 @@
 //! The bottom sheet that lists every option value, option, request choice or agent. Screens with
 //! room for a few chips or buttons open it for the rest, so no entry is cut off.
 
-use arco_mobile_core::proto::{AuthState, PermissionOptionKind, RequestBody, RequestResolution};
+use arco_mobile_core::{
+    proto::{AuthState, PermissionOptionKind, RequestBody, RequestResolution},
+    tr,
+};
 use makepad_widgets::*;
 
 use crate::state::{AppAction, AppState, Picker};
@@ -41,7 +44,7 @@ pub fn picker_rows(state: &AppState) -> (String, Vec<SheetRow>) {
                         ""
                     };
                     let danger = if choice.danger {
-                        " (relaxes safeguards)"
+                        tr!("（放宽安全限制）", " (relaxes safeguards)")
                     } else {
                         ""
                     };
@@ -71,7 +74,7 @@ pub fn picker_rows(state: &AppState) -> (String, Vec<SheetRow>) {
                     }),
                 })
                 .collect();
-            ("Options".to_owned(), rows)
+            (tr!("全部选项", "Options").to_owned(), rows)
         }
         Picker::Request { request_id } => {
             let Some((title, options)) = state
@@ -99,7 +102,11 @@ pub fn picker_rows(state: &AppState) -> (String, Vec<SheetRow>) {
                     );
                     SheetRow {
                         title: option.label.clone(),
-                        detail: if reject { "Declines the request".into() } else { String::new() },
+                        detail: if reject {
+                            tr!("拒绝这个请求", "Declines the request").into()
+                        } else {
+                            String::new()
+                        },
                         action: AppAction::Respond {
                             request_id: request_id.clone(),
                             resolution: RequestResolution::Selected {
@@ -122,7 +129,9 @@ pub fn picker_rows(state: &AppState) -> (String, Vec<SheetRow>) {
                 .map(|agent| {
                     let chosen = session.new_thread.agent_id.as_deref() == Some(agent.id.as_str());
                     let detail = match agent.auth.state {
-                        AuthState::Required => "Needs a sign-in on the host".to_owned(),
+                        AuthState::Required => {
+                            tr!("需要在电脑上登录", "Needs a sign-in on the host").to_owned()
+                        }
                         _ => agent.error.clone().unwrap_or_default(),
                     };
                     SheetRow {
@@ -132,7 +141,7 @@ pub fn picker_rows(state: &AppState) -> (String, Vec<SheetRow>) {
                     }
                 })
                 .collect();
-            ("Agent".to_owned(), rows)
+            (tr!("选择智能体", "Agent").to_owned(), rows)
         }
     }
 }

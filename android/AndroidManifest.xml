@@ -14,7 +14,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
 
-    <!-- Arco's own Rust sockets enforce the opt-in private LAN HTTP policy. -->
+    <!-- Arco's own Rust sockets enforce the opt-in private LAN HTTP policy. The light theme keeps
+         the status bar visible; the patched activity paints it in the page color. -->
     <application
         android:allowBackup="false"
         android:debuggable="false"
@@ -23,7 +24,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="Arco Mobile"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:usesCleartextTraffic="false">
         <activity
             android:name=".MakepadApp"

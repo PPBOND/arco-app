@@ -72,8 +72,11 @@ def assemble(metadata, package, executable, target, sdk, platform_name, bundle, 
         "--target-device", "iphone", "--app-icon", "AppIcon",
         "--output-partial-info-plist", partial_plist)
 
+    # The interface is Chinese or English; system prompts such as the camera one follow.
+    shutil.copytree(IOS / "zh-Hans.lproj", bundle / "zh-Hans.lproj")
     info = plistlib.loads((IOS / "Info.plist").read_bytes())
     info.update(plistlib.loads(partial_plist.read_bytes()))
+    info.setdefault("CFBundleLocalizations", ["en", "zh-Hans"])
     info.update(CFBundleExecutable=APP, CFBundleShortVersionString=package["version"],
                 CFBundleSupportedPlatforms=[platform_name], MinimumOSVersion=MIN_IOS)
     plist = bundle / "Info.plist"

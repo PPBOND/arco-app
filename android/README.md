@@ -3,7 +3,7 @@
 Arco Mobile uses the shared Rust app and the Makepad activity. The package is `dev.arco.mobile`,
 the minimum Android version is 11 (API 30) and the target is API 33. The pinned Makepad activity
 uses API 30 window insets for the keyboard. The manifest asks for Internet access and for the
-camera, which only scans the pairing QR code and is optional hardware, disables debugging and
+camera, which only scans the relay invitation or pairing QR code and is optional hardware, disables debugging and
 backups and uses Arco's launcher icons. The camera permission is requested when the scan screen
 opens. Arco's Rust transport separately checks and confirms private LAN HTTP connections.
 
@@ -68,7 +68,9 @@ before the app sees the key. Back closes a sheet or goes back a screen; with not
 moves its task to the back through the activity, like Android does for launcher activities. The
 activity gains `arcoPickImage`: the system picker (`ACTION_GET_CONTENT`, no storage permission)
 returns one image, which is decoded at most 1568 px long, turned upright by its EXIF orientation
-and handed to Rust as JPEG through `MakepadNative.arcoImagePicked`. The build writes
+and handed to Rust as JPEG through `MakepadNative.arcoImagePicked`. The manifest uses a light
+theme that keeps the status bar, and the activity paints the status and navigation bars in the
+page color with dark icons, so no black band covers the camera cutout. The build writes
 `target/makepad-android-apk/arco-mobile/apk/arco_mobile.apk`. Check that it contains
 `lib/arm64-v8a/libmakepad.so` and `assets/makepad/makepad_widgets/resources/`.
 
@@ -108,12 +110,16 @@ x86_64 images with ARM translation also run it) or a test device. Specify its se
 `adb -s <serial>` command. Install the test APK, launch `dev.arco.mobile/.MakepadApp`, check that
 the launcher stays open and review the log for Java exceptions and native crashes.
 
-Pair with the disposable Arco Core fixture by pasting a link and by typing the host and code.
+Pair through a test relay by scanning the computer's `ARCO1.` invitation, compare the code
+groups on both screens, deny once and allow once, then reconnect after killing the app. Pair with
+the disposable Arco Core fixture by pasting a link and by typing the host and code.
 Relaunch to check that the device kept its credential. Type a draft, kill the app and reopen to
 check the draft. Open a long thread and page back to its first item. Turn the network off while a
 message is in flight and on again; the draft stays and the message arrives at most once. Answer a
 pending approval in its own conversation. Press Back with the keyboard open, with a sheet open, on
-an inner screen and on the host list. Scan the pairing QR code with the camera, once with the
-permission granted and once denied (the link can still be typed). Attach a photo taken in portrait
+an inner screen and on the host list. Scan a QR code with the camera, once with the permission
+granted and once denied (the invitation can still be pasted). Check that the status bar shows dark
+icons on the page color and that the interface follows the phone's language (Chinese, or English
+for another language). Attach a photo taken in portrait
 to a message for an agent that accepts images and check it arrives upright. Record the Android
 version, ABI and result of each scenario.

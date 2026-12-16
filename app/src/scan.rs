@@ -2,13 +2,13 @@
 //!
 //! Makepad delivers camera frames on its capture thread: the luminance plane on Android (YUV
 //! 4:2:0) and packed YUYV on iOS, whatever format was chosen. Every fourth frame is searched for a
-//! QR code; every third becomes a small grey preview. Only a code that holds a pairing link with
-//! a pairing code counts. It then fills the pairing form, where the user still sees the address
+//! QR code; every third becomes a small grey preview. Only a code that holds a relay invitation,
+//! or a pairing link with a pairing code, counts. It then fills the pairing form, where the user still sees the address
 //! the code goes to and confirms, exactly as for a pasted link.
 
 use std::sync::{Arc, Mutex};
 
-use arco_mobile_core::pairing;
+use arco_mobile_core::{pairing, relay};
 use makepad_widgets::*;
 
 /// The long side the decoder looks at. Larger frames are sampled down to it.
@@ -72,7 +72,7 @@ pub fn luma(bytes: &[u8], width: usize, height: usize, packed_yuyv: bool) -> Opt
     })
 }
 
-/// The pairing link in a QR code of the frame, if there is one.
+/// The relay invitation or pairing link in a QR code of the frame, if there is one.
 pub fn find_pairing_link(luma: &Luma) -> Option<String> {
     let factor = luma.width.max(luma.height).div_ceil(DECODE_SIDE).max(1);
     let (width, height) = (luma.width / factor, luma.height / factor);
@@ -81,8 +81,13 @@ pub fn find_pairing_link(luma: &Luma) -> Option<String> {
     });
     image.detect_grids().into_iter().find_map(|grid| {
         let (_, text) = grid.decode().ok()?;
-        let link = pairing::parse_link(text.trim()).ok()?;
-        link.code.is_some().then(|| text.trim().to_owned())
+        let text = text.trim();
+        // A relay invitation is checked in full, expiry included, on the pairing screen.
+        if relay::invitation_text(text).is_some() {
+            return Some(text.to_owned());
+        }
+        let link = pairing::parse_link(text).ok()?;
+        link.code.is_some().then(|| text.to_owned())
     })
 }
 
@@ -281,6 +286,19 @@ mod tests {
             let plane = luma(&bytes, 640, 480, false).unwrap();
             assert_eq!(find_pairing_link(&plane), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_relay_invitation_in_a_camera_frame_is_found() {
+        // As long as a real invitation: a JSON package of about 350 characters.
+        let invitation = format!("ARCO1.{}", "eyJ2IjoxLCJvcmlnaW4iOiJodHRwczovL3JlbGF5LmV4YW1wbGUub3JnIn0".repeat(5));
+        let bytes = frame(&invitation, 1280, 720, 1280, 8);
+        let plane = luma(&bytes, 1280, 720, false).unwrap();
+        assert_eq!(find_pairing_link(&plane).as_deref(), Some(invitation.as_str()));
+        let link = format!("https://web.example.org/relay.html#{invitation}");
+        let bytes = frame(&link, 1280, 720, 1280, 8);
+        let plane = luma(&bytes, 1280, 720, false).unwrap();
+        assert_eq!(find_pairing_link(&plane).as_deref(), Some(link.as_str()));
     }
 
     #[test]

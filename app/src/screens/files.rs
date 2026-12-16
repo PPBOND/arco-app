@@ -1,10 +1,13 @@
 //! Read-only workspace browsing: Git changes, folders, file previews and single-file diffs. The
 //! same list picks a host file to attach to a draft.
 
-use arco_mobile_core::proto::rpc::FilePreviewContent;
+use arco_mobile_core::{proto::rpc::FilePreviewContent, tr, trf};
 use makepad_widgets::*;
 
-use crate::state::{AppAction, AppState};
+use crate::{
+    state::{AppAction, AppState},
+    style,
+};
 
 live_design! {
     use link::theme::*;
@@ -15,13 +18,14 @@ live_design! {
     EntryRow = <ListRow> {
         flow: Right, spacing: 10
         align: {y: 0.5}
-        padding: {left: 16, right: 16, top: 10, bottom: 10}
+        margin: {left: 14, right: 14, top: 3, bottom: 3}
+        padding: {left: 14, right: 14, top: 11, bottom: 11}
         icon = <Icon> {
             icon_walk: { width: 20, height: 20 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/file.svg"), color: #98A2B3 }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/file.svg"), color: (ARCO_FAINT) }
         }
         name = <ArcoText> { width: Fill, draw_text: { wrap: Ellipsis } }
-        tag = <MutedText> {}
+        tag = <SmallText> { draw_text: { color: (ARCO_ACCENT) } }
     }
 
     pub FilesScreen = {{FilesScreen}} {
@@ -29,28 +33,26 @@ live_design! {
         flow: Down
         <View> {
             width: Fill, height: Fit
-            flow: Down, spacing: 4
-            padding: {left: 16, right: 16, top: 10, bottom: 6}
-            mode = <ErrorText> { width: Fill }
+            flow: Down, spacing: 6
+            padding: {left: 18, right: 16, top: 4, bottom: 6}
+            mode = <ArcoText> { width: Fill, draw_text: { color: (ARCO_PRIMARY), text_style: { font_size: 10.0 } } }
             git = <MutedText> { width: Fill }
             location = <View> {
                 width: Fill, height: Fit
                 spacing: 8, align: {y: 0.5}
-                up = <QuietButton> { text: "Up" }
+                up = <ChipButton> {
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/back.svg") }
+                }
                 path = <StrongText> { width: Fill, draw_text: { wrap: Ellipsis } }
             }
             error = <ErrorText> { width: Fill }
         }
         list = <PortalList> {
             width: Fill, height: Fill
-            Section = <View> {
-                width: Fill, height: Fit
-                padding: {left: 16, right: 16, top: 12, bottom: 4}
-                text = <MutedText> {}
-            }
+            Section = <SectionTitle> {}
             Change = <EntryRow> {}
             Folder = <EntryRow> {
-                icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: #667085 } }
+                icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: (ARCO_MUTED) } }
             }
             File = <EntryRow> {}
         }
@@ -79,7 +81,7 @@ live_design! {
         <View> {
             width: Fill, height: Fit
             flow: Down, spacing: 4
-            padding: {left: 16, right: 16, top: 10, bottom: 8}
+            padding: {left: 18, right: 16, top: 2, bottom: 8}
             path = <StrongText> { width: Fill }
             note = <MutedText> { width: Fill }
         }
@@ -109,12 +111,16 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
             .as_ref()
             .filter(|status| !status.files.is_empty())
     {
-        rows.push(Row::Section(format!("Changes ({})", status.files.len())));
+        rows.push(Row::Section(trf!(
+            "改动（{}）",
+            "Changes ({})",
+            status.files.len()
+        )));
         rows.extend(status.files.iter().map(|change| Row::Change {
             path: &change.path,
             status: &change.status,
         }));
-        rows.push(Row::Section("Files".to_owned()));
+        rows.push(Row::Section(tr!("文件", "Files").to_owned()));
     }
     rows.extend(files.entries.iter().map(|entry| {
         if entry.is_dir {
@@ -185,22 +191,30 @@ impl Widget for FilesScreen {
             && let Some(files) = state.session().map(|session| &session.files)
         {
             let mode = if state.attach_to.is_some() {
-                "Tap a file to attach it. The agent reads it on the host."
+                tr!(
+                    "点一个文件附加到消息里。智能体会在电脑上读取它。",
+                    "Tap a file to attach it. The agent reads it on the host."
+                )
             } else {
                 ""
             };
-            self.label(ids!(mode)).set_text(cx, mode);
+            self.label(ids!(mode)).set_visible(cx, !mode.is_empty());
+            style::set_label(cx, &self.label(ids!(mode)), mode);
             let git = match &files.status {
-                Some(status) if status.is_repo => format!(
+                Some(status) if status.is_repo => trf!(
+                    "分支 {} · {}",
                     "Branch {} · {}",
-                    status.branch.as_deref().unwrap_or("(detached)"),
+                    status
+                        .branch
+                        .as_deref()
+                        .unwrap_or(tr!("（游离）", "(detached)")),
                     if status.dirty {
-                        "uncommitted changes"
+                        tr!("有未提交的改动", "uncommitted changes")
                     } else {
-                        "clean"
+                        tr!("没有改动", "clean")
                     }
                 ),
-                Some(_) => "Not a Git repository".to_owned(),
+                Some(_) => tr!("不是 Git 仓库", "Not a Git repository").to_owned(),
                 None => String::new(),
             };
             self.label(ids!(git)).set_text(cx, &git);
@@ -210,10 +224,12 @@ impl Widget for FilesScreen {
                 files.dir.as_str()
             };
             self.label(ids!(path)).set_text(cx, path);
-            self.button(ids!(up)).set_visible(cx, !files.dir.is_empty());
+            let up = self.button(ids!(up));
+            up.set_visible(cx, !files.dir.is_empty());
+            style::set_button(cx, &up, tr!("上一级", "Up"));
             let error = match (&files.error, files.loading) {
                 (Some(error), _) => error.clone(),
-                (None, true) => "Loading…".to_owned(),
+                (None, true) => tr!("正在加载…", "Loading…").to_owned(),
                 (None, false) => String::new(),
             };
             self.label(ids!(error)).set_text(cx, &error);
@@ -240,12 +256,13 @@ impl Widget for FilesScreen {
                     Row::Section(text) => {
                         let item = list.item(cx, index, live_id!(Section));
                         item.label(ids!(text)).set_text(cx, text);
+                        item.label(ids!(count)).set_text(cx, "");
                         item
                     }
                     Row::Change { path, status } => {
                         let item = list.item(cx, index, live_id!(Change));
                         item.label(ids!(name)).set_text(cx, path);
-                        item.label(ids!(tag)).set_text(cx, status);
+                        item.label(ids!(tag)).set_text(cx, change_label(status));
                         item
                     }
                     Row::Folder { name, .. } => {
@@ -265,6 +282,22 @@ impl Widget for FilesScreen {
             }
         }
         DrawStep::done()
+    }
+}
+
+/// A Git change status as the host reports it, in the interface language when it is a known one.
+fn change_label(status: &str) -> &str {
+    match status {
+        "modified" => tr!("已修改", "modified"),
+        "added" => tr!("新增", "added"),
+        "deleted" => tr!("已删除", "deleted"),
+        "renamed" => tr!("已重命名", "renamed"),
+        "copied" => tr!("已复制", "copied"),
+        "untracked" => tr!("未跟踪", "untracked"),
+        "replaced" => tr!("已替换", "replaced"),
+        "conflicted" | "unmerged" => tr!("有冲突", "conflicted"),
+        "typechange" => tr!("类型改变", "type changed"),
+        other => other,
     }
 }
 
@@ -341,15 +374,16 @@ impl PreviewScreen {
         };
         self.label(ids!(path)).set_text(cx, &preview.path);
         let (note, text, diff) = if preview.loading {
-            ("Loading…".to_owned(), String::new(), false)
+            (tr!("正在加载…", "Loading…").to_owned(), String::new(), false)
         } else if let Some(error) = &preview.error {
             (error.clone(), String::new(), false)
         } else if let Some(diff) = &preview.diff {
             let note = match (diff.binary, diff.truncated) {
-                (true, _) => "Binary file; no text diff.".to_owned(),
-                (false, true) => "Uncommitted changes (shortened).".to_owned(),
-                (false, false) => "Uncommitted changes.".to_owned(),
-            };
+                (true, _) => tr!("二进制文件，没有文本差异。", "Binary file; no text diff."),
+                (false, true) => tr!("未提交的改动（已截断）。", "Uncommitted changes (shortened)."),
+                (false, false) => tr!("未提交的改动。", "Uncommitted changes."),
+            }
+            .to_owned();
             let text = diff
                 .diff
                 .clone()
@@ -362,14 +396,19 @@ impl PreviewScreen {
                     text, truncated, ..
                 } => {
                     let note = if *truncated {
-                        format!("{} bytes, showing the first part.", file.size_bytes)
+                        trf!(
+                            "{} 字节，只显示前一部分。",
+                            "{} bytes, showing the first part.",
+                            file.size_bytes
+                        )
                     } else {
-                        format!("{} bytes", file.size_bytes)
+                        trf!("{} 字节", "{} bytes", file.size_bytes)
                     };
                     (note, text.clone(), false)
                 }
                 FilePreviewContent::Image { mime_type, .. } => (
-                    format!(
+                    trf!(
+                        "{mime_type} 图片，{} 字节。暂不支持预览图片。",
                         "{mime_type} image, {} bytes. Image preview is not available yet.",
                         file.size_bytes
                     ),

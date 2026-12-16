@@ -1,8 +1,11 @@
 //! Text for timeline lines. Pure functions, so the wording is tested without a window.
 
-use arco_mobile_core::proto::{
-    ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel, PermissionOptionKind,
-    PlanStatus, RequestBody, RequestResolution, StopReason, ToolCall, ToolContent, ToolStatus,
+use arco_mobile_core::{
+    proto::{
+        ContentBlock, InteractionRequest, Item, ItemKind, NoticeLevel, PermissionOptionKind,
+        PlanStatus, RequestBody, RequestResolution, StopReason, ToolCall, ToolContent, ToolStatus,
+    },
+    tr, trf,
 };
 
 /// Long tool output is cut for display; the full text stays on the host.
@@ -15,7 +18,7 @@ pub fn user_content(content: &[ContentBlock]) -> (String, String) {
     for block in content {
         match block {
             ContentBlock::Text { text: body } => text.push(body.as_str()),
-            ContentBlock::Image { .. } => text.push("*[image]*"),
+            ContentBlock::Image { .. } => text.push(tr!("［图片］", "[image]")),
             ContentBlock::File { path, name } => {
                 files.push(name.clone().unwrap_or_else(|| path.clone()));
             }
@@ -24,26 +27,30 @@ pub fn user_content(content: &[ContentBlock]) -> (String, String) {
     let files = if files.is_empty() {
         String::new()
     } else {
-        format!("Files: {}", files.join(", "))
+        trf!("文件：{}", "Files: {}", files.join(", "))
     };
     (text.join("\n\n"), files)
 }
 
 /// One line describing a tool call: its state and title.
 pub fn tool_summary(call: &ToolCall) -> String {
-    let state = match call.status {
-        ToolStatus::Pending => "Waiting",
-        ToolStatus::InProgress => "Running",
-        ToolStatus::Completed => "Done",
-        ToolStatus::Failed => "Failed",
-        ToolStatus::Cancelled => "Cancelled",
-    };
+    let state = tool_state(call.status);
     let title = if call.title.trim().is_empty() {
-        call.name.as_deref().unwrap_or("Tool")
+        call.name.as_deref().unwrap_or(tr!("工具", "Tool"))
     } else {
         call.title.as_str()
     };
     format!("{state} · {}", first_line(title))
+}
+
+pub fn tool_state(status: ToolStatus) -> &'static str {
+    match status {
+        ToolStatus::Pending => tr!("等待中", "Waiting"),
+        ToolStatus::InProgress => tr!("运行中", "Running"),
+        ToolStatus::Completed => tr!("完成", "Done"),
+        ToolStatus::Failed => tr!("失败", "Failed"),
+        ToolStatus::Cancelled => tr!("已取消", "Cancelled"),
+    }
 }
 
 /// The expanded body of a tool call: terminal output, diffs, text and locations. It is built
@@ -93,7 +100,10 @@ pub fn tool_details(call: &ToolCall) -> String {
                     push_capped(&mut out, &format!("$ {command}\n"));
                 }
                 if output_deferred == &Some(true) {
-                    out.push_str("(Output is on the host and was not loaded.)");
+                    out.push_str(tr!(
+                        "（输出在电脑上，没有加载。）",
+                        "(Output is on the host and was not loaded.)"
+                    ));
                 } else {
                     push_capped(&mut out, output);
                 }
@@ -101,7 +111,7 @@ pub fn tool_details(call: &ToolCall) -> String {
                     out.push_str(&format!("\n[exit {code}]"));
                 }
             }
-            ToolContent::Image { .. } => out.push_str("[image]"),
+            ToolContent::Image { .. } => out.push_str(tr!("［图片］", "[image]")),
         }
     }
     for location in &call.locations {
@@ -117,7 +127,7 @@ pub fn tool_details(call: &ToolCall) -> String {
         }
     }
     if out.is_empty() {
-        out.push_str("No output.");
+        out.push_str(tr!("没有输出。", "No output."));
     }
     truncate(out, DETAIL_LIMIT)
 }
@@ -169,13 +179,13 @@ pub fn permission_options(request: &InteractionRequest) -> Vec<(String, bool)> {
 pub fn resolution_label(request: &InteractionRequest) -> Option<String> {
     let resolution = request.resolution.as_ref()?;
     Some(match resolution {
-        RequestResolution::Cancelled => "Dismissed".to_owned(),
+        RequestResolution::Cancelled => tr!("已忽略", "Dismissed").to_owned(),
         RequestResolution::Answered { answers } => {
             let answers: Vec<&str> = answers.values().flatten().map(String::as_str).collect();
             if answers.is_empty() {
-                "Answered".to_owned()
+                tr!("已回答", "Answered").to_owned()
             } else {
-                format!("Answered: {}", answers.join(", "))
+                trf!("已回答：{}", "Answered: {}", answers.join("，"))
             }
         }
         RequestResolution::Selected { option_id } => {
@@ -186,7 +196,7 @@ pub fn resolution_label(request: &InteractionRequest) -> Option<String> {
                     .map_or(option_id.as_str(), |option| option.label.as_str()),
                 RequestBody::Questions { .. } => option_id.as_str(),
             };
-            format!("Chose: {label}")
+            trf!("已选择：{label}", "Chose: {label}")
         }
     })
 }
@@ -205,22 +215,33 @@ pub fn turn_end(
     duration_ms: Option<u64>,
     tokens: Option<(u64, u64)>,
 ) -> String {
-    let mut parts = vec![match stop_reason {
-        StopReason::EndTurn => "Finished".to_owned(),
-        StopReason::Cancelled => "Stopped".to_owned(),
-        StopReason::MaxTokens => "Stopped at the output limit".to_owned(),
-        StopReason::Refusal => "The model declined".to_owned(),
-        StopReason::Error => "Ended with an error".to_owned(),
-    }];
+    let mut parts = vec![
+        match stop_reason {
+            StopReason::EndTurn => tr!("已完成", "Finished"),
+            StopReason::Cancelled => tr!("已停止", "Stopped"),
+            StopReason::MaxTokens => tr!("达到输出上限后停止", "Stopped at the output limit"),
+            StopReason::Refusal => tr!("模型拒绝了请求", "The model declined"),
+            StopReason::Error => tr!("出错结束", "Ended with an error"),
+        }
+        .to_owned(),
+    ];
     if let Some(ms) = duration_ms {
         parts.push(if ms < 60_000 {
-            format!("{:.1} s", ms as f64 / 1000.0)
+            trf!("{:.1} 秒", "{:.1} s", ms as f64 / 1000.0)
         } else {
-            format!("{} min {} s", ms / 60_000, (ms % 60_000) / 1000)
+            trf!(
+                "{} 分 {} 秒",
+                "{} min {} s",
+                ms / 60_000,
+                (ms % 60_000) / 1000
+            )
         });
     }
     if let Some((input, output)) = tokens {
-        parts.push(format!("{input} in / {output} out"));
+        parts.push(trf!(
+            "输入 {input} / 输出 {output}",
+            "{input} in / {output} out"
+        ));
     }
     parts.join(" · ")
 }
@@ -288,10 +309,10 @@ mod tests {
             output_deferred: Some(true),
             exit_code: Some(0),
         }]);
-        assert_eq!(tool_summary(&terminal), "Running · Run tests");
+        assert_eq!(tool_summary(&terminal), "运行中 · Run tests");
         assert_eq!(
             tool_details(&terminal),
-            "$ cargo test\n(Output is on the host and was not loaded.)\n[exit 0]"
+            "$ cargo test\n（输出在电脑上，没有加载。）\n[exit 0]"
         );
         let diff = call(vec![ToolContent::Diff {
             path: "a.rs".into(),
@@ -300,7 +321,7 @@ mod tests {
             unified: None,
         }]);
         assert_eq!(tool_details(&diff), "--- a.rs\n+++ a.rs\n-old\n+new\n");
-        assert_eq!(tool_details(&call(Vec::new())), "No output.");
+        assert_eq!(tool_details(&call(Vec::new())), "没有输出。");
     }
 
     #[test]
@@ -361,11 +382,11 @@ mod tests {
         request.resolution = Some(RequestResolution::Selected {
             option_id: "allow".into(),
         });
-        assert_eq!(resolution_label(&request).unwrap(), "Chose: Allow once");
+        assert_eq!(resolution_label(&request).unwrap(), "已选择：Allow once");
         request.resolution = Some(RequestResolution::Answered {
             answers: BTreeMap::from([("q".to_owned(), vec!["Red".to_owned()])]),
         });
-        assert_eq!(resolution_label(&request).unwrap(), "Answered: Red");
+        assert_eq!(resolution_label(&request).unwrap(), "已回答：Red");
     }
 
     #[test]
@@ -380,18 +401,18 @@ mod tests {
             },
         ]);
         assert_eq!(text, "Look at @src/lib.rs");
-        assert_eq!(files, "Files: lib.rs");
+        assert_eq!(files, "文件：lib.rs");
     }
 
     #[test]
     fn turn_ends_report_reason_time_and_tokens() {
         assert_eq!(
             turn_end(StopReason::EndTurn, Some(4_000), Some((12, 7))),
-            "Finished · 4.0 s · 12 in / 7 out"
+            "已完成 · 4.0 秒 · 输入 12 / 输出 7"
         );
         assert_eq!(
             turn_end(StopReason::Cancelled, Some(125_000), None),
-            "Stopped · 2 min 5 s"
+            "已停止 · 2 分 5 秒"
         );
     }
 }

@@ -4,8 +4,10 @@
 // Adapted from Moly Kit v0.2.4 `widgets/prompt_input.rs`. Changes for Arco: a plain multiline text
 // input instead of the command popup input; the attach button picks a file inside the host
 // project, and an image button adds a phone image for agents that accept images; no model
-// selector, speech or realtime buttons. The send and stop task switch is kept.
+// selector, speech or realtime buttons. The send and stop task switch is kept. Colors, icons and
+// the placeholder follow Kettu's phone composer and the interface language.
 
+use arco_mobile_core::{tr, trf};
 use makepad_widgets::*;
 
 live_design! {
@@ -29,9 +31,9 @@ live_design! {
             instance enabled: 1.0
             fn get_color(self) -> vec4 {
                 if self.enabled == 0.0 {
-                    return #D0D5DD;
+                    return #D6D4CD;
                 }
-                return #3451D1;
+                return #F2661B;
             }
 
             fn pixel(self) -> vec4 {
@@ -60,31 +62,31 @@ live_design! {
         icon_walk: { width: 20, height: 20, margin: 0 }
         draw_icon: {
             svg_file: dep("crate://self/resources/icons/attach.svg")
-            color: #344054
-            color_hover: #101828
-            color_down: #3451D1
+            color: #85837C
+            color_hover: #1C1C1A
+            color_down: #3366E6
         }
         draw_bg: {
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, min(self.rect_size.x, self.rect_size.y) * 0.5);
-                sdf.fill(mix(#0000, #E4E7EC, self.down));
+                sdf.fill(mix(#0000, #F0EFEA, self.down));
                 return sdf.result;
             }
         }
     }
 
     pub PromptInput = {{PromptInput}} <RoundedView> {
-        send_icon: dep("crate://self/resources/kit/send.svg"),
-        stop_icon: dep("crate://self/resources/kit/stop.svg"),
+        send_icon: dep("crate://self/resources/icons/up.svg"),
+        stop_icon: dep("crate://self/resources/icons/stop.svg"),
         width: Fill, height: Fit
         flow: Down
         spacing: 4
-        padding: {top: 6, bottom: 6, left: 8, right: 8}
+        padding: {top: 8, bottom: 8, left: 10, right: 8}
         draw_bg: {
             color: #fff,
             border_radius: 10.0,
-            border_color: #D0D5DD,
+            border_color: #E3E1DA,
             border_size: 1.0,
         }
         files_row = <View> {
@@ -96,12 +98,11 @@ live_design! {
             files = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { wrap: Ellipsis, text_style: <THEME_FONT_REGULAR> { font_size: 9.0 }, color: #344054 }
+                draw_text: { wrap: Ellipsis, text_style: <THEME_FONT_REGULAR> { font_size: 9.0 }, color: #x45433E }
             }
             clear_files = <ButtonFlat> {
                 padding: {left: 6, right: 6, top: 2, bottom: 2}
-                text: "Remove"
-                draw_text: { color: #B42318, text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+                draw_text: { color: #D14343, text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
             }
         }
         center = <View> {
@@ -118,7 +119,6 @@ live_design! {
                 width: Fill
                 height: Fit { min: 36, max: 160 }
                 padding: {top: 8, bottom: 8, left: 4, right: 4}
-                empty_text: "Message"
                 is_multiline: true
                 autocapitalize: Sentences
                 draw_bg: {
@@ -127,20 +127,20 @@ live_design! {
                     }
                 }
                 draw_text: {
-                    color: #101828
-                    color_hover: #101828
-                    color_focus: #101828
-                    color_empty: #98A2B3
-                    color_empty_focus: #98A2B3
+                    color: #1C1C1A
+                    color_hover: #1C1C1A
+                    color_focus: #1C1C1A
+                    color_empty: #AFADA6
+                    color_empty_focus: #AFADA6
                     text_style: {font_size: 11}
                 }
                 draw_selection: {
-                    color: #d9e7e9
-                    color_hover: #d9e7e9
-                    color_focus: #d9e7e9
+                    color: #C9D6FB
+                    color_hover: #C9D6FB
+                    color_focus: #C9D6FB
                 }
                 draw_cursor: {
-                    color: #000
+                    color: #3366E6
                 }
             }
             submit = <SubmitButton> {}
@@ -202,6 +202,11 @@ impl Widget for PromptInput {
         let amount = if self.enabled { 1.0 } else { 0.0 };
         button.apply_over(cx, live! { draw_bg: { enabled: (amount) } });
         button.set_enabled(cx, self.enabled);
+        crate::style::set_placeholder(
+            cx,
+            &self.text_input(ids!(text_input)),
+            tr!("给智能体发消息", "Message the agent"),
+        );
         self.deref.draw_walk(cx, scope, walk)
     }
 }
@@ -251,17 +256,18 @@ impl PromptInput {
     pub fn set_files(&mut self, cx: &mut Cx, files: &[String], images: usize) {
         let mut parts: Vec<String> = Vec::new();
         if images > 0 {
-            parts.push(if images == 1 {
-                "1 image".to_owned()
-            } else {
-                format!("{images} images")
-            });
+            parts.push(trf!("{images} 张图片", "{images} image(s)"));
         }
         parts.extend(files.iter().cloned());
         self.view(ids!(files_row))
             .set_visible(cx, !parts.is_empty());
         self.label(ids!(files))
-            .set_text(cx, &format!("Attached: {}", parts.join(", ")));
+            .set_text(cx, &trf!("附件：{}", "Attached: {}", parts.join("，")));
+        let clear = self.button(ids!(clear_files));
+        let remove = tr!("移除", "Remove");
+        if clear.text() != remove {
+            clear.set_text(cx, remove);
+        }
     }
 
     pub fn set_attach_visible(&mut self, cx: &mut Cx, visible: bool) {

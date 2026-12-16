@@ -3,6 +3,7 @@
 use arco_mobile_core::{
     proto::AuthState,
     session::{Delivery, Draft},
+    tr, trf,
 };
 use makepad_widgets::*;
 
@@ -10,7 +11,7 @@ use crate::{
     kit::prompt_input::{PromptInputWidgetExt, Task},
     screens::{chat::option_chips, sheet},
     state::{AppAction, AppState, Picker},
-    style,
+    style::{self, set_label},
 };
 
 live_design! {
@@ -32,11 +33,11 @@ live_design! {
                 flow: Down, spacing: 12
                 padding: 16
                 <Card> {
-                    <StrongText> { text: "Project" }
+                    project_title = <StrongText> {}
                     project = <MutedText> { width: Fill }
                 }
                 <Card> {
-                    <StrongText> { text: "Agent" }
+                    agent_title = <StrongText> {}
                     agents = <View> {
                         width: Fill, height: Fit
                         flow: RightWrap, spacing: 6
@@ -47,10 +48,13 @@ live_design! {
                         a4 = <ChipButton> {}
                         a5 = <ChipButton> {}
                     }
-                    agent_note = <MutedText> { width: Fill }
+                    agent_note_box = <View> {
+                        width: Fill, height: Fit
+                        agent_note = <MutedText> { width: Fill }
+                    }
                 }
                 <Card> {
-                    <StrongText> { text: "Options" }
+                    options_title = <StrongText> {}
                     options = <View> {
                         width: Fill, height: Fit
                         flow: RightWrap, spacing: 6
@@ -59,20 +63,23 @@ live_design! {
                         o2 = <ChipButton> {}
                         o3 = <ChipButton> {}
                     }
-                    options_note = <MutedText> { width: Fill }
-                    prepare = <QuietButton> { text: "Load options from the agent" }
+                    options_note_box = <View> {
+                        width: Fill, height: Fit
+                        options_note = <MutedText> { width: Fill }
+                    }
+                    prepare = <QuietButton> {}
                 }
                 delivery = <MutedText> { width: Fill }
-                send_new = <QuietButton> { visible: false, text: "Start as a new conversation" }
+                send_new = <QuietButton> { visible: false }
             }
             <View> {
                 width: Fill, height: Fit
-                padding: {left: 8, right: 8, top: 6, bottom: 10}
+                padding: {left: 12, right: 12, top: 6, bottom: 12}
                 prompt = <PromptInput> {}
             }
         }
         picker = <Sheet> {
-            holder = { panel = { buttons = { primary = { visible: false } secondary = { text: "Close" } } } }
+            holder = { panel = { buttons = { primary = { visible: false } } } }
         }
     }
 }
@@ -229,8 +236,26 @@ impl NewThreadScreen {
             return;
         };
         let form = &session.new_thread;
-        self.label(ids!(project))
-            .set_text(cx, form.cwd.as_deref().unwrap_or("Choose a project first"));
+        set_label(cx, &self.label(ids!(project_title)), tr!("项目", "Project"));
+        set_label(cx, &self.label(ids!(agent_title)), tr!("智能体", "Agent"));
+        set_label(cx, &self.label(ids!(options_title)), tr!("选项", "Options"));
+        style::set_button(
+            cx,
+            &self.button(ids!(prepare)),
+            tr!("从智能体加载选项", "Load options from the agent"),
+        );
+        style::set_button(
+            cx,
+            &self.button(ids!(send_new)),
+            tr!("作为新会话开始", "Start as a new conversation"),
+        );
+        set_label(
+            cx,
+            &self.label(ids!(project)),
+            form.cwd
+                .as_deref()
+                .unwrap_or(tr!("请先选择项目", "Choose a project first")),
+        );
 
         let agents = agent_chips(state);
         let slots = [ids!(a0), ids!(a1), ids!(a2), ids!(a3), ids!(a4), ids!(a5)];
@@ -246,7 +271,9 @@ impl NewThreadScreen {
                         let mark = if chosen { "✓ " } else { "" };
                         format!("{mark}{}", agent.name)
                     }),
-                Some(AgentChip::All(count)) => Some(format!("All agents ({count})")),
+                Some(AgentChip::All(count)) => {
+                    Some(trf!("全部智能体（{count}）", "All agents ({count})"))
+                }
                 None => None,
             };
             button.set_visible(cx, label.is_some());
@@ -259,20 +286,22 @@ impl NewThreadScreen {
             .as_ref()
             .and_then(|id| session.agents.iter().find(|agent| &agent.id == id));
         let note = match chosen {
-            None if session.agents.is_empty() => "Loading agents…".to_owned(),
-            None => "Choose an agent.".to_owned(),
-            Some(agent) if agent.auth.state == AuthState::Required => {
-                format!(
-                    "{} needs a sign-in on the host before it can start.",
-                    agent.name
-                )
+            None if session.agents.is_empty() => {
+                tr!("正在加载智能体…", "Loading agents…").to_owned()
             }
+            None => tr!("请选择一个智能体。", "Choose an agent.").to_owned(),
+            Some(agent) if agent.auth.state == AuthState::Required => trf!(
+                "{} 需要先在电脑上登录才能开始。",
+                "{} needs a sign-in on the host before it can start.",
+                agent.name
+            ),
             Some(agent) => agent
                 .error
                 .clone()
                 .unwrap_or_else(|| agent.auth.account.clone().unwrap_or_default()),
         };
-        self.label(ids!(agent_note)).set_text(cx, &note);
+        self.view(ids!(agent_note_box)).set_visible(cx, !note.is_empty());
+        set_label(cx, &self.label(ids!(agent_note)), &note);
 
         let options = state.options(true);
         let chips = option_chips(options, true);
@@ -291,15 +320,19 @@ impl NewThreadScreen {
             .as_ref()
             .is_some_and(|options| options.needs_session);
         let options_note = if form.loading {
-            "Loading options…"
+            tr!("正在加载选项…", "Loading options…")
         } else if needs_session {
-            "The agent reports its options from a session. Start with its defaults or load them."
+            tr!(
+                "这个智能体要在会话中才报告选项。可以直接用默认设置开始，或先加载选项。",
+                "The agent reports its options from a session. Start with its defaults or load them."
+            )
         } else if options.is_empty() && form.agent_id.is_some() {
-            "The agent's defaults apply."
+            tr!("使用智能体的默认设置。", "The agent's defaults apply.")
         } else {
             ""
         };
-        self.label(ids!(options_note)).set_text(cx, options_note);
+        self.view(ids!(options_note_box)).set_visible(cx, !options_note.is_empty());
+        set_label(cx, &self.label(ids!(options_note)), options_note);
         self.button(ids!(prepare))
             .set_visible(cx, needs_session && !form.loading);
 
@@ -307,13 +340,15 @@ impl NewThreadScreen {
         let draft = form_draft(state).unwrap_or(&empty);
         let delivery = draft.attempt.as_ref().map(|attempt| attempt.delivery);
         let text = match delivery {
-            Some(Delivery::Sending) => "Starting…",
-            Some(Delivery::Unconfirmed | Delivery::Checking) => {
+            Some(Delivery::Sending) => tr!("正在开始…", "Starting…"),
+            Some(Delivery::Unconfirmed | Delivery::Checking) => tr!(
+                "正在确认电脑是否已开始这个会话，不会重复开始。",
                 "Checking whether the host started this conversation. It will not be started again."
-            }
-            Some(Delivery::Unknown) => {
+            ),
+            Some(Delivery::Unknown) => tr!(
+                "电脑无法确认这个会话是否已开始。请先查看项目的会话列表。",
                 "The host cannot confirm whether this conversation started. Check the project's list first."
-            }
+            ),
             None => "",
         };
         self.label(ids!(delivery)).set_text(cx, text);
@@ -343,7 +378,8 @@ impl NewThreadScreen {
         self.view(ids!(picker)).set_visible(cx, picker.is_some());
         if picker.is_some() {
             let (title, _) = sheet::picker_rows(state);
-            self.label(ids!(picker.title)).set_text(cx, &title);
+            set_label(cx, &self.label(ids!(picker.title)), &title);
+            style::set_button(cx, &self.button(ids!(picker.secondary)), tr!("关闭", "Close"));
         }
     }
 }

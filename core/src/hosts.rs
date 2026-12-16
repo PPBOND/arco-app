@@ -1,8 +1,9 @@
-//! Paired hosts. Each host keeps its own record and its own session credential.
+//! Paired hosts. Each host keeps its own record and its own credential.
 //!
 //! Records hold nothing secret and live in `hosts.json` in the app's private data directory. The
-//! session credential of each host goes to a [`SecretStore`], which the app backs with the Android
-//! Keystore or the iOS Keychain. Nothing here crosses from one host to another.
+//! credential of each host goes to a [`SecretStore`], which the app backs with the Android
+//! Keystore or the iOS Keychain: the session of a direct pairing, or this phone's key and route
+//! for a computer behind a relay (see [`crate::relay`]). Nothing crosses from one host to another.
 
 use std::{
     collections::HashMap,
@@ -13,22 +14,53 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::pairing::HostOrigin;
+use crate::{pairing::HostOrigin, tr};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostRecord {
     /// Local identifier, also the key of the credential in the secret store.
     pub id: String,
+    /// The host's own HTTPS origin, or the origin of the relay that reaches it.
     pub origin: HostOrigin,
+    /// Set for a computer reached through an Arco relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayHost>,
     /// The host name the core reported, or the origin host before the first connection.
     pub label: String,
     pub device_name: String,
-    /// The device ID the host assigned, needed to revoke this pairing.
+    /// The device ID the host assigned, needed to revoke this pairing. Empty while a relay
+    /// pairing waits for the computer's answer.
     pub device_id: String,
     pub paired_at: i64,
     #[serde(default)]
     pub last_connected_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayHost {
+    /// The computer's public key. It pins every connection and is not secret.
+    pub host_key: String,
+}
+
+impl HostRecord {
+    /// A relay pairing whose answer never arrived. The next connection the computer accepts
+    /// completes it; one it refuses means it was not approved.
+    pub fn is_pending(&self) -> bool {
+        self.relay.is_some() && self.device_id.is_empty()
+    }
+
+    /// Both records name the same computer: the same direct origin, or the same key on the same
+    /// relay. Moving to another relay needs a fresh pairing.
+    pub fn same_host(&self, other: &HostRecord) -> bool {
+        self.origin == other.origin
+            && match (&self.relay, &other.relay) {
+                (None, None) => true,
+                (Some(mine), Some(theirs)) => mine.host_key == theirs.host_key,
+                _ => false,
+            }
+    }
 }
 
 /// Where session credentials are kept. Implementations must not log or copy the secret.
@@ -96,22 +128,26 @@ impl HostBook {
         self.hosts.iter().find(|host| host.id == id)
     }
 
-    pub fn find_origin(&self, origin: &HostOrigin) -> Option<&HostRecord> {
-        self.hosts.iter().find(|host| &host.origin == origin)
+    /// The record of the same computer as `record`, if this phone already paired with it.
+    pub fn find_same(&self, record: &HostRecord) -> Option<&HostRecord> {
+        self.hosts.iter().find(|host| host.same_host(record))
     }
 
-    /// Records a new pairing and stores its credential. One pairing per origin: remove the old
-    /// one first, so the host never keeps a device this phone forgot.
+    /// Records a new pairing and stores its credential. One pairing per computer: remove the
+    /// old one first, so the host never keeps a device this phone forgot.
     pub fn add(
         &mut self,
         record: HostRecord,
         session: &str,
         secrets: &dyn SecretStore,
     ) -> io::Result<()> {
-        if self.find_origin(&record.origin).is_some() {
+        if self.find_same(&record).is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "This host is already paired. Remove it before pairing again.",
+                tr!(
+                    "这台电脑已经配对过了。请先移除，再重新配对。",
+                    "This host is already paired. Remove it before pairing again."
+                ),
             ));
         }
         secrets.save(&record.id, session)?;
@@ -171,6 +207,7 @@ mod tests {
         HostRecord {
             id: id.into(),
             origin: HostOrigin::parse(origin).unwrap(),
+            relay: None,
             label: "host".into(),
             device_name: "Phone".into(),
             device_id: "d".repeat(32),
@@ -218,6 +255,35 @@ mod tests {
         let reopened = HostBook::open(dir.path()).unwrap();
         assert_eq!(reopened.hosts().len(), 1);
         assert_eq!(reopened.get("two").unwrap().last_connected_at, Some(5));
+    }
+
+    #[test]
+    fn computers_behind_one_relay_are_told_apart_by_their_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = MemorySecrets::default();
+        let mut book = HostBook::open(dir.path()).unwrap();
+        let relay = |id: &str, key: &str| HostRecord {
+            relay: Some(RelayHost {
+                host_key: key.into(),
+            }),
+            device_id: String::new(),
+            ..record(id, "https://relay.example.test:50000")
+        };
+        book.add(relay("a", "key-a"), "secret-a", &secrets).unwrap();
+        book.add(relay("b", "key-b"), "secret-b", &secrets).unwrap();
+        assert!(book.get("a").unwrap().is_pending());
+        // The same computer again, and a direct pairing at the relay's address, are refused
+        // and accepted respectively.
+        let again = book.add(relay("c", "key-a"), "secret-c", &secrets).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+        book.add(record("d", "https://relay.example.test:50000"), "secret-d", &secrets)
+            .unwrap();
+
+        let stored = fs::read_to_string(dir.path().join("hosts.json")).unwrap();
+        assert!(stored.contains("\"hostKey\": \"key-a\""), "{stored}");
+        let reopened = HostBook::open(dir.path()).unwrap();
+        assert_eq!(reopened.get("b").unwrap().relay.as_ref().unwrap().host_key, "key-b");
+        assert_eq!(reopened.get("d").unwrap().relay, None);
     }
 
     /// A secret store that refuses to delete one key, like a Keystore entry that cannot be removed.

@@ -5,13 +5,15 @@
 // Arco timeline (read in place through `Scope`, never copied); the filler and end-of-chat marker
 // trick is replaced by PortalList's `auto_tail`; older pages load at the top with the viewport
 // kept on the same item; line actions become Arco app actions bound to the item each row showed
-// when it was drawn. The jump-to-bottom button and the code copy handling are kept.
+// when it was drawn; request buttons take Kettu's emphasis and the relay's answer state. The
+// jump-to-bottom button and the code copy handling are kept.
 
 use std::collections::HashMap;
 
 use arco_mobile_core::{
     proto::{InteractionRequest, ItemKind, RequestBody, RequestResolution, ThreadStatus},
-    session::OpenThread,
+    session::{Answerable, OpenThread, Session},
+    tr, trf,
 };
 use makepad_code_editor::code_view::CodeViewWidgetRefExt;
 use makepad_widgets::*;
@@ -280,9 +282,9 @@ impl Messages {
             if index < top_rows {
                 let row = list.item(cx, index, live_id!(OlderLine));
                 let text = if thread.loading_older {
-                    "Loading earlier messages…"
+                    tr!("正在加载更早的消息…", "Loading earlier messages…")
                 } else {
-                    "Scroll up for earlier messages"
+                    tr!("向上滑动查看更早的消息", "Scroll up for earlier messages")
                 };
                 row.label(ids!(text)).set_text(cx, text);
                 row.draw_all(cx, &mut Scope::empty());
@@ -304,34 +306,31 @@ impl Messages {
                     let row = list.item(cx, index, live_id!(UserLine));
                     let (text, files) = render::user_content(content);
                     row.label(ids!(markdown)).set_text(cx, &text);
+                    row.view(ids!(files_box)).set_visible(cx, !files.is_empty());
                     row.label(ids!(files)).set_text(cx, &files);
                     row
                 }
                 ItemKind::AgentMessage { text, streaming } => {
                     let row = list.item(cx, index, live_id!(AgentLine));
-                    let agent = thread
-                        .summary
-                        .as_ref()
-                        .map_or("Agent", |summary| summary.agent_id.as_str());
-                    row.label(ids!(name)).set_text(cx, agent);
-                    let letter = agent
-                        .chars()
-                        .next()
-                        .unwrap_or('A')
-                        .to_uppercase()
-                        .to_string();
-                    row.label(ids!(letter)).set_text(cx, &letter);
-                    row.label(ids!(meta))
-                        .set_text(cx, if *streaming { "writing…" } else { "" });
+                    let meta = if *streaming {
+                        tr!("正在输入…", "writing…")
+                    } else {
+                        ""
+                    };
+                    row.view(ids!(meta_box)).set_visible(cx, *streaming);
+                    row.label(ids!(meta)).set_text(cx, meta);
                     row.label(ids!(markdown)).set_text(cx, text);
                     row
                 }
                 ItemKind::Reasoning { text, streaming } => {
                     let row = list.item(cx, index, live_id!(ReasoningLine));
-                    let summary = if *streaming { "Thinking…" } else { "Thought" };
+                    let summary = if *streaming {
+                        tr!("思考中…", "Thinking…")
+                    } else {
+                        tr!("思考过程", "Thought")
+                    };
                     row.label(ids!(summary)).set_text(cx, summary);
-                    row.label(ids!(chevron))
-                        .set_text(cx, if expanded { "Hide" } else { "Show" });
+                    row.label(ids!(chevron)).set_text(cx, toggle_text(expanded));
                     row.view(ids!(body)).set_visible(cx, expanded);
                     if expanded {
                         row.label(ids!(text)).set_text(cx, text);
@@ -342,8 +341,7 @@ impl Messages {
                     let row = list.item(cx, index, live_id!(ToolLine));
                     row.label(ids!(summary))
                         .set_text(cx, &render::tool_summary(call));
-                    row.label(ids!(chevron))
-                        .set_text(cx, if expanded { "Hide" } else { "Show" });
+                    row.label(ids!(chevron)).set_text(cx, toggle_text(expanded));
                     row.view(ids!(body)).set_visible(cx, expanded);
                     if expanded {
                         row.label(ids!(text))
@@ -359,7 +357,7 @@ impl Messages {
                 }
                 ItemKind::Request(request) => {
                     let row = list.item(cx, index, live_id!(RequestLine));
-                    choices = self.fill_request(cx, &row, thread, request);
+                    choices = self.fill_request(cx, &row, &active.session, thread, request);
                     row
                 }
                 ItemKind::Notice { level, text, .. } => {
@@ -403,6 +401,7 @@ impl Messages {
         &self,
         cx: &mut Cx2d,
         row: &WidgetRef,
+        session: &Session,
         thread: &OpenThread,
         request: &InteractionRequest,
     ) -> Vec<AppAction> {
@@ -415,13 +414,16 @@ impl Messages {
         );
         let pending = request.resolution.is_none();
         let busy = thread.responding.contains(&request.request_id);
-        // While a reload is on its way the request may already be settled elsewhere.
-        let frozen = busy || thread.is_syncing();
+        // While a reload is on its way the request may already be settled elsewhere; through a
+        // relay the host must also list this occurrence before it takes an answer.
+        let answerable = session.answerable(&request.request_id);
+        let frozen = busy || answerable != Answerable::Yes;
         let buttons = if pending {
             request_buttons(request)
         } else {
             Vec::new()
         };
+        let mut first_allow = true;
         for (position, id) in [ids!(opt0), ids!(opt1), ids!(opt2), ids!(opt3)]
             .iter()
             .enumerate()
@@ -431,38 +433,79 @@ impl Messages {
                 Some((label, reject, _)) => {
                     button.set_visible(cx, true);
                     button.set_text(cx, label);
-                    let base = if *reject {
-                        rgb(0xB42318)
-                    } else {
-                        rgb(0x3451D1)
+                    // Kettu's order of emphasis: the first allowing choice is soft blue, other
+                    // allowing choices are outlined, declining choices are outlined in red.
+                    let (base, line, text) = match (*reject, first_allow) {
+                        (true, _) => (rgb(0xFFFFFF), rgb(0xE3E1DA), rgb(0xD14343)),
+                        (false, true) => (rgb(0xE8EEFD), vec4(0.0, 0.0, 0.0, 0.0), rgb(0x3366E6)),
+                        (false, false) => (rgb(0xFFFFFF), rgb(0xE3E1DA), rgb(0x1C1C1A)),
                     };
+                    if !*reject {
+                        first_allow = false;
+                    }
                     let enabled = if frozen { 0.0 } else { 1.0 };
-                    button.apply_over(cx, live! { draw_bg: { base: (base), enabled: (enabled) } });
+                    button.apply_over(
+                        cx,
+                        live! {
+                            draw_bg: { base: (base), line: (line), enabled: (enabled) }
+                            draw_text: { color: (text), color_hover: (text), color_down: (text), color_focus: (text) }
+                        },
+                    );
                     button.set_enabled(cx, !frozen);
                 }
                 None => button.set_visible(cx, false),
             }
         }
         let questions = matches!(request.body, RequestBody::Questions { .. });
-        for id in [ids!(answer), ids!(dismiss)] {
+        for (id, text) in [
+            (ids!(answer), tr!("回答问题", "Answer")),
+            (ids!(dismiss), tr!("忽略", "Dismiss")),
+        ] {
             let button = row.button(id);
             button.set_visible(cx, pending && questions);
             button.set_enabled(cx, !frozen);
+            if button.text() != text {
+                button.set_text(cx, text);
+            }
         }
         row.view(ids!(actions)).set_visible(cx, pending);
         let status = match render::resolution_label(request) {
             Some(label) => label,
-            None if busy => "Sending your answer…".to_owned(),
-            None if thread.is_syncing() => "Updating the conversation…".to_owned(),
-            None => String::new(),
+            None if busy => tr!("正在发送你的回答…", "Sending your answer…").to_owned(),
+            None => match answerable {
+                Answerable::Yes => String::new(),
+                Answerable::Syncing => {
+                    tr!("正在同步会话…", "Updating the conversation…").to_owned()
+                }
+                Answerable::Uncertain => tr!(
+                    "上一次的回答可能已生效，正在等电脑确认。",
+                    "An earlier answer may already apply. Waiting for the computer."
+                )
+                .to_owned(),
+                Answerable::OnHost => tr!(
+                    "这个请求需要在电脑上处理。",
+                    "Handle this request on the computer."
+                )
+                .to_owned(),
+            },
         };
+        row.view(ids!(status_box)).set_visible(cx, !status.is_empty());
         row.label(ids!(status)).set_text(cx, &status);
         let name = if pending {
-            "Waiting for you"
+            tr!("等待你处理", "Waiting for you")
         } else {
-            "Request"
+            tr!("请求", "Request")
         };
         row.label(ids!(name)).set_text(cx, name);
+        let (badge, label) = if pending {
+            (rgb(0xF2661B), rgb(0xF2661B))
+        } else {
+            (rgb(0xAFADA6), rgb(0x85837C))
+        };
+        row.view(ids!(badge))
+            .apply_over(cx, live! { draw_bg: { color: (badge) } });
+        row.label(ids!(name))
+            .apply_over(cx, live! { draw_text: { color: (label) } });
         buttons.into_iter().map(|(_, _, action)| action).collect()
     }
 
@@ -527,7 +570,7 @@ fn request_buttons(request: &InteractionRequest) -> Vec<(String, bool, AppAction
         .collect();
     if direct < options.len() {
         buttons.push((
-            format!("All choices ({})", options.len()),
+            trf!("全部选项（{}）", "All choices ({})", options.len()),
             false,
             AppAction::OpenPicker(Picker::Request {
                 request_id: request.request_id.clone(),
@@ -535,6 +578,15 @@ fn request_buttons(request: &InteractionRequest) -> Vec<(String, bool, AppAction
         ));
     }
     buttons
+}
+
+/// What tapping a collapsed or expanded row header does.
+fn toggle_text(expanded: bool) -> &'static str {
+    if expanded {
+        tr!("收起", "Hide")
+    } else {
+        tr!("展开", "Show")
+    }
 }
 
 /// `0xRRGGBB` as an opaque color, like Moly Kit's `hex_rgb_color`.
@@ -599,7 +651,7 @@ mod tests {
         // rejection) is never out of reach.
         let five = request_buttons(&request(5));
         assert_eq!(five.len(), REQUEST_BUTTONS);
-        assert_eq!(five[3].0, "All choices (5)");
+        assert_eq!(five[3].0, "全部选项（5）");
         assert!(matches!(&five[3].2, AppAction::OpenPicker(Picker::Request { request_id }) if request_id == "req"));
     }
 }

@@ -20,7 +20,10 @@ use std::{
 
 use arco_proto::ContentBlock;
 
-use crate::session::{Attempt, Draft};
+use crate::{
+    session::{Attempt, Draft},
+    trf,
+};
 
 /// How a saved receipt refers to an image file instead of carrying the image.
 const IMAGE_REFERENCE: &str = "arco-draft-image:";
@@ -86,7 +89,8 @@ impl DraftStore {
             }
         }
         if missing > 0 && problem.is_none() {
-            problem = Some(format!(
+            problem = Some(trf!(
+                "保存的草稿里有 {missing} 张图片无法读取，已略去。",
                 "{missing} attached image(s) of the saved drafts could not be read and were left out."
             ));
         }
@@ -103,7 +107,10 @@ impl DraftStore {
             Err(error) => {
                 return (
                     BTreeMap::new(),
-                    Some(format!("Could not read the saved drafts: {error}")),
+                    Some(trf!(
+                        "无法读取保存的草稿：{error}",
+                        "Could not read the saved drafts: {error}"
+                    )),
                 );
             }
         };
@@ -112,13 +119,15 @@ impl DraftStore {
             Err(error) => {
                 let kept = self.path.with_extension("json.unreadable");
                 let problem = match fs::rename(&self.path, &kept) {
-                    Ok(()) => format!(
+                    Ok(()) => trf!(
+                        "保存的草稿无法识别（{error}），已另存为 {}。",
                         "The saved drafts were unreadable ({error}) and were kept as {}.",
                         kept.display()
                     ),
-                    Err(rename) => {
-                        format!("The saved drafts were unreadable ({error}): {rename}")
-                    }
+                    Err(rename) => trf!(
+                        "保存的草稿无法识别（{error}）：{rename}",
+                        "The saved drafts were unreadable ({error}): {rename}"
+                    ),
                 };
                 (BTreeMap::new(), Some(problem))
             }
@@ -347,7 +356,7 @@ mod tests {
         fs::write(store.path(), b"{\"fake:a\": {\"text\": \"cut off").unwrap();
         let (loaded, problem) = store.load();
         assert!(loaded.is_empty());
-        assert!(problem.unwrap().contains("unreadable"));
+        assert!(problem.unwrap().contains("无法识别"));
         let kept = store.path().with_extension("json.unreadable");
         assert_eq!(fs::read(&kept).unwrap(), b"{\"fake:a\": {\"text\": \"cut off");
         // Saving again leaves the damaged copy alone.
@@ -442,7 +451,7 @@ mod tests {
         fs::remove_file(dir.path().join("drafts-abc.images").join("bb22")).unwrap();
         let (loaded, problem) = DraftStore::new(dir.path(), "abc").load();
         assert!(loaded["fake:a"].images.is_empty());
-        assert!(problem.unwrap().contains("1 attached image"));
+        assert!(problem.unwrap().contains("有 1 张图片"));
         DraftStore::new(dir.path(), "abc").remove().unwrap();
         assert!(!dir.path().join("drafts-abc.images").exists());
     }

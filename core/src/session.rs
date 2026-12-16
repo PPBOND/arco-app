@@ -8,6 +8,11 @@
 //! Sending follows `docs/API.md`: every new message gets a fresh `clientMessageId`; when the
 //! answer is lost the session only asks again with `recoverOnly`, and it never resubmits on its
 //! own. The draft stays in the composer until the host confirms delivery.
+//!
+//! Through a relay the host also guards answers and stops (`relayActionsV1`): an answer names
+//! the attached session's incarnation and the action ID of that request occurrence, a stop names
+//! the running turn. The session keeps these [`RelayGuards`] from the snapshot and refreshes them
+//! with `threads.relayActions` after events that can change them.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -19,11 +24,11 @@ use arco_proto::{
     RequestBody, RequestResolution, SlashCommand, ThreadEvent, ThreadSummary, ThreadUsage,
     rpc::{
         AgentOptionsParams, AgentOptionsResult, AppInfo, Empty, ErrorCode, FsEntry, GitDiffParams,
-        GitDiffResult, GitStatusResult, PresenceParams, RemoteRevokeParams, ServerEvent,
-        ThreadIdParams, ThreadItemsParams, ThreadOpenParams, ThreadOpenResult,
-        ThreadQueueCancelParams, ThreadRespondParams, ThreadSendParams, ThreadSetOptionParams,
-        ThreadStartParams, ThreadsListParams, WorkspaceFileParams, WorkspaceFileResult,
-        WorkspacePathParams,
+        GitDiffResult, GitStatusResult, PresenceParams, RelayActions, RelayInterruptParams,
+        RelayRespondParams, RemoteRevokeParams, ServerEvent, ThreadIdParams, ThreadItemsParams,
+        ThreadOpenParams, ThreadOpenResult, ThreadQueueCancelParams, ThreadRespondParams,
+        ThreadSendParams, ThreadSetOptionParams, ThreadStartParams, ThreadsListParams,
+        WorkspaceFileParams, WorkspaceFileResult, WorkspacePathParams,
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -34,6 +39,7 @@ use crate::{
     random,
     rpc::{self, Failure, Reply, ReplyKind},
     timeline::{Applied, Timeline},
+    tr, trf,
 };
 
 /// Newest items requested when a thread opens. Older pages load on demand.
@@ -116,26 +122,116 @@ pub enum Refusal {
     TooManyImages,
     /// The image is too large or not a supported type.
     BadImage,
+    /// Through the relay, an earlier answer to this request may already have been applied. The
+    /// host decides; the request settles or becomes answerable again.
+    Uncertain,
+    /// Through the relay, the host lists no action for this request, so it can only be handled
+    /// on the computer.
+    OnHost,
 }
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Offline => "Not connected to the host.",
-            Self::Empty => "Type a message first.",
-            Self::Busy => "Wait for the previous request to finish.",
-            Self::NoThread => "Open a conversation first.",
-            Self::NotPending => "This request was already answered.",
-            Self::UnknownOption => "That choice is not offered.",
-            Self::Incomplete => "Answer every question first.",
-            Self::NeedsConfirmation => "Confirm that you want to relax the agent's safeguards.",
-            Self::NoAgent => "Choose an agent and a project first.",
-            Self::Syncing => "The conversation is updating. Try again in a moment.",
-            Self::NotQueued => "This message is no longer queued.",
-            Self::NoImageInput => "This agent does not accept images.",
-            Self::TooManyImages => "A message can carry at most 4 images.",
-            Self::BadImage => "Choose a JPEG, PNG, GIF or WebP image under 4 MB.",
+            Self::Offline => tr!("没有连接到电脑。", "Not connected to the host."),
+            Self::Empty => tr!("请先输入内容。", "Type a message first."),
+            Self::Busy => tr!("请等上一个操作完成。", "Wait for the previous request to finish."),
+            Self::NoThread => tr!("请先打开一个会话。", "Open a conversation first."),
+            Self::NotPending => tr!("这个请求已经处理过了。", "This request was already answered."),
+            Self::UnknownOption => tr!("没有这个选项。", "That choice is not offered."),
+            Self::Incomplete => tr!("请先回答所有问题。", "Answer every question first."),
+            Self::NeedsConfirmation => tr!(
+                "请确认要放宽智能体的安全限制。",
+                "Confirm that you want to relax the agent's safeguards."
+            ),
+            Self::NoAgent => tr!("请先选择智能体和项目。", "Choose an agent and a project first."),
+            Self::Syncing => tr!(
+                "会话正在同步，请稍后再试。",
+                "The conversation is updating. Try again in a moment."
+            ),
+            Self::NotQueued => tr!("这条消息已不在队列中。", "This message is no longer queued."),
+            Self::NoImageInput => tr!("这个智能体不接受图片。", "This agent does not accept images."),
+            Self::TooManyImages => tr!(
+                "一条消息最多附带 4 张图片。",
+                "A message can carry at most 4 images."
+            ),
+            Self::BadImage => tr!(
+                "请选择 4 MB 以内的 JPEG、PNG、GIF 或 WebP 图片。",
+                "Choose a JPEG, PNG, GIF or WebP image under 4 MB."
+            ),
+            Self::Uncertain => tr!(
+                "上一次的回答可能已生效，正在等电脑确认。",
+                "An earlier answer may already have been applied. Waiting for the computer."
+            ),
+            Self::OnHost => tr!(
+                "这个请求只能在电脑上处理。",
+                "This request can only be handled on the computer."
+            ),
         })
+    }
+}
+
+/// Whether this phone can answer one request right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answerable {
+    Yes,
+    /// The guards or the timeline are being refreshed.
+    Syncing,
+    Uncertain,
+    OnHost,
+}
+
+/// What a relay host requires to answer requests and stop the turn of one open thread.
+#[derive(Debug, Clone, Default)]
+pub struct RelayGuards {
+    /// The attached agent session. A reattached session invalidates earlier answers and stops.
+    pub incarnation: Option<String>,
+    /// The running turn, the only one a stop may name.
+    pub turn_id: Option<String>,
+    /// Action ID of each pending request occurrence, and whether an answer to it may already
+    /// have been applied.
+    actions: HashMap<String, (String, bool)>,
+    /// A `threads.relayActions` is in flight; `again` asks for one more after it.
+    refreshing: bool,
+    again: bool,
+}
+
+impl RelayGuards {
+    fn new(actions: RelayActions) -> Self {
+        let mut guards = Self::default();
+        guards.replace(actions);
+        guards
+    }
+
+    fn replace(&mut self, actions: RelayActions) {
+        self.incarnation = actions.incarnation.filter(|value| !value.is_empty());
+        self.turn_id = actions.turn_id.filter(|value| !value.is_empty());
+        self.actions = actions
+            .pending_actions
+            .into_iter()
+            .filter(|action| {
+                !action.action_id.is_empty()
+                    && action.request_id == action.request.request_id
+                    && action.request.resolution.is_none()
+            })
+            .map(|action| (action.request_id, (action.action_id, action.uncertain)))
+            .collect();
+    }
+
+    fn state(&self, request_id: &str) -> Answerable {
+        match self.actions.get(request_id) {
+            _ if self.incarnation.is_none() => {
+                if self.refreshing {
+                    Answerable::Syncing
+                } else {
+                    Answerable::OnHost
+                }
+            }
+            Some((_, true)) => Answerable::Uncertain,
+            Some((_, false)) => Answerable::Yes,
+            None if self.refreshing => Answerable::Syncing,
+            None => Answerable::OnHost,
+        }
     }
 }
 
@@ -174,6 +270,8 @@ pub struct OpenThread {
     /// Items the last older page added in front, for keeping the viewport anchored. The screen
     /// resets it after adjusting.
     pub prepended: usize,
+    /// Set on a relay connection once a snapshot arrived.
+    pub relay: Option<RelayGuards>,
     generation: u64,
 }
 
@@ -195,6 +293,7 @@ impl OpenThread {
             option_change: None,
             interrupting: false,
             prepended: 0,
+            relay: None,
             generation,
         }
     }
@@ -433,6 +532,10 @@ enum Pending {
         thread_id: String,
         request_id: String,
     },
+    RelayActions {
+        thread_id: String,
+        generation: u64,
+    },
     SetOption {
         thread_id: String,
         option_id: String,
@@ -508,6 +611,17 @@ impl Session {
 
     pub fn link(&self) -> &Link {
         &self.link
+    }
+
+    /// This phone's device ID on the host. A relay pairing that awaited the host's answer
+    /// learns it from the first accepted connection.
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    /// The connection goes through a relay, whose host guards answers and stops.
+    pub fn on_relay(&self) -> bool {
+        self.info.as_ref().is_some_and(|info| info.relay_actions_v1)
     }
 
     pub fn info(&self) -> Option<&AppInfo> {
@@ -624,7 +738,12 @@ impl Session {
                 self.link = Link::Connecting { attempt };
                 self.touch();
             }
-            NetEvent::Ready { info } => self.on_ready(info),
+            NetEvent::Ready { info, device_id } => {
+                if let Some(device_id) = device_id {
+                    self.device_id = device_id;
+                }
+                self.on_ready(info);
+            }
             NetEvent::Reply { id, result } => self.on_reply(id, result),
             NetEvent::Event(event) => self.on_event(*event),
             NetEvent::SkippedThreadEvent { thread_id, seq } => {
@@ -640,7 +759,10 @@ impl Session {
                 self.fail_pending();
                 self.notify(
                     NoticeKind::Error,
-                    "The host no longer accepts this device. Pair it again.",
+                    tr!(
+                        "电脑不再接受这台设备，请重新配对。",
+                        "The host no longer accepts this device. Pair it again."
+                    ),
                 );
             }
         }
@@ -869,10 +991,15 @@ impl Session {
             limit: Some(OPEN_PAGE),
             defer_terminal_output: Some(true),
         };
+        let kind = if self.on_relay() {
+            ReplyKind::RelayOpen
+        } else {
+            ReplyKind::ThreadOpen
+        };
         self.request(
             "threads.open",
             &params,
-            ReplyKind::ThreadOpen,
+            kind,
             Pending::Open {
                 thread_id,
                 generation,
@@ -999,6 +1126,16 @@ impl Session {
             }
             Applied::Changed => {}
         }
+        // A new or settled request, a new turn or a status change can change which answers and
+        // stops the relay host accepts.
+        let guards_changed = match &event {
+            Some(ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item }) => matches!(
+                item.kind,
+                ItemKind::Request(_) | ItemKind::TurnEnd { .. } | ItemKind::UserMessage { .. }
+            ),
+            Some(ThreadEvent::Summary { .. }) => true,
+            _ => false,
+        };
         match event {
             Some(ThreadEvent::Summary { thread: summary }) => {
                 self.merge_summaries(vec![summary]);
@@ -1026,7 +1163,60 @@ impl Session {
             }
             Some(ThreadEvent::TextDelta { .. }) | None => {}
         }
+        if guards_changed {
+            self.refresh_guards();
+        }
         self.touch();
+    }
+
+    /// Asks the relay host for the current answer and stop guards of the open thread. One
+    /// request at a time; events meanwhile ask for one more afterwards.
+    fn refresh_guards(&mut self) {
+        if !self.on_relay() || self.ready().is_err() {
+            return;
+        }
+        let Some(thread) = self.thread.as_mut() else {
+            return;
+        };
+        // Before the first snapshot there is nothing to refresh: the snapshot brings them.
+        let Some(guards) = thread.relay.as_mut() else {
+            return;
+        };
+        if guards.refreshing {
+            guards.again = true;
+            return;
+        }
+        guards.refreshing = true;
+        let params = ThreadIdParams {
+            thread_id: thread.id.clone(),
+        };
+        let pending = Pending::RelayActions {
+            thread_id: thread.id.clone(),
+            generation: thread.generation,
+        };
+        self.request(
+            "threads.relayActions",
+            &params,
+            ReplyKind::RelayActions,
+            pending,
+        );
+    }
+
+    /// Whether the request with this ID can be answered from this phone now.
+    pub fn answerable(&self, request_id: &str) -> Answerable {
+        let Some(thread) = self.thread.as_ref() else {
+            return Answerable::Syncing;
+        };
+        if thread.is_syncing() || thread.timeline.is_none() {
+            return Answerable::Syncing;
+        }
+        if !self.on_relay() {
+            return Answerable::Yes;
+        }
+        thread
+            .relay
+            .as_ref()
+            .map_or(Answerable::Syncing, |guards| guards.state(request_id))
     }
 
     // --- events ---------------------------------------------------------------------------
@@ -1056,7 +1246,10 @@ impl Session {
                     self.thread = None;
                     self.notify(
                         NoticeKind::Info,
-                        "This conversation was removed on the host.",
+                        tr!(
+                            "这个会话已在电脑上删除。",
+                            "This conversation was removed on the host."
+                        ),
                     );
                 }
                 self.touch();
@@ -1121,8 +1314,12 @@ impl Session {
                     thread.interrupting = false;
                 }
                 if let Err(failure) = result {
-                    self.notify(NoticeKind::Error, format!("Could not stop: {failure}"));
+                    self.notify(
+                        NoticeKind::Error,
+                        trf!("没能停止：{failure}", "Could not stop: {failure}"),
+                    );
                 }
+                self.refresh_guards();
             }
             Pending::CancelQueued {
                 thread_id,
@@ -1133,17 +1330,25 @@ impl Session {
                 }
                 if let Err(failure) = result {
                     let text = match failure.code() {
-                        Some(ErrorCode::Unauthorized) => {
-                            "This queued message belongs to another device. Cancel it there or on the host.".to_owned()
-                        }
-                        Some(ErrorCode::Busy) => {
+                        Some(ErrorCode::Unauthorized) => tr!(
+                            "这条排队消息属于另一台设备，请在那台设备或电脑上取消。",
+                            "This queued message belongs to another device. Cancel it there or on the host."
+                        )
+                        .to_owned(),
+                        Some(ErrorCode::Busy) => tr!(
+                            "这条消息正在发送，已无法取消。",
                             "This message is being delivered and can no longer be cancelled."
-                                .to_owned()
-                        }
-                        _ if failure.is_uncertain() => {
-                            "The connection dropped while cancelling. Check the queue.".to_owned()
-                        }
-                        _ => format!("Could not cancel the queued message: {failure}"),
+                        )
+                        .to_owned(),
+                        _ if failure.is_uncertain() => tr!(
+                            "取消时连接断开了，请检查队列。",
+                            "The connection dropped while cancelling. Check the queue."
+                        )
+                        .to_owned(),
+                        _ => trf!(
+                            "没能取消排队消息：{failure}",
+                            "Could not cancel the queued message: {failure}"
+                        ),
                     };
                     self.notify(NoticeKind::Error, text);
                 }
@@ -1160,8 +1365,31 @@ impl Session {
                     }
                     self.notify(
                         NoticeKind::Error,
-                        format!("The answer was not delivered: {failure}"),
+                        trf!(
+                            "回答没有送达：{failure}",
+                            "The answer was not delivered: {failure}"
+                        ),
                     );
+                }
+                // The host marks an answered action as uncertain until the request settles.
+                self.refresh_guards();
+            }
+            Pending::RelayActions {
+                thread_id,
+                generation,
+            } => {
+                let Some(guards) = self
+                    .current_thread(&thread_id, generation)
+                    .and_then(|thread| thread.relay.as_mut())
+                else {
+                    return;
+                };
+                guards.refreshing = false;
+                if let Ok(Reply::RelayActions(actions)) = result {
+                    guards.replace(*actions);
+                }
+                if std::mem::take(&mut guards.again) {
+                    self.refresh_guards();
                 }
             }
             Pending::SetOption {
@@ -1178,7 +1406,7 @@ impl Session {
                     Err(failure) => {
                         self.notify(
                             NoticeKind::Error,
-                            format!("Could not load options: {failure}"),
+                            trf!("没能加载选项：{failure}", "Could not load options: {failure}"),
                         );
                     }
                     Ok(_) => {}
@@ -1229,7 +1457,10 @@ impl Session {
                 Err(failure) => {
                     self.notify(
                         NoticeKind::Error,
-                        format!("The host did not revoke this device: {failure}"),
+                        trf!(
+                            "电脑没有撤销这台设备：{failure}",
+                            "The host did not revoke this device: {failure}"
+                        ),
                     );
                 }
             },
@@ -1276,7 +1507,10 @@ impl Session {
             Err(failure) => {
                 self.notify(
                     NoticeKind::Error,
-                    format!("Could not list conversations: {failure}"),
+                    trf!(
+                        "没能列出会话：{failure}",
+                        "Could not list conversations: {failure}"
+                    ),
                 );
             }
             Ok(_) => {}
@@ -1300,6 +1534,10 @@ impl Session {
         };
         match result {
             Ok(Reply::ThreadOpen(snapshot)) => thread.apply_snapshot(*snapshot),
+            Ok(Reply::RelayOpen(snapshot, actions)) => {
+                thread.apply_snapshot(*snapshot);
+                thread.relay = Some(RelayGuards::new(*actions));
+            }
             Err(Failure::Disconnected | Failure::NotSent) => thread.loading = false,
             Err(failure) => {
                 thread.loading = false;
@@ -1338,7 +1576,10 @@ impl Session {
             Err(failure) => {
                 self.notify(
                     NoticeKind::Error,
-                    format!("Could not load older messages: {failure}"),
+                    trf!(
+                        "没能加载更早的消息：{failure}",
+                        "Could not load older messages: {failure}"
+                    ),
                 );
             }
             Ok(_) => {}
@@ -1576,7 +1817,10 @@ impl Session {
                 self.drafts_changed();
                 self.notify(
                     NoticeKind::Info,
-                    "The host accepted the message, but this app could not read its answer. Check the conversation list.",
+                    tr!(
+                        "电脑已收到消息，但本应用没能读懂它的回复。请查看会话列表。",
+                        "The host accepted the message, but this app could not read its answer. Check the conversation list."
+                    ),
                 );
                 let project = self.list.project.clone();
                 self.show_threads(project);
@@ -1586,7 +1830,10 @@ impl Session {
                 self.drafts_changed();
                 self.notify(
                     NoticeKind::Info,
-                    "The connection dropped while sending. Arco will check whether the host got the message; it will not resend it.",
+                    tr!(
+                        "发送时连接断开了。Arco 会确认电脑是否收到，但不会重新发送。",
+                        "The connection dropped while sending. Arco will check whether the host got the message; it will not resend it."
+                    ),
                 );
             }
             Err(Failure::NotSent) if recover => {
@@ -1600,7 +1847,10 @@ impl Session {
                     self.drafts_changed();
                     self.notify(
                         NoticeKind::Error,
-                        "The host cannot confirm this message. Check the conversation before sending it again.",
+                        tr!(
+                            "电脑无法确认这条消息。再次发送前请先查看会话。",
+                            "The host cannot confirm this message. Check the conversation before sending it again."
+                        ),
                     );
                 } else {
                     attempt.delivery = Delivery::Checking;
@@ -1614,13 +1864,19 @@ impl Session {
                 self.drafts_changed();
                 self.notify(
                     NoticeKind::Error,
-                    format!("Could not confirm delivery: {failure}"),
+                    trf!(
+                        "没能确认是否送达：{failure}",
+                        "Could not confirm delivery: {failure}"
+                    ),
                 );
             }
             Err(failure) => {
                 draft.attempt = None;
                 self.drafts_changed();
-                self.notify(NoticeKind::Error, format!("Not sent: {failure}"));
+                self.notify(
+                    NoticeKind::Error,
+                    trf!("没有发送：{failure}", "Not sent: {failure}"),
+                );
             }
         }
     }
@@ -1674,7 +1930,10 @@ impl Session {
         }
         if !withdrawn.is_empty() {
             self.drafts_changed();
-            self.notify(NoticeKind::Error, format!("Not sent: {reason}"));
+            self.notify(
+                NoticeKind::Error,
+                trf!("没有发送：{reason}", "Not sent: {reason}"),
+            );
         }
         withdrawn.len()
     }
@@ -1708,24 +1967,40 @@ impl Session {
 
     // --- controls -------------------------------------------------------------------------
 
-    /// Stops the running turn.
+    /// Stops the running turn. Through a relay the stop names the turn on screen, so it can
+    /// never stop a turn that started after it.
     pub fn interrupt(&mut self) -> Result<(), Refusal> {
         self.ready()?;
+        let relay = self.on_relay();
         let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
         if thread.interrupting {
             return Err(Refusal::Busy);
         }
-        thread.interrupting = true;
         let thread_id = thread.id.clone();
-        let params = ThreadIdParams {
+        let guard = if relay {
+            let guards = thread.relay.as_ref().ok_or(Refusal::Syncing)?;
+            match (&guards.incarnation, &guards.turn_id) {
+                (Some(incarnation), Some(turn_id)) => Some(RelayInterruptParams {
+                    thread_id: thread_id.clone(),
+                    incarnation: incarnation.clone(),
+                    turn_id: turn_id.clone(),
+                }),
+                _ => return Err(Refusal::Syncing),
+            }
+        } else {
+            None
+        };
+        thread.interrupting = true;
+        let pending = Pending::Interrupt {
             thread_id: thread_id.clone(),
         };
-        self.request(
-            "threads.interrupt",
-            &params,
-            ReplyKind::Empty,
-            Pending::Interrupt { thread_id },
-        );
+        match guard {
+            Some(params) => self.request("threads.interrupt", &params, ReplyKind::Empty, pending),
+            None => {
+                let params = ThreadIdParams { thread_id };
+                self.request("threads.interrupt", &params, ReplyKind::Empty, pending);
+            }
+        }
         self.touch();
         Ok(())
     }
@@ -1764,6 +2039,7 @@ impl Session {
         resolution: RequestResolution,
     ) -> Result<(), Refusal> {
         self.ready()?;
+        let relay = self.on_relay();
         let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
         if thread.is_syncing() {
             return Err(Refusal::Syncing);
@@ -1781,6 +2057,33 @@ impl Session {
             return Err(Refusal::Busy);
         }
         validate_resolution(&request.body, &resolution)?;
+        let guard = if relay {
+            let guards = thread.relay.as_mut().ok_or(Refusal::Syncing)?;
+            match guards.state(request_id) {
+                Answerable::Yes => {}
+                Answerable::Syncing => return Err(Refusal::Syncing),
+                Answerable::Uncertain => return Err(Refusal::Uncertain),
+                Answerable::OnHost => {
+                    // The list may only be older than the request: look again.
+                    guards.again = guards.refreshing;
+                    let refresh = !guards.refreshing;
+                    if refresh {
+                        self.refresh_guards();
+                    }
+                    return Err(Refusal::OnHost);
+                }
+            }
+            let incarnation = guards.incarnation.clone().ok_or(Refusal::Syncing)?;
+            let (action_id, uncertain) = guards
+                .actions
+                .get_mut(request_id)
+                .ok_or(Refusal::OnHost)?;
+            // Like the host: until the request settles, never answer it twice.
+            *uncertain = true;
+            Some((incarnation, action_id.clone()))
+        } else {
+            None
+        };
         thread.responding.insert(request_id.to_owned());
         let params = ThreadRespondParams {
             thread_id: thread.id.clone(),
@@ -1791,7 +2094,17 @@ impl Session {
             thread_id: thread.id.clone(),
             request_id: request_id.to_owned(),
         };
-        self.request("threads.respond", &params, ReplyKind::Empty, pending);
+        match guard {
+            Some((incarnation, action_id)) => {
+                let params = RelayRespondParams {
+                    response: params,
+                    incarnation,
+                    action_id,
+                };
+                self.request("threads.respond", &params, ReplyKind::Empty, pending);
+            }
+            None => self.request("threads.respond", &params, ReplyKind::Empty, pending),
+        }
         self.touch();
         Ok(())
     }
@@ -1865,7 +2178,10 @@ impl Session {
                     .find(|option| option.id == option_id)
                     .map(|option| option.current_value.clone());
                 if kept.as_deref() != Some(change.value.as_str()) {
-                    self.notify(NoticeKind::Info, "The agent kept its previous setting.");
+                    self.notify(
+                        NoticeKind::Info,
+                        tr!("智能体保留了原来的设置。", "The agent kept its previous setting."),
+                    );
                 }
             }
             result => {
@@ -1878,11 +2194,14 @@ impl Session {
                 }
                 let reason = match result {
                     Err(failure) => failure.to_string(),
-                    Ok(_) => "unexpected answer".to_owned(),
+                    Ok(_) => tr!("回答无法识别", "unexpected answer").to_owned(),
                 };
                 self.notify(
                     NoticeKind::Error,
-                    format!("The setting was not changed: {reason}"),
+                    trf!(
+                        "设置没有更改：{reason}",
+                        "The setting was not changed: {reason}"
+                    ),
                 );
             }
         }

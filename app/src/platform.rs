@@ -1,5 +1,6 @@
 //! The few phone features Makepad does not cover, bridged per platform: picking an image, the
-//! camera permission, moving the app to the back, the iOS safe area and iOS lifecycle events.
+//! camera permission, moving the app to the back, the preferred language, the iOS safe area and
+//! iOS lifecycle events.
 //!
 //! Results that arrive on another thread (a picked image, a permission answer, a lifecycle
 //! notification) wait in this module and wake the UI with `SignalToUI`; the app collects them in
@@ -58,6 +59,28 @@ pub fn is_phone() -> bool {
 }
 
 /// The picker's answer, once.
+/// The phone's preferred language as a BCP 47 tag, when the platform reports one. Desktop
+/// development builds read `ARCO_MOBILE_LANG` (for example `en`) and otherwise report none.
+pub fn preferred_language() -> Option<String> {
+    #[cfg(target_os = "android")]
+    return android::preferred_language();
+    #[cfg(target_os = "ios")]
+    return ios::preferred_language();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    std::env::var("ARCO_MOBILE_LANG").ok()
+}
+
+/// What the picker reports when it cannot start or read the image.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn picker_unavailable() -> String {
+    arco_mobile_core::tr!("无法打开图片选择器。", "The image picker is not available.").into()
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn unreadable_image() -> String {
+    arco_mobile_core::tr!("无法读取这张图片。", "The image could not be read.").into()
+}
+
 pub fn take_picked() -> Option<Picked> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     return PICKED.lock().unwrap().take();
@@ -133,7 +156,7 @@ mod android {
     };
     use makepad_widgets::makepad_platform::os::linux::android::android_jni;
 
-    use super::{CameraAccess, Picked, deliver};
+    use super::{CameraAccess, Picked, deliver, picker_unavailable, unreadable_image};
 
     const CAMERA: &str = "android.permission.CAMERA";
     /// Any ID: the result comes back through Makepad's permission event, which knows only the
@@ -169,8 +192,29 @@ mod android {
                 .is_ok();
         });
         if !started {
-            deliver(Picked::Failed("The image picker is not available.".into()));
+            deliver(Picked::Failed(picker_unavailable()));
         }
+    }
+
+    /// `Locale.getDefault().toLanguageTag()`, such as `zh-CN` or `en-US`.
+    pub fn preferred_language() -> Option<String> {
+        let mut tag = None;
+        with_activity(|env, _activity| {
+            let Ok(locale) = env
+                .call_static_method("java/util/Locale", "getDefault", "()Ljava/util/Locale;", &[])
+                .and_then(|value| value.l())
+            else {
+                return;
+            };
+            let Ok(text) = env
+                .call_method(&locale, "toLanguageTag", "()Ljava/lang/String;", &[])
+                .and_then(|value| value.l())
+            else {
+                return;
+            };
+            tag = env.get_string(&JString::from(text)).ok().map(String::from);
+        });
+        tag
     }
 
     pub fn camera_access() -> CameraAccess {
@@ -213,7 +257,7 @@ mod android {
             Picked::Failed(
                 env.get_string(&error)
                     .map(String::from)
-                    .unwrap_or_else(|_| "The image could not be read.".into()),
+                    .unwrap_or_else(|_| unreadable_image()),
             )
         } else {
             Picked::Cancelled
@@ -243,7 +287,7 @@ mod ios {
         },
     };
 
-    use super::{CameraAccess, Picked, deliver};
+    use super::{CameraAccess, Picked, deliver, picker_unavailable, unreadable_image};
 
     type Id = *mut Object;
     const NIL: Id = std::ptr::null_mut();
@@ -335,6 +379,27 @@ mod ios {
         }
     }
 
+    /// The first of `NSLocale.preferredLanguages`, such as `zh-Hans-CN` or `en-US`.
+    pub fn preferred_language() -> Option<String> {
+        // SAFETY: class methods and an NSString accessor; each object is checked for nil and the
+        // UTF-8 buffer is copied before the autoreleased string can go away.
+        unsafe {
+            let languages: Id = msg_send![class!(NSLocale), preferredLanguages];
+            if languages.is_null() {
+                return None;
+            }
+            let first: Id = msg_send![languages, firstObject];
+            if first.is_null() {
+                return None;
+            }
+            let utf8: *const std::ffi::c_char = msg_send![first, UTF8String];
+            if utf8.is_null() {
+                return None;
+            }
+            Some(std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned())
+        }
+    }
+
     pub fn observe_lifecycle() {
         static OBSERVING: OnceLock<()> = OnceLock::new();
         OBSERVING.get_or_init(|| {
@@ -413,7 +478,7 @@ mod ios {
                 msg_send![window, rootViewController]
             };
             if root.is_null() {
-                deliver(Picked::Failed("The image picker is not available.".into()));
+                deliver(Picked::Failed(picker_unavailable()));
                 return;
             }
             let picker: Id = msg_send![class!(UIImagePickerController), new];
@@ -434,7 +499,7 @@ mod ios {
                     mime_type: "image/jpeg",
                     bytes,
                 },
-                None => Picked::Failed("The image could not be read.".into()),
+                None => Picked::Failed(unreadable_image()),
             }
         };
         // SAFETY: as above.

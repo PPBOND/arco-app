@@ -5,8 +5,20 @@ serves both platforms: the protocol and state live in [`core`](core), and the Ma
 lives in [`app`](app). It is a separate Cargo workspace with its own lockfile, so nothing here
 changes the desktop build at the repository root.
 
-The phone is a thin client of the real Arco core. It pairs over `POST /api/auth/pair`, connects to
-`/api/ws`, completes `app.hello` and then uses the paired-device subset of the
+The phone is a thin client of the real Arco core. It reaches a computer in one of two ways:
+
+- **Through an Arco relay** (recommended, the path of the Kotlin and Swift controllers in
+  [`apps/mobile`](../mobile/README.md)). The phone scans or pastes the temporary `ARCO1.` invitation
+  the computer shows under Settings → Remote access → Add device, pairs with a fresh device key
+  through a Noise handshake while both screens show the same five code groups, and afterwards
+  authenticates every connection with that key, pinned to the computer's public key. The relay
+  forwards encrypted records only. Transport, invitations and Noise come from
+  [`arco-relay-client`](../../crates/arco-relay-client), shared with the desktop and the other
+  controllers; see [the relay design](../../docs/design/relay/native_clients.md).
+- **Directly** to a computer that serves paired devices itself (Tailscale Serve, a reverse proxy
+  or the local network): `POST /api/auth/pair`, then `/api/ws` with the session.
+
+Both carry the same RPC frames: `app.hello`, then the paired-device subset of the
 [protocol](../../docs/API.md). Agents, tools, files and approvals stay on the host. The phone
 never starts a model request, runs a tool, injects text or calls a desktop-only method.
 
@@ -26,15 +38,17 @@ flowchart LR
         Agents["Installed agents"]
         Core --> Agents
     end
-    Net -- "HTTPS pair + WSS /api/ws<br/>(plain HTTP only for a private LAN address)" --> Core
+    Net -- "Noise over the relay (WSS /v2/connect)<br/>or HTTPS pair + WSS /api/ws" --> Core
 ```
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `core/src/pairing.rs` | Pairing links, origin checks, code and device-name rules, pair responses |
-| `core/src/net.rs` | TLS (rustls + ring + Mozilla roots), `/api/auth/*`, the WebSocket thread, heartbeats and backoff |
+| `core/src/pairing.rs` | Direct pairing links, origin checks, code and device-name rules, pair responses |
+| `core/src/relay.rs` | Relay invitations, the stored device key and route, relay pairing |
+| `core/src/net.rs` | Routes (relay or direct), TLS (rustls + ring + Mozilla roots), `/api/auth/*`, the connection thread, heartbeats and backoff |
+| `core/src/i18n.rs` | The interface language and the `tr!` / `trf!` translations |
 | `core/src/rpc.rs` | Frames, typed replies, tolerant decoding of unknown timeline items |
 | `core/src/session.rs` | Lists, the open thread, drafts and delivery receipts, approvals, options, workspace previews |
 | `core/src/timeline.rs` | Ordered items, `seq` checks, streaming deltas in place, older pages |
@@ -45,14 +59,30 @@ flowchart LR
 | `app/src/screens/` | Hosts, pairing, projects, threads, chat, new conversation, files and preview |
 | `app/src/kit/` | Chat widgets adapted from Moly Kit (Apache-2.0, see [NOTICE](NOTICE)) |
 | `app/src/secrets.rs` | Credential storage per platform |
-| `app/src/platform.rs` | Image picker, camera permission, Back, iOS safe area and lifecycle bridges |
-| `app/src/scan.rs` | Finding the pairing QR code in camera frames |
+| `app/src/platform.rs` | Image picker, camera permission, Back, preferred language, iOS safe area and lifecycle bridges |
+| `app/src/scan.rs` | Finding the relay invitation or pairing link in camera frames |
+| `app/src/style.rs` | Colors, type and shared controls in the light style of Kettu's phone app |
 | `app/examples/dev_seed.rs` | Pairs a desktop development build with a local core |
 | `notices.py` | Writes THIRD_PARTY_NOTICES.txt for a build target from `cargo metadata` |
 
 ## Behavior worth knowing
 
-- **Pairing.** The phone accepts `https://` hosts, and `http://` only for a private or loopback
+- **Relay pairing.** An invitation is accepted raw (`ARCO1.…`) or as the fragment of a browser
+  link; the link is never opened. The phone shows the relay address first, then generates a
+  device key and stores it, with the route, in the secret store before any pairing message
+  leaves. The invitation leaves the form at once and is never stored. While the computer waits
+  for approval both screens show the same code groups. If the answer is lost, the computer stays
+  listed as waiting and the next connection it accepts completes the pairing; if the relay could
+  not be reached at all, nothing reached the computer and the waiting entry is removed again. A
+  computer is identified by its key on its relay, so several computers can share one relay.
+- **Relay connections.** `app.hello` carries no session; its answer must name a remote client of
+  this protocol and `relayActionsV1`, or the connection stops. A thread opens with its approval
+  guards (`incarnation`, `turnId`, one `actionId` per pending request) and refreshes them with
+  `threads.relayActions` after events that change them. An answer names the incarnation and the
+  action ID it was shown with, a stop names the turn, so neither can reach a replaced session or a
+  later turn. A request the host does not list can only be handled on the computer. A refused key
+  stops reconnecting but keeps the key: retry, or remove the computer and pair again.
+- **Direct pairing.** The phone accepts `https://` hosts, and `http://` only for a private or loopback
   IPv4 address, which is Arco's local network listener. That case needs an explicit "I trust this
   network". The code goes only to the origin shown on screen. A session proposal is reused while
   origin, code and name stay the same, so a retry after a lost answer recovers the device without
@@ -62,10 +92,15 @@ flowchart LR
   protocol version, or the connection stops before any request. A link that carries no code clears
   a code an earlier link filled in, and plain HTTP trust covers one address only. A pairing that
   completes after the user left the form is kept and listed but does not switch hosts.
-- **Credentials.** Each host has its own credential: an Android Keystore AES-GCM key wraps it on
-  Android, the Keychain (`AfterFirstUnlockThisDeviceOnly`, not synchronized) keeps it on iOS, and
-  DPAPI protects it in Windows development builds. `hosts.json` holds no secret. A `401` from
-  `/api/auth/session` after a refused `app.hello` deletes the credential.
+- **Credentials.** Each host has its own credential, a session or a relay device key: an Android
+  Keystore AES-GCM key wraps it on Android, the Keychain (`AfterFirstUnlockThisDeviceOnly`, not
+  synchronized) keeps it on iOS, and DPAPI protects it in Windows development builds.
+  `hosts.json` holds no secret; for a relay computer it keeps the computer's public key. A `401`
+  from `/api/auth/session` after a refused `app.hello` deletes a direct session.
+- **Language.** The interface is Simplified Chinese, or English when the phone's preferred
+  language is another one, like the Kotlin and Swift apps. Desktop builds read `ARCO_MOBILE_LANG`
+  (for example `en`). Agent output, file names and the agent's own option labels are shown as the
+  host sends them.
 - **History.** A thread opens on its newest 100 items. Older pages load as the reader scrolls up,
   with `snapshotSeq` from the open, and the first visible line stays in place. Events apply only
   in `seq` order; a gap, `app.resync` or `history_changed` reopens the thread. Streaming text is
@@ -166,6 +201,8 @@ Rust executable, application bundle resources, license notices and outstanding r
 ## Not in this version
 
 - Taking a new photo for a message; the picker offers the photos already on the phone.
-- Translations and a dark theme; the interface is English and light.
+- A dark theme; the interface follows Kettu's light style.
+- Revoking this phone from the phone while a relay pairing still waits for the computer; remove it
+  on the computer instead.
 - Image previews of host files, editing queued messages (cancel works), forks, rollback, search
   and usage views.

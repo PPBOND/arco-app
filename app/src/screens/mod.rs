@@ -36,13 +36,35 @@ pub fn tapped_rows(list: &PortalListRef, actions: &Actions) -> Vec<(usize, Widge
         .collect()
 }
 
+/// `path` shortened from the left to at most `max` characters, so the end of a deep project
+/// path stays readable on one line.
+pub fn tail(path: &str, max: usize) -> String {
+    let count = path.chars().count();
+    if count <= max {
+        return path.to_owned();
+    }
+    let keep: String = path.chars().skip(count - (max - 1)).collect();
+    // Start at a folder boundary when one is close, like `…/fixture/workspace`.
+    let start = keep
+        .char_indices()
+        .find(|(_, ch)| *ch == '/' || *ch == '\\')
+        .filter(|(index, _)| *index < keep.len() / 2)
+        .map_or(0, |(index, _)| index);
+    format!("…{}", &keep[start..])
+}
+
 /// A short relative time for list rows.
 pub fn ago(ms: i64) -> String {
+    use arco_mobile_core::{tr, trf};
+    // Records without a real time carry 0 or a few seconds after 1970: say nothing about them.
+    if ms < 946_684_800_000 {
+        return String::new();
+    }
     let seconds = (arco_mobile_core::now_ms() - ms).max(0) / 1000;
     match seconds {
-        0..60 => "just now".to_owned(),
-        60..3600 => format!("{} min ago", seconds / 60),
-        3600..86_400 => format!("{} h ago", seconds / 3600),
-        _ => format!("{} d ago", seconds / 86_400),
+        0..60 => tr!("刚刚", "just now").to_owned(),
+        60..3600 => trf!("{} 分钟前", "{} min ago", seconds / 60),
+        3600..86_400 => trf!("{} 小时前", "{} h ago", seconds / 3600),
+        _ => trf!("{} 天前", "{} d ago", seconds / 86_400),
     }
 }

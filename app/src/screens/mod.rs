@@ -9,6 +9,7 @@ pub mod hosts;
 pub mod new_thread;
 pub mod pair;
 pub mod projects;
+pub mod scan;
 pub mod sheet;
 pub mod threads;
 
@@ -20,6 +21,7 @@ pub fn live_design(cx: &mut Cx) {
     chat::live_design(cx);
     new_thread::live_design(cx);
     files::live_design(cx);
+    scan::live_design(cx);
 }
 
 /// Rows of `list` the user tapped (not dragged) in this batch of actions.

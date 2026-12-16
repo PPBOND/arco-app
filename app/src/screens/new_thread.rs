@@ -155,6 +155,9 @@ impl Widget for NewThreadScreen {
         if prompt.attach_pressed(actions) {
             intents.push(AppAction::AttachFile);
         }
+        if prompt.image_pressed(actions) {
+            intents.push(AppAction::AttachImage);
+        }
         if prompt.clear_files_pressed(actions) {
             intents.push(AppAction::DetachFile(String::new()));
         }
@@ -318,15 +321,22 @@ impl NewThreadScreen {
             .set_visible(cx, delivery == Some(Delivery::Unknown));
 
         let prompt = self.prompt_input(ids!(prompt));
-        let typed = !draft.text.trim().is_empty();
+        let typed = !draft.text.trim().is_empty()
+            || !draft.files.is_empty()
+            || !draft.images.is_empty();
         let usable = chosen.is_some_and(|agent| agent.auth.state != AuthState::Required);
         let enabled = state.is_ready() && typed && usable && !draft.is_locked();
         prompt.configure(cx, Task::Send, enabled, draft.is_locked());
         if prompt.text() != draft.text {
             prompt.set_text(cx, &draft.text);
         }
-        prompt.set_files(cx, &draft.files);
+        prompt.set_files(cx, &draft.files, draft.images.len());
         prompt.set_attach_visible(cx, form.cwd.is_some());
+        let images = form
+            .agent_id
+            .as_deref()
+            .is_some_and(|agent| session.accepts_images(agent));
+        prompt.set_image_visible(cx, state.phone && images && form.cwd.is_some());
         style::set_enabled(cx, &self.button(ids!(prepare)), state.is_ready());
 
         let picker = state.picker.as_ref().filter(|picker| picker.on_new_thread());

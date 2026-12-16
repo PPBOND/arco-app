@@ -14,6 +14,8 @@
     <string>1</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>Arco scans the pairing QR code that the desktop app shows.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Arco connects to the host you select on your local network.</string>
     <key>UIDeviceFamily</key>

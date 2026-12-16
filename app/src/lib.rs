@@ -5,7 +5,9 @@ pub use makepad_widgets;
 
 pub mod app;
 mod kit;
+mod platform;
 mod render;
+mod scan;
 mod screens;
 pub mod secrets;
 mod state;

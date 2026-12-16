@@ -7,7 +7,12 @@
     <!-- Makepad's IME bridge calls WindowInsets.Type.ime() on startup. -->
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="33" />
     <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+    <!-- The camera only scans the pairing QR code; phones without one still install the app. The
+         CAMERA permission would otherwise imply a required back camera. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <!-- Arco's own Rust sockets enforce the opt-in private LAN HTTP policy. -->
     <application

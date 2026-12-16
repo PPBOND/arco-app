@@ -24,9 +24,11 @@ serde_json.workspace = true
 # Pinned to the Makepad revision Moly v0.2.4 (33b09e82) ships with on Android and iOS.
 makepad-widgets = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
 makepad-code-editor = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
+rqrr = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+qrcodegen = "1.8"
 tokio = { version = "1", default-features = false, features = ["macros", "net", "rt"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 

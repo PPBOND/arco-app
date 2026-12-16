@@ -16,9 +16,16 @@ use makepad_widgets::*;
 
 use crate::{
     kit::messages::MessagesWidgetRefExt,
+    platform::{self, CameraAccess, Lifecycle, Picked},
+    scan::Scanner,
     screens::sheet,
     state::{Active, AppAction, AppState, Confirm, PairForm, Picker, QuestionsDraft, Screen},
 };
+
+const SCAN_AIM: &str =
+    "Point the camera at the QR code in the desktop app's remote access settings.";
+const SCAN_ASK: &str = "Allow camera access to scan the code. If no prompt appears, turn the camera on for Arco Mobile in the system settings, or type the link instead.";
+const SCAN_DENIED: &str = "Camera access is off for Arco Mobile. Turn it on in the system settings, or type the link instead.";
 
 /// Network events redraw the screen at most this often. A streamed reply lays its Markdown out
 /// again on every draw, so the cap bounds that work; input from the user still redraws at once.
@@ -36,6 +43,7 @@ live_design! {
     use crate::screens::chat::*;
     use crate::screens::new_thread::*;
     use crate::screens::files::*;
+    use crate::screens::scan::*;
 
     App = {{App}} {
         ui: <Root> {
@@ -88,6 +96,7 @@ live_design! {
                             new_thread = <NewThreadScreen> { visible: false }
                             files = <FilesScreen> { visible: false }
                             preview = <PreviewScreen> { visible: false }
+                            scan = <ScanScreen> { visible: false }
                         }
                     }
                     toast = <View> {
@@ -194,6 +203,13 @@ pub struct App {
     #[rust]
     redraw_timer: Timer,
     #[rust]
+    scanner: Scanner,
+    /// Polls the camera permission while the scan screen waits for it.
+    #[rust]
+    scan_timer: Timer,
+    #[rust]
+    scan_texture: Option<Texture>,
+    #[rust]
     last_net_redraw: Option<Instant>,
 }
 
@@ -210,9 +226,14 @@ impl LiveRegister for App {
 impl AppMain for App {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
         self.match_event(cx, event);
-        #[cfg(target_os = "ios")]
-        if let Event::WindowGeomChange(_) = event {
-            self.apply_safe_area(cx);
+        match event {
+            Event::WindowGeomChange(_) => self.apply_safe_area(cx),
+            Event::VideoInputs(inputs) => {
+                let waiting = self.state.screen == Screen::Scan
+                    && platform::camera_access() == CameraAccess::Granted;
+                self.scanner.set_cameras(cx, inputs.descs.clone(), waiting);
+            }
+            _ => {}
         }
         let mut scope = Scope::with_data(&mut self.state);
         self.ui.handle_event(cx, event, &mut scope);
@@ -261,7 +282,8 @@ impl MatchEvent for App {
         if let Some(host_id) = last {
             self.connect(&host_id);
         }
-        #[cfg(target_os = "ios")]
+        self.state.phone = platform::is_phone();
+        platform::observe_lifecycle();
         self.apply_safe_area(cx);
         self.refresh(cx);
     }
@@ -301,6 +323,7 @@ impl MatchEvent for App {
         for (origin, device_name, generation, result) in paired {
             self.on_paired(cx, origin, device_name, generation, result);
         }
+        self.collect_platform(cx);
         self.settle(cx);
         self.redraw_soon(cx);
     }
@@ -349,11 +372,17 @@ impl MatchEvent for App {
             self.last_net_redraw = Some(Instant::now());
             self.ui.redraw(cx);
         }
+        if self.scan_timer.is_timer(event).is_some() {
+            self.poll_camera(cx);
+        }
     }
 
     fn handle_foreground(&mut self, cx: &mut Cx) {
         if let Some(session) = self.state.session_mut() {
             session.set_visible(true);
+        }
+        if self.state.screen == Screen::Scan {
+            self.poll_camera(cx);
         }
         if let Some(connection) = self
             .runtime
@@ -369,6 +398,8 @@ impl MatchEvent for App {
         if let Some(session) = self.state.session_mut() {
             session.set_visible(false);
         }
+        // The system takes the camera from a background app; the scan restarts on return.
+        self.scanner.stop(cx);
         self.refresh(cx);
     }
 
@@ -399,8 +430,7 @@ impl MatchEvent for App {
         if !handled {
             // Nothing left to close: leave like other apps. The patched activity no longer runs
             // Android's default action before asking the app (see android/README.md).
-            #[cfg(target_os = "android")]
-            move_task_to_back();
+            platform::move_task_to_back();
         }
         handled
     }
@@ -410,7 +440,7 @@ impl App {
     fn dispatch(&mut self, cx: &mut Cx, intent: AppAction) {
         match intent {
             AppAction::None => {}
-            AppAction::Back => self.back(),
+            AppAction::Back => self.back(cx),
             AppAction::ConnectHost(host_id) => {
                 let connected = self
                     .state
@@ -441,6 +471,10 @@ impl App {
                 self.state.show(Screen::Pair);
             }
             AppAction::SubmitPairing => self.submit_pairing(),
+            AppAction::ScanPairing => {
+                self.state.show(Screen::Scan);
+                self.begin_scan(cx);
+            }
             AppAction::Disconnect => {
                 self.disconnect();
                 self.state.reset_to(Screen::Hosts);
@@ -590,18 +624,19 @@ impl App {
                 self.report(result);
             }
             AppAction::AttachFile => self.begin_attach(),
+            AppAction::AttachImage => {
+                if let Some(key) = self.draft_key() {
+                    self.state.image_for = Some(key);
+                    platform::pick_image();
+                }
+            }
             AppAction::DetachFile(path) => {
                 let key = self.draft_key();
                 if let (Some(key), Some(session)) = (key, self.state.session_mut()) {
-                    let files: Vec<String> = match path.is_empty() {
-                        true => session
-                            .draft(&key)
-                            .map(|draft| draft.files.clone())
-                            .unwrap_or_default(),
-                        false => vec![path],
-                    };
-                    for file in files {
-                        session.detach_file(&key, &file);
+                    if path.is_empty() {
+                        session.clear_attachments(&key);
+                    } else {
+                        session.detach_file(&key, &path);
                     }
                 }
             }
@@ -636,7 +671,7 @@ impl App {
                     if let Some(session) = self.state.session_mut() {
                         session.attach_file(&key, &path);
                     }
-                    self.back();
+                    self.back(cx);
                 }
             }
             AppAction::Confirmed => self.confirmed(),
@@ -650,7 +685,7 @@ impl App {
         self.state.revision += 1;
     }
 
-    fn back(&mut self) {
+    fn back(&mut self, cx: &mut Cx) {
         let leaving = self.state.screen;
         if !self.state.go_back() {
             return;
@@ -659,6 +694,9 @@ impl App {
             // An answer still on its way belongs to a form the user left.
             self.state.pair_generation += 1;
             self.state.pair.busy = false;
+        }
+        if leaving == Screen::Scan {
+            self.end_scan(cx);
         }
         let Some(session) = self.state.session_mut() else {
             return;
@@ -921,6 +959,7 @@ impl App {
         self.state.picker = None;
         self.state.questions = None;
         self.state.attach_to = None;
+        self.state.image_for = None;
     }
 
     fn remove_host(&mut self, host_id: &str) {
@@ -1108,6 +1147,120 @@ impl App {
                 ),
                 false,
             );
+        }
+    }
+
+    // --- camera, image picker and lifecycle ----------------------------------------------------
+
+    /// Opens the camera for the pairing QR code, asking for access first when needed.
+    fn begin_scan(&mut self, cx: &mut Cx) {
+        self.scanner.prepare(cx);
+        self.state.scan_status = SCAN_AIM.into();
+        match platform::camera_access() {
+            CameraAccess::Granted => {
+                self.scanner.start(cx);
+            }
+            CameraAccess::Unknown => {
+                platform::request_camera();
+                self.state.scan_status = SCAN_ASK.into();
+            }
+            CameraAccess::Denied => self.state.scan_status = SCAN_DENIED.into(),
+        }
+        cx.stop_timer(self.scan_timer);
+        self.scan_timer = cx.start_interval(0.5);
+    }
+
+    fn end_scan(&mut self, cx: &mut Cx) {
+        cx.stop_timer(self.scan_timer);
+        self.scan_timer = Timer::default();
+        self.scanner.stop(cx);
+    }
+
+    /// While the scan screen is open, starts the camera once access is granted and Makepad has
+    /// reported its cameras.
+    fn poll_camera(&mut self, cx: &mut Cx) {
+        if self.state.screen != Screen::Scan {
+            self.end_scan(cx);
+            return;
+        }
+        if self.scanner.is_running() {
+            return;
+        }
+        let status = match platform::camera_access() {
+            CameraAccess::Granted if self.scanner.start(cx) => SCAN_AIM,
+            CameraAccess::Granted => "Starting the camera…",
+            CameraAccess::Unknown => SCAN_ASK,
+            CameraAccess::Denied => SCAN_DENIED,
+        };
+        if self.state.scan_status != status {
+            self.state.scan_status = status.into();
+            self.ui.redraw(cx);
+        }
+    }
+
+    /// Results the camera, the image picker and iOS lifecycle notifications left behind.
+    fn collect_platform(&mut self, cx: &mut Cx) {
+        if let Some(preview) = self.scanner.take_preview() {
+            self.show_preview(cx, preview);
+        }
+        if let Some(link) = self.scanner.take_found() {
+            self.end_scan(cx);
+            self.state.pair.set_link(link);
+            if self.state.screen == Screen::Scan {
+                self.back(cx);
+            }
+            self.state
+                .toast("Code scanned. Check the address below, then pair.", false);
+        }
+        if let Some(picked) = platform::take_picked() {
+            self.on_picked(picked);
+        }
+        match platform::take_lifecycle() {
+            Some(Lifecycle::Background) => self.handle_background(cx),
+            Some(Lifecycle::Foreground) => self.handle_foreground(cx),
+            None => {}
+        }
+    }
+
+    fn show_preview(&mut self, cx: &mut Cx, preview: crate::scan::Preview) {
+        let size = (preview.width, preview.height);
+        let texture = match &self.scan_texture {
+            Some(texture) if texture.get_format(cx).vec_width_height() == Some(size) => {
+                texture.put_back_vec_u32(cx, preview.pixels, None);
+                texture.clone()
+            }
+            _ => {
+                let texture = Texture::new_with_format(
+                    cx,
+                    TextureFormat::VecBGRAu8_32 {
+                        width: preview.width,
+                        height: preview.height,
+                        data: Some(preview.pixels),
+                        updated: TextureUpdated::Full,
+                    },
+                );
+                self.scan_texture = Some(texture.clone());
+                texture
+            }
+        };
+        self.ui
+            .image(ids!(screens.scan.preview))
+            .set_texture(cx, Some(texture));
+    }
+
+    /// An image the system picker returned goes into the draft it was opened for.
+    fn on_picked(&mut self, picked: Picked) {
+        let key = self.state.image_for.take();
+        match picked {
+            Picked::Image { mime_type, bytes } => {
+                let result = match (key, self.state.session_mut()) {
+                    (Some(key), Some(session)) => Some(session.attach_image(&key, mime_type, &bytes)),
+                    _ => None,
+                };
+                self.report(result);
+            }
+            Picked::Cancelled => {}
+            Picked::Failed(error) => self.state.toast(error, true),
         }
     }
 
@@ -1359,6 +1512,7 @@ impl App {
             (Screen::NewThread, ids!(screens.new_thread)),
             (Screen::Files, ids!(screens.files)),
             (Screen::Preview, ids!(screens.preview)),
+            (Screen::Scan, ids!(screens.scan)),
         ];
         for (candidate, id) in screens {
             self.ui.widget(id).set_visible(cx, candidate == screen);
@@ -1397,9 +1551,8 @@ impl App {
 
     /// iOS only: keeps the header below the status bar and the composer above the Home
     /// indicator. The pinned Makepad backend draws edge to edge and reports no insets.
-    #[cfg(target_os = "ios")]
     fn apply_safe_area(&mut self, cx: &mut Cx) {
-        if let Some((top, bottom)) = safe_area_insets() {
+        if let Some((top, bottom)) = platform::safe_area_insets() {
             self.ui
                 .widget(ids!(main_window.body))
                 .apply_over(cx, live! { padding: { top: (top), bottom: (bottom) } });
@@ -1462,6 +1615,7 @@ impl App {
                     .map_or_else(String::new, |preview| preview.path.clone());
                 (path, "Read-only".to_owned())
             }
+            Screen::Scan => ("Scan the pairing code".to_owned(), String::new()),
         }
     }
 }
@@ -1517,68 +1671,5 @@ fn default_device_name(cx: &Cx) -> String {
         OsType::Android(params) => format!("Arco Mobile (Android {})", params.android_version),
         OsType::Ios(params) => format!("Arco Mobile ({})", params.device_model),
         _ => "Arco Mobile".to_owned(),
-    }
-}
-
-/// Android only: moves the app's task to the back, as Android does for a launcher activity when
-/// Back finds nothing to close.
-#[cfg(target_os = "android")]
-fn move_task_to_back() {
-    use jni::{
-        JNIEnv,
-        objects::{JObject, JValue},
-    };
-    // SAFETY: Makepad attaches the calling thread to the app's JVM; the activity is Makepad's
-    // global reference, valid while the app runs, and is not deleted here.
-    unsafe {
-        let raw =
-            makepad_widgets::makepad_platform::os::linux::android::android_jni::attach_jni_env();
-        let Ok(mut env) = JNIEnv::from_raw(raw as *mut jni::sys::JNIEnv) else {
-            return;
-        };
-        let activity = JObject::from_raw(makepad_android_state::get_activity() as jni::sys::jobject);
-        if activity.is_null() {
-            return;
-        }
-        let _ = env.call_method(&activity, "moveTaskToBack", "(Z)Z", &[JValue::Bool(1)]);
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-        }
-    }
-}
-
-/// iOS only: the safe-area insets of the app window in points, top and bottom.
-#[cfg(target_os = "ios")]
-fn safe_area_insets() -> Option<(f64, f64)> {
-    use makepad_widgets::makepad_platform::makepad_objc_sys::{
-        class, msg_send, runtime::Object, sel, sel_impl,
-    };
-    // SAFETY: Makepad runs the app on the main thread, where UIKit may be called. Each object is
-    // checked for nil before use, and `getValue:size:` writes the 32 bytes of the UIEdgeInsets
-    // { top, left, bottom, right } (CGFloat is f64 on 64-bit iOS) into a buffer of that size.
-    // Reading the struct through an NSValue avoids struct-return calling conventions.
-    unsafe {
-        let app: *mut Object = msg_send![class!(UIApplication), sharedApplication];
-        if app.is_null() {
-            return None;
-        }
-        let windows: *mut Object = msg_send![app, windows];
-        if windows.is_null() {
-            return None;
-        }
-        let window: *mut Object = msg_send![windows, firstObject];
-        if window.is_null() {
-            return None;
-        }
-        let key: *mut Object =
-            msg_send![class!(NSString), stringWithUTF8String: c"safeAreaInsets".as_ptr()];
-        let value: *mut Object = msg_send![window, valueForKey: key];
-        if value.is_null() {
-            return None;
-        }
-        let mut insets = [0f64; 4];
-        let size = std::mem::size_of_val(&insets);
-        let () = msg_send![value, getValue: insets.as_mut_ptr().cast::<std::ffi::c_void>() size: size];
-        Some((insets[0], insets[2]))
     }
 }

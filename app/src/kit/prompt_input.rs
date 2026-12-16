@@ -3,8 +3,8 @@
 //
 // Adapted from Moly Kit v0.2.4 `widgets/prompt_input.rs`. Changes for Arco: a plain multiline text
 // input instead of the command popup input; the attach button picks a file inside the host
-// project instead of reading phone files; no model selector, speech or realtime buttons. The
-// send and stop task switch is kept.
+// project, and an image button adds a phone image for agents that accept images; no model
+// selector, speech or realtime buttons. The send and stop task switch is kept.
 
 use makepad_widgets::*;
 
@@ -110,6 +110,10 @@ live_design! {
             align: {y: 1.0}
             spacing: 6
             attach = <AttachButton> {}
+            image = <AttachButton> {
+                visible: false
+                draw_icon: { svg_file: dep("crate://self/resources/icons/image.svg") }
+            }
             text_input = <TextInput> {
                 width: Fill
                 height: Fit { min: 36, max: 160 }
@@ -212,6 +216,10 @@ impl PromptInput {
         self.button(ids!(attach)).clicked(actions)
     }
 
+    pub fn image_pressed(&self, actions: &Actions) -> bool {
+        self.button(ids!(image)).clicked(actions)
+    }
+
     pub fn clear_files_pressed(&self, actions: &Actions) -> bool {
         self.button(ids!(clear_files)).clicked(actions)
     }
@@ -239,16 +247,29 @@ impl PromptInput {
         }
     }
 
-    /// Shows the attached host files, or hides the row when there are none.
-    pub fn set_files(&mut self, cx: &mut Cx, files: &[String]) {
+    /// Shows the attached host files and phone images, or hides the row when there are none.
+    pub fn set_files(&mut self, cx: &mut Cx, files: &[String], images: usize) {
+        let mut parts: Vec<String> = Vec::new();
+        if images > 0 {
+            parts.push(if images == 1 {
+                "1 image".to_owned()
+            } else {
+                format!("{images} images")
+            });
+        }
+        parts.extend(files.iter().cloned());
         self.view(ids!(files_row))
-            .set_visible(cx, !files.is_empty());
+            .set_visible(cx, !parts.is_empty());
         self.label(ids!(files))
-            .set_text(cx, &format!("Attached: {}", files.join(", ")));
+            .set_text(cx, &format!("Attached: {}", parts.join(", ")));
     }
 
     pub fn set_attach_visible(&mut self, cx: &mut Cx, visible: bool) {
         self.button(ids!(attach)).set_visible(cx, visible);
+    }
+
+    pub fn set_image_visible(&mut self, cx: &mut Cx, visible: bool) {
+        self.button(ids!(image)).set_visible(cx, visible);
     }
 }
 
@@ -261,9 +282,9 @@ impl PromptInputRef {
     }
 
     /// See [`PromptInput::set_files`].
-    pub fn set_files(&self, cx: &mut Cx, files: &[String]) {
+    pub fn set_files(&self, cx: &mut Cx, files: &[String], images: usize) {
         if let Some(mut inner) = self.borrow_mut() {
-            inner.set_files(cx, files);
+            inner.set_files(cx, files, images);
         }
     }
 
@@ -271,6 +292,17 @@ impl PromptInputRef {
         if let Some(mut inner) = self.borrow_mut() {
             inner.set_attach_visible(cx, visible);
         }
+    }
+
+    pub fn set_image_visible(&self, cx: &mut Cx, visible: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_image_visible(cx, visible);
+        }
+    }
+
+    pub fn image_pressed(&self, actions: &Actions) -> bool {
+        self.borrow()
+            .is_some_and(|inner| inner.image_pressed(actions))
     }
 
     pub fn submitted(&self, actions: &Actions) -> bool {

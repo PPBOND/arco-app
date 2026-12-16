@@ -21,6 +21,7 @@ live_design! {
             width: Fill, height: Fill
             flow: Down, spacing: 14
             padding: 16
+            scan = <ArcoButton> { visible: false, width: Fill, text: "Scan the QR code" }
             <Card> {
                 <StrongText> { text: "Pairing link or host address" }
                 <MutedText> {
@@ -94,10 +95,14 @@ impl Widget for PairScreen {
         if self.button(ids!(submit)).clicked(actions) {
             cx.widget_action(uid, &scope.path, AppAction::SubmitPairing);
         }
+        if self.button(ids!(scan)).clicked(actions) {
+            cx.widget_action(uid, &scope.path, AppAction::ScanPairing);
+        }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         if let Some(state) = scope.data.get::<AppState>() {
+            self.button(ids!(scan)).set_visible(cx, state.phone);
             let form = &state.pair;
             self.set_field(cx, ids!(link), &form.link);
             self.set_field(cx, ids!(code), &form.code);

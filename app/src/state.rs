@@ -22,6 +22,8 @@ pub enum Screen {
     NewThread,
     Files,
     Preview,
+    /// The camera scanning the pairing QR code.
+    Scan,
 }
 
 /// The host the phone is connected to.
@@ -165,6 +167,12 @@ pub struct AppState {
     /// Bumped when the pairing screen is left or reset, so a late pairing answer does not act
     /// on whatever the user is doing now.
     pub pair_generation: u64,
+    /// A phone build, with the camera and the system image picker.
+    pub phone: bool,
+    /// What the scan screen says: aiming help, or why the camera does not run.
+    pub scan_status: String,
+    /// The draft the image picker was opened for.
+    pub image_for: Option<String>,
     /// Bumped whenever something visible changed outside the session.
     pub revision: u64,
 }
@@ -256,6 +264,7 @@ pub enum AppAction {
     AskRemoveHost(String),
     AddHost,
     SubmitPairing,
+    ScanPairing,
     Disconnect,
     // Navigation
     OpenProject(Option<String>),
@@ -292,6 +301,7 @@ pub enum AppAction {
     PrepareOptions,
     StartThread,
     AttachFile,
+    AttachImage,
     DetachFile(String),
     CheckDelivery,
     // Files

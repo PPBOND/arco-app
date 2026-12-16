@@ -1273,3 +1273,75 @@ fn detaching_takes_out_only_the_mention_attaching_added() {
     assert_eq!(without_mention("Fix @a.rs", "@a.rs"), "Fix");
     assert_eq!(without_mention("@a.rs.bak @a.rs x", "@a.rs"), "@a.rs.bak x");
 }
+
+#[test]
+fn phone_images_follow_the_agent_and_the_limits() {
+    let mut session = viewing("fake:a", Vec::new(), 1);
+    let png = [0x89u8, b'P', b'N', b'G', 1, 2, 3];
+    assert_eq!(
+        session.attach_image("fake:a", "text/plain", &png),
+        Err(Refusal::BadImage)
+    );
+    assert_eq!(
+        session.attach_image("fake:a", "image/png", &[]),
+        Err(Refusal::BadImage)
+    );
+    assert_eq!(
+        session.attach_image("fake:a", "image/png", &vec![0; MAX_IMAGE_BYTES + 1]),
+        Err(Refusal::BadImage)
+    );
+    for _ in 0..MAX_IMAGES {
+        session.attach_image("fake:a", "image/png", &png).unwrap();
+    }
+    assert_eq!(
+        session.attach_image("fake:a", "image/png", &png),
+        Err(Refusal::TooManyImages)
+    );
+    session.clear_attachments("fake:a");
+    session.attach_file("fake:a", "notes.md");
+    session.attach_image("fake:a", "image/jpeg", &png).unwrap();
+    session.set_draft_text("fake:a", "What is this? @notes.md ");
+    let draft = session.draft("fake:a").unwrap().clone();
+    assert_eq!(
+        draft.content().last(),
+        Some(&ContentBlock::Image {
+            mime_type: "image/jpeg".into(),
+            data: Some("iVBORwECAw==".into()),
+            uri: None,
+        })
+    );
+    // Images are saved with the draft and come back after a restart.
+    let saved = serde_json::to_string(&session.export_drafts()).unwrap();
+    let mut restarted = Session::new("device-1");
+    restarted.import_drafts(serde_json::from_str(&saved).unwrap());
+    assert_eq!(restarted.draft("fake:a"), Some(&draft));
+
+    // An agent that does not take images refuses before anything is sent.
+    session.agents = vec![agent("fake", AuthState::Ok)];
+    assert!(!session.accepts_images("fake"));
+    assert_eq!(session.send(), Err(Refusal::NoImageInput));
+    assert!(sent(&mut session).is_empty());
+    session.agents[0].capabilities.image_input = true;
+    assert!(session.accepts_images("fake"));
+    session.send().unwrap();
+    let (_, params) = find(&sent(&mut session), "threads.send");
+    assert_eq!(params["content"][2]["type"], "image");
+    assert_eq!(params["content"][2]["mimeType"], "image/jpeg");
+    assert_eq!(params["content"][2]["data"], "iVBORwECAw==");
+    // Clearing removes files, images and the mention attaching added, never while sending.
+    session.clear_attachments("fake:a");
+    assert_eq!(session.draft("fake:a").unwrap().images.len(), 1);
+}
+
+#[test]
+fn clearing_attachments_takes_out_inserted_mentions() {
+    let mut session = viewing("fake:a", Vec::new(), 1);
+    session.set_draft_text("fake:a", "Read");
+    session.attach_file("fake:a", "a.rs");
+    session.attach_file("fake:a", "b.rs");
+    session.attach_image("fake:a", "image/png", &[1, 2, 3]).unwrap();
+    session.clear_attachments("fake:a");
+    let draft = session.draft("fake:a").unwrap();
+    assert_eq!(draft.text, "Read ");
+    assert!(draft.files.is_empty() && draft.images.is_empty() && draft.inserted.is_empty());
+}

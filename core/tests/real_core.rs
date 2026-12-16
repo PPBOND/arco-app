@@ -288,6 +288,15 @@ fn pair_with(endpoint: &Endpoint, code: &str, proposal: &str) -> Result<String, 
     net::pair(endpoint, &request).map(|session| session.session)
 }
 
+/// A 1 x 1 transparent PNG.
+const PIXEL_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
 fn items_text(session: &Session) -> Vec<String> {
     let thread = session.thread.as_ref().unwrap();
     thread
@@ -631,9 +640,27 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
     phone
         .session
         .set_draft_text(&started, "Request approval before stop");
+    // The fake agent takes images, so a phone image goes along as an `image` block.
+    phone
+        .session
+        .attach_image(&started, "image/png", PIXEL_PNG)
+        .unwrap();
     phone.session.send().unwrap();
     phone.until("the confirmed send", |session| {
         session.draft(&started).is_none()
+    });
+    phone.until("the image in the timeline", |session| {
+        session
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.timeline.as_ref())
+            .is_some_and(|timeline| {
+                timeline.items().iter().any(|item| {
+                    matches!(&item.kind, ItemKind::UserMessage { content }
+                        if content.iter().any(|block| matches!(block,
+                            arco_mobile_core::proto::ContentBlock::Image { mime_type, .. } if mime_type == "image/png")))
+                })
+            })
     });
     phone.until("a second approval request", |session| {
         pending_request(session).is_some()
@@ -655,6 +682,7 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
         text: "Request approval before stop".into(),
         files: Vec::new(),
         inserted: Vec::new(),
+        images: Vec::new(),
         attempt: Some(arco_mobile_core::session::Attempt {
             client_message_id: id.into(),
             content: vec![arco_mobile_core::proto::ContentBlock::Text {

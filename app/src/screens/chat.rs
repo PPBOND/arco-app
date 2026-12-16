@@ -315,6 +315,9 @@ impl Widget for ChatScreen {
         if prompt.attach_pressed(actions) {
             intents.push(AppAction::AttachFile);
         }
+        if prompt.image_pressed(actions) {
+            intents.push(AppAction::AttachImage);
+        }
         if prompt.clear_files_pressed(actions) {
             intents.push(AppAction::DetachFile(String::new()));
         }
@@ -497,7 +500,8 @@ impl ChatScreen {
         }
 
         let ready = state.is_ready();
-        let typed = !draft.text.trim().is_empty() || !draft.files.is_empty();
+        let typed =
+            !draft.text.trim().is_empty() || !draft.files.is_empty() || !draft.images.is_empty();
         let (task, separate_stop) = composer_task(thread.is_active(), typed);
         let stop = self.button(ids!(status.stop));
         stop.set_visible(cx, separate_stop && task == Task::Send);
@@ -512,13 +516,18 @@ impl ChatScreen {
         if prompt.text() != draft.text {
             prompt.set_text(cx, &draft.text);
         }
-        prompt.set_files(cx, &draft.files);
+        prompt.set_files(cx, &draft.files, draft.images.len());
         let cwd_known = thread
             .summary
             .as_ref()
             .and_then(|summary| summary.cwd.as_ref())
             .is_some();
         prompt.set_attach_visible(cx, cwd_known && resumable);
+        let images = thread
+            .summary
+            .as_ref()
+            .is_some_and(|summary| session.accepts_images(&summary.agent_id));
+        prompt.set_image_visible(cx, state.phone && images && resumable);
 
         let picker = state.picker.as_ref().filter(|picker| !picker.on_new_thread());
         self.view(ids!(picker)).set_visible(cx, picker.is_some());

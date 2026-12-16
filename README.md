@@ -45,6 +45,8 @@ flowchart LR
 | `app/src/screens/` | Hosts, pairing, projects, threads, chat, new conversation, files and preview |
 | `app/src/kit/` | Chat widgets adapted from Moly Kit (Apache-2.0, see [NOTICE](NOTICE)) |
 | `app/src/secrets.rs` | Credential storage per platform |
+| `app/src/platform.rs` | Image picker, camera permission, Back, iOS safe area and lifecycle bridges |
+| `app/src/scan.rs` | Finding the pairing QR code in camera frames |
 | `app/examples/dev_seed.rs` | Pairs a desktop development build with a local core |
 | `notices.py` | Writes THIRD_PARTY_NOTICES.txt for a build target from `cargo metadata` |
 
@@ -55,7 +57,8 @@ flowchart LR
   network". The code goes only to the origin shown on screen. A session proposal is reused while
   origin, code and name stay the same, so a retry after a lost answer recovers the device without
   another code. One pairing per origin; removing a host revokes the device on the host first when
-  connected. Each `app.hello` answer, on every reconnect, must name a remote client of this
+  connected. On a phone the pairing screen can also scan the QR code the desktop shows: the
+  camera only fills in the link, and the user still checks the address and pairs. Each `app.hello` answer, on every reconnect, must name a remote client of this
   protocol version, or the connection stops before any request. A link that carries no code clears
   a code an earlier link filled in, and plain HTTP trust covers one address only. A pairing that
   completes after the user left the form is kept and listed but does not switch hosts.
@@ -88,6 +91,9 @@ flowchart LR
   host to known project roots. Attaching a file inserts `@path` and a `file` block; the agent reads
   it on the host. Detaching removes a mention that attaching added, never one the user typed. The
   phone uploads no files.
+- **Phone images.** For agents that accept images (`imageInput`), the composer offers the system
+  image picker. The picked image is scaled to at most 1568 px on its long side, encoded as JPEG
+  and sent inline as an `image` block, up to four per message. The draft keeps it until sent.
 
 ## Pinned upstream
 
@@ -154,15 +160,12 @@ Rust executable, application bundle resources, license notices and outstanding r
 | --- | --- | --- |
 | Shared protocol and state | `core/**` | Both platforms; keep `cargo test -p arco-mobile-core` green |
 | Shared screens and widgets | `app/src/app.rs`, `state.rs`, `render.rs`, `style.rs`, `screens/**`, `kit/**` | Both platforms; agree on changes |
-| Android bridge | `app/src/secrets.rs` (`mod android`), new files under `android/` (manifest, icons, packaging) | Android |
-| iOS bridge | `app/src/secrets.rs` (`mod apple`), new files under `ios/` (Info.plist entries, icons, packaging) | iOS |
+| Android bridge | `app/src/secrets.rs` (`mod android`), `app/src/platform.rs` (`mod android`), files under `android/` (manifest, packaging patch) | Android |
+| iOS bridge | `app/src/secrets.rs` (`mod apple`), `app/src/platform.rs` (`mod ios`), files under `ios/` (Info.plist entries, icons, packaging) | iOS |
 
 ## Not in this version
 
-- QR scanning. Paste the link (long-press the field) or type the address and code. Makepad's
-  camera input plus a QR decoder can feed `pairing::parse_link` later.
-- Sending phone photos. `imageInput` agents receive host files only; a photo picker needs a
-  platform bridge.
+- Taking a new photo for a message; the picker offers the photos already on the phone.
 - Translations and a dark theme; the interface is English and light.
 - Image previews of host files, editing queued messages (cancel works), forks, rollback, search
   and usage views.

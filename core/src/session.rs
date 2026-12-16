@@ -23,6 +23,7 @@ use arco_proto::{
         WorkspacePathParams,
     },
 };
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -36,6 +37,13 @@ use crate::{
 pub const OPEN_PAGE: u32 = 100;
 pub const OLDER_PAGE: u32 = 100;
 pub const LIST_PAGE: u32 = 50;
+/// Phone images one message may carry, and the largest encoded image. The apps scale photos down
+/// to at most 1568 px on the long side first, which keeps a JPEG well below the limit.
+pub const MAX_IMAGES: usize = 4;
+pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Image types sent inline as `image` blocks.
+pub const IMAGE_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+
 /// Queued thread events the UI applies one by one. A larger backlog, for example after the app
 /// sat in the background during a long reply, is dropped and the open thread reloads instead.
 pub const BACKLOG_LIMIT: usize = 2048;
@@ -100,6 +108,11 @@ pub enum Refusal {
     Syncing,
     /// The queued message already left the queue.
     NotQueued,
+    /// The agent of this conversation does not accept images.
+    NoImageInput,
+    TooManyImages,
+    /// The image is too large or not a supported type.
+    BadImage,
 }
 
 impl std::fmt::Display for Refusal {
@@ -116,6 +129,9 @@ impl std::fmt::Display for Refusal {
             Self::NoAgent => "Choose an agent and a project first.",
             Self::Syncing => "The conversation is updating. Try again in a moment.",
             Self::NotQueued => "This message is no longer queued.",
+            Self::NoImageInput => "This agent does not accept images.",
+            Self::TooManyImages => "A message can carry at most 4 images.",
+            Self::BadImage => "Choose a JPEG, PNG, GIF or WebP image under 4 MB.",
         })
     }
 }
@@ -247,6 +263,9 @@ pub struct Draft {
     /// out again. Mentions the user typed are left alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inserted: Vec<String>,
+    /// Images from the phone, sent inline as `image` blocks after the text and files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<DraftImage>,
     #[serde(default)]
     pub attempt: Option<Attempt>,
 }
@@ -260,17 +279,31 @@ impl Draft {
             path: path.clone(),
             name: path.rsplit('/').next().map(str::to_owned),
         }));
+        content.extend(self.images.iter().map(|image| ContentBlock::Image {
+            mime_type: image.mime_type.clone(),
+            data: Some(image.data.clone()),
+            uri: None,
+        }));
         content
     }
 
     fn is_blank(&self) -> bool {
-        self.text.trim().is_empty() && self.files.is_empty()
+        self.text.trim().is_empty() && self.files.is_empty() && self.images.is_empty()
     }
 
     /// Text and attachments are frozen while a submit is unresolved.
     pub fn is_locked(&self) -> bool {
         self.attempt.is_some()
     }
+}
+
+/// One image attached from the phone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftImage {
+    pub mime_type: String,
+    /// The encoded image in base64, as the `image` block carries it.
+    pub data: String,
 }
 
 /// One submit, identified by its `clientMessageId`.
@@ -1337,6 +1370,62 @@ impl Session {
         self.drafts_changed();
     }
 
+    /// Attaches an image from the phone. The screens offer the picker only for agents with
+    /// `imageInput`, and sending checks the agent again.
+    pub fn attach_image(&mut self, key: &str, mime_type: &str, bytes: &[u8]) -> Result<(), Refusal> {
+        if !IMAGE_TYPES.contains(&mime_type) || bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+            return Err(Refusal::BadImage);
+        }
+        let draft = self.drafts.entry(key.to_owned()).or_default();
+        if draft.is_locked() {
+            return Err(Refusal::Busy);
+        }
+        if draft.images.len() >= MAX_IMAGES {
+            return Err(Refusal::TooManyImages);
+        }
+        draft.images.push(DraftImage {
+            mime_type: mime_type.to_owned(),
+            data: BASE64_STANDARD.encode(bytes),
+        });
+        self.drafts_changed();
+        Ok(())
+    }
+
+    /// Removes every attached file and image, with the mentions attaching added.
+    pub fn clear_attachments(&mut self, key: &str) {
+        let Some(draft) = self.drafts.get_mut(key).filter(|draft| !draft.is_locked()) else {
+            return;
+        };
+        for path in std::mem::take(&mut draft.inserted) {
+            draft.text = without_mention(&draft.text, &format!("@{path}"));
+        }
+        draft.files.clear();
+        draft.images.clear();
+        self.drafts_changed();
+    }
+
+    /// The agent is listed and accepts images, so the screen may offer the image picker.
+    pub fn accepts_images(&self, agent_id: &str) -> bool {
+        self.agents
+            .iter()
+            .any(|agent| agent.id == agent_id && agent.capabilities.image_input)
+    }
+
+    /// Images go only to agents that take them. An agent missing from the list is left to the
+    /// host, which refuses images itself.
+    fn check_images(&self, draft: &Draft, agent_id: &str) -> Result<(), Refusal> {
+        let refused = !draft.images.is_empty()
+            && self
+                .agents
+                .iter()
+                .any(|agent| agent.id == agent_id && !agent.capabilities.image_input);
+        if refused {
+            Err(Refusal::NoImageInput)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Detaches a file. A mention that attaching added goes too; one the user typed stays.
     pub fn detach_file(&mut self, key: &str, path: &str) {
         let Some(draft) = self.drafts.get_mut(key).filter(|draft| !draft.is_locked()) else {
@@ -1353,7 +1442,16 @@ impl Session {
     /// Sends the draft of the open thread.
     pub fn send(&mut self) -> Result<(), Refusal> {
         self.ready()?;
-        let thread_id = self.thread.as_ref().ok_or(Refusal::NoThread)?.id.clone();
+        let thread = self.thread.as_ref().ok_or(Refusal::NoThread)?;
+        let thread_id = thread.id.clone();
+        let agent_id = thread
+            .summary
+            .as_ref()
+            .map(|summary| summary.agent_id.clone())
+            .unwrap_or_default();
+        if let Some(draft) = self.drafts.get(&thread_id) {
+            self.check_images(draft, &agent_id)?;
+        }
         let draft = self.drafts.entry(thread_id.clone()).or_default();
         if draft.is_locked() {
             return Err(Refusal::Busy);
@@ -1899,6 +1997,9 @@ impl Session {
         };
         let options = form.selected.clone();
         let key = new_thread_key(&cwd);
+        if let Some(draft) = self.drafts.get(&key) {
+            self.check_images(draft, &agent_id)?;
+        }
         let draft = self.drafts.entry(key.clone()).or_default();
         if draft.is_locked() {
             return Err(Refusal::Busy);

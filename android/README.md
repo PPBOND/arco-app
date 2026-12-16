@@ -2,9 +2,10 @@
 
 Arco Mobile uses the shared Rust app and the Makepad activity. The package is `dev.arco.mobile`,
 the minimum Android version is 11 (API 30) and the target is API 33. The pinned Makepad activity
-uses API 30 window insets for the keyboard. The manifest asks for Internet access only, disables
-debugging and backups and uses Arco's launcher icons. Arco's Rust transport separately checks and
-confirms private LAN HTTP connections.
+uses API 30 window insets for the keyboard. The manifest asks for Internet access and for the
+camera, which only scans the pairing QR code and is optional hardware, disables debugging and
+backups and uses Arco's launcher icons. The camera permission is requested when the scan screen
+opens. Arco's Rust transport separately checks and confirms private LAN HTTP connections.
 
 The APK carries `arm64-v8a` only, like Moly's. The pinned Makepad does not compile for
 `x86_64-linux-android`: `platform/src/os/linux/openxr_sys.rs` assumes `c_char` is `u8`.
@@ -60,10 +61,14 @@ Why each setting matters:
 | `MAKEPAD_ANDROID_RES` | Overlays Arco's launcher icons on Makepad's resources. |
 
 `cargo-makepad.patch` changes the pinned tool as follows. It applies the settings above, compiles
-the activity as Java 8 bytecode for the SDK 33 D8 and looks one directory deeper for the `.path`
-files that newer Cargo writes. Android's own Back action no longer runs before the app sees the
-key. Back closes a sheet or goes back a screen; with nothing left, the app moves its task to the
-back through the activity, like Android does for launcher activities. The build writes
+the activity as Java 8 bytecode for the SDK 33 D8, converts every class javac writes for the
+activity to DEX (the upstream list names anonymous classes by number) and looks one directory
+deeper for the `.path` files that newer Cargo writes. Android's own Back action no longer runs
+before the app sees the key. Back closes a sheet or goes back a screen; with nothing left, the app
+moves its task to the back through the activity, like Android does for launcher activities. The
+activity gains `arcoPickImage`: the system picker (`ACTION_GET_CONTENT`, no storage permission)
+returns one image, which is decoded at most 1568 px long, turned upright by its EXIF orientation
+and handed to Rust as JPEG through `MakepadNative.arcoImagePicked`. The build writes
 `target/makepad-android-apk/arco-mobile/apk/arco_mobile.apk`. Check that it contains
 `lib/arm64-v8a/libmakepad.so` and `assets/makepad/makepad_widgets/resources/`.
 
@@ -88,8 +93,9 @@ font states. Then check:
 
 - `zipalign -c -p 4 test.apk` and `apksigner verify --verbose --print-certs test.apk`.
 - `aapt dump badging test.apk`: `dev.arco.mobile`, version `0.1.0`, `sdkVersion:'30'`,
-  `targetSdkVersion:'33'`, `native-code: 'arm64-v8a'`, the launcher icon, and
-  `android.permission.INTERNET` as the only permission.
+  `targetSdkVersion:'33'`, `native-code: 'arm64-v8a'`, the launcher icon,
+  `android.permission.INTERNET` and `android.permission.CAMERA` as the only permissions, and the
+  camera as an optional feature.
 - `aapt dump xmltree test.apk AndroidManifest.xml`: `allowBackup` and `debuggable` are false.
 - The minimum API: every strong import of `libmakepad.so` must exist in the NDK stubs under
   `sysroot/usr/lib/aarch64-linux-android/30/` for its needed libraries (`llvm-readelf
@@ -107,4 +113,7 @@ Relaunch to check that the device kept its credential. Type a draft, kill the ap
 check the draft. Open a long thread and page back to its first item. Turn the network off while a
 message is in flight and on again; the draft stays and the message arrives at most once. Answer a
 pending approval in its own conversation. Press Back with the keyboard open, with a sheet open, on
-an inner screen and on the host list. Record the Android version, ABI and result of each scenario.
+an inner screen and on the host list. Scan the pairing QR code with the camera, once with the
+permission granted and once denied (the link can still be typed). Attach a photo taken in portrait
+to a message for an agent that accepts images and check it arrives upright. Record the Android
+version, ABI and result of each scenario.

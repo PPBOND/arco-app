@@ -1,0 +1,845 @@
+//! End-to-end checks against a real Arco core.
+//!
+//! The backend is the `websocket` test binary of `arco-core` in its workspace-review fixture
+//! mode: the production HTTP server, authentication, pairing, history paging and workspace
+//! readers, with an in-process fake agent that streams, asks for approval and stops on request.
+//! No agent CLI runs and no quota is spent.
+//!
+//! Build the fixture from the repository root and point the test at it:
+//!
+//! ```text
+//! cargo test --locked -p arco-core --test websocket --no-run
+//! ARCO_CORE_FIXTURE=<path of the websocket test binary> \
+//!   cargo test --locked -p arco-mobile-core --test real_core -- --ignored --nocapture
+//! ```
+
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Write},
+    net::SocketAddr,
+    path::PathBuf,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+use arco_mobile_core::{
+    hosts::{HostBook, HostRecord, MemorySecrets, SecretStore},
+    http,
+    net::{self, Connection, Endpoint, NetEvent},
+    pairing::{self, HostOrigin, PairFailure, PairRequest},
+    proto::{ItemKind, RequestResolution, StopReason},
+    random,
+    session::{Delivery, Draft, Link, NEW_THREAD, Session, Target},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::{client_async, tungstenite::Message};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The fixture process. Closing its stdin stops the server.
+struct Fixture {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    port: u16,
+    token: String,
+    _root: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn start() -> Self {
+        let binary = PathBuf::from(std::env::var_os("ARCO_CORE_FIXTURE").expect(
+            "set ARCO_CORE_FIXTURE to the arco-core websocket test binary (see the module docs)",
+        ));
+        let root = tempfile::tempdir().unwrap();
+        let mut child = Command::new(binary)
+            .arg("--workspace-review-fixture")
+            .arg(root.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("the fixture starts");
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        // The fixture prints again after a sign-in; a closed pipe would crash it.
+        std::thread::spawn(move || {
+            let mut sink = String::new();
+            while stdout.read_line(&mut sink).is_ok_and(|read| read > 0) {
+                sink.clear();
+            }
+        });
+        // http://127.0.0.1:<port>/#token=<token>
+        let rest = line
+            .trim()
+            .strip_prefix("http://127.0.0.1:")
+            .expect("fixture URL");
+        let (port, token) = rest.split_once("/#token=").expect("fixture token");
+        Self {
+            stdin: child.stdin.take(),
+            child,
+            port: port.parse().unwrap(),
+            token: token.to_owned(),
+            _root: root,
+        }
+    }
+
+    /// The fake agent requires a sign-in before it starts sessions.
+    fn sign_in_agent(&mut self) {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "complete-sign-in").unwrap();
+        stdin.flush().unwrap();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+    }
+}
+
+/// The desktop's own local client, used only to switch remote access on and mint pairing codes,
+/// as the user would on the host.
+struct Desk {
+    runtime: tokio::runtime::Runtime,
+    socket: tokio_tungstenite::WebSocketStream<TcpStream>,
+    next: u64,
+}
+
+impl Desk {
+    fn connect(fixture: &Fixture) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let port = fixture.port;
+        let token = fixture.token.clone();
+        let socket = runtime.block_on(async move {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let body = serde_json::to_vec(&json!({ "token": token })).unwrap();
+            let authority = format!("127.0.0.1:{port}");
+            let response = http::request(
+                &mut stream,
+                "POST",
+                &authority,
+                "/api/auth/local",
+                None,
+                Some(&body),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status, 200, "local sign-in");
+            let session: Value = serde_json::from_slice(&response.body).unwrap();
+            let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (mut socket, _) = client_async(format!("ws://{authority}/api/ws"), stream)
+                .await
+                .unwrap();
+            let hello = json!({"id": 1, "method": "app.hello", "params": {
+                "clientName": "desk", "protocolVersion": 1, "session": session["session"]
+            }});
+            socket
+                .send(Message::Text(hello.to_string().into()))
+                .await
+                .unwrap();
+            socket
+        });
+        let mut desk = Self {
+            runtime,
+            socket,
+            next: 1,
+        };
+        desk.wait_reply(1).expect("desk hello");
+        desk
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        self.next += 1;
+        let id = self.next;
+        let frame = json!({"id": id, "method": method, "params": params});
+        self.runtime
+            .block_on(self.socket.send(Message::Text(frame.to_string().into())))
+            .unwrap();
+        self.wait_reply(id)
+    }
+
+    fn wait_reply(&mut self, id: u64) -> Result<Value, Value> {
+        self.runtime.block_on(async {
+            loop {
+                let message = tokio::time::timeout(WAIT, self.socket.next())
+                    .await
+                    .expect("desk reply in time")
+                    .unwrap()
+                    .unwrap();
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+                if frame["id"].as_u64() == Some(id) {
+                    return match frame.get("error") {
+                        Some(error) => Err(error.clone()),
+                        None => Ok(frame["result"].clone()),
+                    };
+                }
+            }
+        })
+    }
+
+    fn pairing_link(&mut self) -> String {
+        let pairing = self.call("remote.createPairing", json!({})).unwrap();
+        pairing["url"].as_str().unwrap().to_owned()
+    }
+}
+
+/// The phone: the production session and connection thread, pumped on the test thread.
+struct Phone {
+    session: Session,
+    connection: Connection,
+    events: mpsc::Receiver<NetEvent>,
+    sent: Vec<Value>,
+}
+
+impl Phone {
+    fn connect(endpoint: Endpoint, credential: &str) -> Self {
+        let device = pairing::device_id(credential).unwrap().to_owned();
+        let (sink, events) = mpsc::channel();
+        let connection = Connection::start(
+            endpoint,
+            credential.to_owned(),
+            "arco-mobile-test".into(),
+            move |event| {
+                let _ = sink.send(event);
+            },
+        )
+        .unwrap();
+        Self {
+            session: Session::new(&device),
+            connection,
+            events,
+            sent: Vec::new(),
+        }
+    }
+
+    fn flush(&mut self) {
+        for outgoing in self.session.take_outbox() {
+            self.sent
+                .push(serde_json::from_str(&outgoing.text).unwrap());
+            assert!(
+                self.connection
+                    .request(outgoing.id, outgoing.kind, outgoing.text)
+            );
+        }
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Session) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.flush();
+            if done(&self.session) {
+                return;
+            }
+            for notice in self.session.take_notices() {
+                eprintln!("notice: {:?} {}", notice.kind, notice.text);
+            }
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "timed out waiting for {what}; link {:?}",
+                        self.session.link()
+                    )
+                });
+            match self
+                .events
+                .recv_timeout(left.min(Duration::from_millis(100)))
+            {
+                Ok(event) => self.session.on_net(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("connection thread stopped"),
+            }
+        }
+    }
+
+    fn sent_params(&self, method: &str) -> Vec<Value> {
+        self.sent
+            .iter()
+            .filter(|frame| frame["method"] == method)
+            .map(|frame| frame["params"].clone())
+            .collect()
+    }
+}
+
+fn pair_with(endpoint: &Endpoint, code: &str, proposal: &str) -> Result<String, PairFailure> {
+    let request = PairRequest {
+        code: code.to_owned(),
+        device_name: "Test phone".into(),
+        proposed_session: proposal.to_owned(),
+    };
+    net::pair(endpoint, &request).map(|session| session.session)
+}
+
+fn items_text(session: &Session) -> Vec<String> {
+    let thread = session.thread.as_ref().unwrap();
+    thread
+        .timeline
+        .as_ref()
+        .map(|timeline| {
+            timeline
+                .items()
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    ItemKind::AgentMessage { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn user_messages(session: &Session) -> usize {
+    session
+        .thread
+        .as_ref()
+        .and_then(|thread| thread.timeline.as_ref())
+        .map_or(0, |timeline| {
+            timeline
+                .items()
+                .iter()
+                .filter(|item| matches!(item.kind, ItemKind::UserMessage { .. }))
+                .count()
+        })
+}
+
+fn has_turn_end(session: &Session, reason: StopReason) -> bool {
+    session
+        .thread
+        .as_ref()
+        .and_then(|thread| thread.timeline.as_ref())
+        .is_some_and(|timeline| {
+            timeline.items().iter().any(|item| {
+                matches!(&item.kind, ItemKind::TurnEnd { stop_reason, .. } if *stop_reason == reason)
+            })
+        })
+}
+
+fn pending_request(session: &Session) -> Option<String> {
+    let thread = session.thread.as_ref()?;
+    if thread.loading {
+        return None;
+    }
+    thread
+        .timeline
+        .as_ref()?
+        .pending_requests()
+        .next()
+        .map(|request| request.request_id.clone())
+}
+
+#[test]
+#[ignore = "needs ARCO_CORE_FIXTURE; see the module docs"]
+fn a_paired_phone_drives_a_real_core_over_the_local_network() {
+    let mut fixture = Fixture::start();
+    let mut desk = Desk::connect(&fixture);
+    let status = desk
+        .call("remote.set", json!({"enabled": true, "lan": true}))
+        .unwrap();
+    assert!(
+        status["lanUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:")
+    );
+
+    // Pairing: the link names the origin and the one-time code.
+    let link = pairing::parse_link(&desk.pairing_link()).unwrap();
+    assert!(link.origin.is_insecure(), "the LAN listener is plain HTTP");
+    let endpoint = Endpoint::new(link.origin.clone());
+    let code = link.code.clone().unwrap();
+    let proposal = random::proposed_session();
+    assert_eq!(
+        pair_with(&endpoint, "00000000", &random::proposed_session()),
+        Err(PairFailure::Rejected)
+    );
+    let credential = pair_with(&endpoint, &code, &proposal).unwrap();
+    assert_eq!(credential, proposal);
+    // Repeating the same proposal after a lost answer recovers the same device without a code.
+    assert_eq!(
+        pair_with(&endpoint, "ffffffff", &proposal).unwrap(),
+        proposal
+    );
+    let secrets = Arc::new(MemorySecrets::default());
+    let store = tempfile::tempdir().unwrap();
+    let mut book = HostBook::open(store.path()).unwrap();
+    let record = HostRecord {
+        id: random::hex(8),
+        origin: link.origin.clone(),
+        label: "fixture".into(),
+        device_name: "Test phone".into(),
+        device_id: pairing::device_id(&credential).unwrap().to_owned(),
+        paired_at: 1,
+        last_connected_at: None,
+    };
+    book.add(record.clone(), &credential, secrets.as_ref())
+        .unwrap();
+    assert_eq!(
+        secrets.load(&record.id).unwrap().as_deref(),
+        Some(credential.as_str())
+    );
+
+    // A paired device cannot use desktop-only methods, whatever the client offers.
+    let mut phone = Phone::connect(endpoint.clone(), &credential);
+    phone.until("hello and lists", |session| {
+        session.link() == &Link::Ready && !session.projects.is_empty() && session.list.loaded
+    });
+    assert!(phone.session.info().unwrap().remote_client);
+    let workspace = phone
+        .session
+        .visible_projects()
+        .find(|project| project.name == "workspace")
+        .expect("the fixture workspace is a project")
+        .path
+        .clone();
+
+    // History: newest page first, then older pages against the same snapshot.
+    phone.session.show_threads(Some(workspace.clone()));
+    phone.until("project threads", |session| {
+        session.list.loaded
+            && session
+                .list
+                .threads
+                .iter()
+                .any(|thread| thread.id == "fake:history")
+    });
+    phone.session.open_thread("fake:history");
+    phone.until("history snapshot", |session| {
+        session
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.timeline.is_some())
+    });
+    let first_page = items_text(&phone.session).len();
+    assert_eq!(first_page, 100);
+    assert!(
+        phone
+            .session
+            .thread
+            .as_ref()
+            .unwrap()
+            .timeline
+            .as_ref()
+            .unwrap()
+            .has_more()
+    );
+    loop {
+        let more = phone
+            .session
+            .thread
+            .as_ref()
+            .unwrap()
+            .timeline
+            .as_ref()
+            .unwrap()
+            .has_more();
+        if !more {
+            break;
+        }
+        let before = items_text(&phone.session).len();
+        phone.session.load_older();
+        phone.until("an older page", |session| {
+            items_text(session).len() > before
+        });
+    }
+    let history = items_text(&phone.session);
+    assert_eq!(history.first().map(String::as_str), Some("History item 1"));
+    assert!(
+        history.len() > 450,
+        "all {} history items loaded",
+        history.len()
+    );
+    let timeline = phone
+        .session
+        .thread
+        .as_ref()
+        .unwrap()
+        .timeline
+        .as_ref()
+        .unwrap();
+    assert!(
+        timeline
+            .items()
+            .windows(2)
+            .all(|pair| pair[0].ordinal < pair[1].ordinal)
+    );
+    let snapshot_seqs: Vec<Value> = phone
+        .sent_params("threads.items")
+        .iter()
+        .map(|params| params["snapshotSeq"].clone())
+        .collect();
+    assert!(snapshot_seqs.windows(2).all(|pair| pair[0] == pair[1]));
+    phone.session.close_thread();
+
+    // Read-only workspace: listing, Git status, one file's diff and a text preview.
+    phone.session.browse(&workspace, "");
+    phone.until("workspace listing and status", |session| {
+        !session.files.loading && session.files.status.is_some()
+    });
+    let names: Vec<String> = phone
+        .session
+        .files
+        .entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    assert!(
+        names.contains(&"README.md".into()) && names.contains(&"nested".into()),
+        "{names:?}"
+    );
+    let status = phone.session.files.status.clone().unwrap();
+    assert!(status.is_repo && status.dirty);
+    assert!(
+        status
+            .files
+            .iter()
+            .any(|file| file.path == "sub/deep/changed.rs")
+    );
+    phone.session.preview_diff("sub/deep/changed.rs");
+    phone.until("a diff", |session| {
+        session
+            .files
+            .preview
+            .as_ref()
+            .is_some_and(|preview| !preview.loading)
+    });
+    let diff = phone
+        .session
+        .files
+        .preview
+        .as_ref()
+        .unwrap()
+        .diff
+        .clone()
+        .unwrap();
+    let unified = diff.diff.unwrap_or_default();
+    assert!(
+        unified.contains("-fn old() {}") && unified.contains("+fn new() {}"),
+        "{unified}"
+    );
+    phone.session.preview_file("README.md");
+    phone.until("a file preview", |session| {
+        session
+            .files
+            .preview
+            .as_ref()
+            .is_some_and(|preview| !preview.loading)
+    });
+    let preview = phone.session.files.preview.clone().unwrap();
+    assert!(format!("{:?}", preview.file.unwrap().content).contains("# Heading"));
+    phone.session.preview_file("../outside.txt");
+    phone.until("a refused path", |session| {
+        session
+            .files
+            .preview
+            .as_ref()
+            .is_some_and(|preview| !preview.loading)
+    });
+    assert!(
+        phone
+            .session
+            .files
+            .preview
+            .as_ref()
+            .unwrap()
+            .error
+            .is_some()
+    );
+
+    // A new conversation streams, asks for approval and finishes once approved.
+    fixture.sign_in_agent();
+    phone.session.refresh();
+    phone.until("signed-in agent", |session| {
+        session.agents.iter().any(|agent| agent.id == "fake")
+    });
+    phone.session.begin_new_thread(&workspace);
+    phone.until("agent options", |session| {
+        session.new_thread.agent_id.as_deref() == Some("fake") && !session.new_thread.loading
+    });
+    phone
+        .session
+        .set_draft_text(NEW_THREAD, "Hello from the phone");
+    phone.session.start_thread().unwrap();
+    phone.until("the started thread", |session| {
+        session.draft(NEW_THREAD).is_none()
+    });
+    let started = phone.session.take_started().expect("a started thread");
+    phone.until("an approval request", |session| {
+        pending_request(session).is_some()
+    });
+    assert!(
+        items_text(&phone.session)
+            .iter()
+            .any(|text| text.starts_with("Fake "))
+    );
+    let request_id = pending_request(&phone.session).unwrap();
+    assert_eq!(
+        phone.session.respond(
+            &request_id,
+            RequestResolution::Selected {
+                option_id: "rm".into()
+            }
+        ),
+        Err(arco_mobile_core::session::Refusal::UnknownOption)
+    );
+    phone
+        .session
+        .respond(
+            &request_id,
+            RequestResolution::Selected {
+                option_id: "allow".into(),
+            },
+        )
+        .unwrap();
+    phone.until("the finished turn", |session| {
+        pending_request(session).is_none() && has_turn_end(session, StopReason::EndTurn)
+    });
+    assert!(items_text(&phone.session).contains(&"Fake stream".to_owned()));
+
+    // Model options change through the host and stick.
+    phone.session.set_option("model", "chosen", false).unwrap();
+    phone.until("the new model", |session| {
+        session.thread.as_ref().is_some_and(|thread| {
+            thread.option_change.is_none()
+                && thread
+                    .options
+                    .iter()
+                    .any(|option| option.id == "model" && option.current_value == "chosen")
+        })
+    });
+
+    // A follow-up that waits for approval can be stopped.
+    phone
+        .session
+        .set_draft_text(&started, "Request approval before stop");
+    phone.session.send().unwrap();
+    phone.until("the confirmed send", |session| {
+        session.draft(&started).is_none()
+    });
+    phone.until("a second approval request", |session| {
+        pending_request(session).is_some()
+    });
+    phone.session.interrupt().unwrap();
+    phone.until("the stopped turn", |session| {
+        has_turn_end(session, StopReason::Cancelled)
+    });
+    let receipt = phone.sent_params("threads.send")[0]["clientMessageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let messages_before = user_messages(&phone.session);
+    assert_eq!(messages_before, 2);
+
+    // After a lost answer the phone only asks for the receipt; it never sends again.
+    let mut restarted = Phone::connect(endpoint.clone(), &credential);
+    let attempt = |id: &str| Draft {
+        text: "Request approval before stop".into(),
+        files: Vec::new(),
+        attempt: Some(arco_mobile_core::session::Attempt {
+            client_message_id: id.into(),
+            content: vec![arco_mobile_core::proto::ContentBlock::Text {
+                text: "Request approval before stop".into(),
+            }],
+            target: Target::Send {
+                thread_id: started.clone(),
+            },
+            delivery: Delivery::Unconfirmed,
+        }),
+    };
+    restarted.session.import_drafts(BTreeMap::from([
+        (started.clone(), attempt(&receipt)),
+        ("other".to_owned(), {
+            let mut draft = attempt("never-sent-receipt");
+            if let Some(attempt) = draft.attempt.as_mut() {
+                attempt.target = Target::Send {
+                    thread_id: started.clone(),
+                };
+            }
+            draft
+        }),
+    ]));
+    restarted.until("receipt checks", |session| {
+        session.link() == &Link::Ready
+            && session.draft(&started).is_none()
+            && session
+                .draft("other")
+                .and_then(|draft| draft.attempt.as_ref())
+                .is_some_and(|attempt| attempt.delivery == Delivery::Unknown)
+    });
+    let sends = restarted.sent_params("threads.send");
+    assert_eq!(sends.len(), 2);
+    assert!(sends.iter().all(|params| params["recoverOnly"] == true));
+    restarted.session.open_thread(&started);
+    restarted.until("the thread after recovery", |session| {
+        session
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.timeline.is_some())
+    });
+    assert_eq!(
+        user_messages(&restarted.session),
+        messages_before,
+        "nothing was resent"
+    );
+    restarted.connection.shutdown();
+
+    // A paired device cannot mint pairing codes or change remote access.
+    let mut intruder = Desk::connect_paired(&link.origin, &credential);
+    let refused = intruder
+        .call("remote.createPairing", json!({}))
+        .unwrap_err();
+    assert_eq!(refused["code"], "unauthorized");
+
+    // Revoking the device ends the session; the stored credential is then dropped.
+    phone.session.revoke().unwrap();
+    phone.until("the revoked pairing", Session::is_revoked);
+    phone.until("the rejected credential", |session| {
+        session.link() == &Link::Rejected
+    });
+    book.remove(&record.id, secrets.as_ref()).unwrap();
+    assert_eq!(secrets.load(&record.id).unwrap(), None);
+    assert!(book.hosts().is_empty());
+}
+
+impl Desk {
+    /// A raw client using a paired credential, to probe what the host refuses.
+    fn connect_paired(origin: &HostOrigin, credential: &str) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let authority = origin.authority();
+        let url = origin.ws_url();
+        let credential = credential.to_owned();
+        let socket = runtime.block_on(async move {
+            let stream = TcpStream::connect(authority.as_str()).await.unwrap();
+            let (mut socket, _) = client_async(url, stream).await.unwrap();
+            let hello = json!({"id": 1, "method": "app.hello", "params": {
+                "clientName": "probe", "protocolVersion": 1, "session": credential
+            }});
+            socket
+                .send(Message::Text(hello.to_string().into()))
+                .await
+                .unwrap();
+            socket
+        });
+        let mut desk = Self {
+            runtime,
+            socket,
+            next: 1,
+        };
+        desk.wait_reply(1).expect("paired hello");
+        desk
+    }
+}
+
+/// A TLS front for the core's loopback port, standing in for Tailscale Serve or a reverse proxy.
+fn tls_proxy(target: u16) -> (SocketAddr, rustls::RootCertStore) {
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["arco.example.test".to_owned()])
+        .unwrap()
+        .signed_by(&leaf_key, &ca)
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca.as_ref().der().to_vec()))
+        .unwrap();
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(leaf.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let (ready, address) = mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            ready.send(listener.local_addr().unwrap()).unwrap();
+            loop {
+                let Ok((client, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut client) = acceptor.accept(client).await else {
+                        return;
+                    };
+                    let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", target)).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+    });
+    (address.recv().unwrap(), roots)
+}
+
+#[test]
+#[ignore = "needs ARCO_CORE_FIXTURE; see the module docs"]
+fn pairing_over_https_verifies_the_certificate_and_reaches_the_core() {
+    let fixture = Fixture::start();
+    let mut desk = Desk::connect(&fixture);
+    let (proxy, roots) = tls_proxy(fixture.port);
+    let origin = format!("https://arco.example.test:{}", proxy.port());
+    desk.call(
+        "remote.set",
+        json!({"enabled": true, "externalUrl": origin}),
+    )
+    .unwrap();
+    let link = pairing::parse_link(&desk.pairing_link()).unwrap();
+    assert_eq!(link.origin, HostOrigin::parse(&origin).unwrap());
+    let code = link.code.unwrap();
+
+    // The Mozilla roots do not include the test CA, so the phone refuses the host.
+    let mut untrusted = Endpoint::new(link.origin.clone());
+    untrusted.connect_to = Some(proxy);
+    let failure = pair_with(&untrusted, &code, &random::proposed_session()).unwrap_err();
+    assert!(
+        matches!(&failure, PairFailure::Network(reason) if reason.to_ascii_lowercase().contains("certificate")),
+        "{failure:?}"
+    );
+
+    let mut trusted = untrusted.clone();
+    trusted.tls = Arc::new(net::tls_with_roots(roots));
+    let credential = pair_with(&trusted, &code, &random::proposed_session()).unwrap();
+    let mut phone = Phone::connect(trusted, &credential);
+    phone.until("hello over TLS", |session| {
+        session.link() == &Link::Ready && !session.projects.is_empty()
+    });
+    assert!(phone.session.info().unwrap().remote_client);
+    phone.connection.shutdown();
+}

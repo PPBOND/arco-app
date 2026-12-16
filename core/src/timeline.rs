@@ -1,0 +1,421 @@
+//! The items of one open thread, kept in `ordinal` order.
+//!
+//! A snapshot from `threads.open` holds the newest page and the `seq` it was taken at. Events with
+//! a higher `seq` are applied in order; a gap means some were missed and the caller reopens.
+//! Streaming text is appended in place, so a long reply costs one append per delta instead of a
+//! copy of the history. Older pages are prepended without disturbing the items already shown.
+
+use std::collections::HashMap;
+
+use arco_proto::{InteractionRequest, Item, ItemKind, ThreadEvent};
+
+/// What applying one `thread.event` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// The event changed the timeline or one of the thread's other properties.
+    Changed,
+    /// Already included in the snapshot or delivered twice.
+    Stale,
+    /// At least one event before this one is missing. Reopen the thread.
+    Gap,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Timeline {
+    items: Vec<Item>,
+    positions: HashMap<String, usize>,
+    /// The last applied event sequence number.
+    seq: u64,
+    /// The `seq` of the snapshot whose ordinals older pages are read against.
+    snapshot_seq: u64,
+    has_more: bool,
+    /// Bumped on every change, so a screen can skip rebuilding when nothing moved.
+    revision: u64,
+}
+
+impl Timeline {
+    pub fn from_snapshot(mut items: Vec<Item>, seq: u64, has_more: bool) -> Self {
+        items.sort_by_key(|item| item.ordinal);
+        items.dedup_by(|later, earlier| later.id == earlier.id);
+        let mut timeline = Self {
+            items,
+            positions: HashMap::new(),
+            seq,
+            snapshot_seq: seq,
+            has_more,
+            revision: 1,
+        };
+        timeline.reindex();
+        timeline
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    pub fn item(&self, id: &str) -> Option<&Item> {
+        self.positions
+            .get(id)
+            .map(|&position| &self.items[position])
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn snapshot_seq(&self) -> u64 {
+        self.snapshot_seq
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.has_more
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The ordinal to read older history before.
+    pub fn oldest_ordinal(&self) -> Option<u64> {
+        self.items.first().map(|item| item.ordinal)
+    }
+
+    /// Requests the agent is still waiting on, oldest first.
+    pub fn pending_requests(&self) -> impl Iterator<Item = &InteractionRequest> {
+        self.items.iter().filter_map(|item| match &item.kind {
+            ItemKind::Request(request) if request.resolution.is_none() => Some(request),
+            _ => None,
+        })
+    }
+
+    /// Orders one event against the last applied `seq` and applies the item changes it carries.
+    /// Thread-level events (summary, options, usage, ...) only advance `seq` here.
+    pub fn apply(&mut self, seq: u64, event: &ThreadEvent) -> Applied {
+        if seq <= self.seq {
+            return Applied::Stale;
+        }
+        if seq != self.seq + 1 {
+            return Applied::Gap;
+        }
+        self.seq = seq;
+        match event {
+            ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item } => {
+                self.upsert(item.clone());
+            }
+            ThreadEvent::TextDelta { item_id, delta } => {
+                self.append_text(item_id, delta);
+            }
+            ThreadEvent::Summary { .. }
+            | ThreadEvent::Options { .. }
+            | ThreadEvent::Commands { .. }
+            | ThreadEvent::Usage { .. }
+            | ThreadEvent::Queue { .. } => {}
+        }
+        self.revision += 1;
+        Applied::Changed
+    }
+
+    /// Counts an event this build could not read, so later events still line up.
+    pub fn skip(&mut self, seq: u64) -> Applied {
+        if seq <= self.seq {
+            return Applied::Stale;
+        }
+        if seq != self.seq + 1 {
+            return Applied::Gap;
+        }
+        self.seq = seq;
+        Applied::Changed
+    }
+
+    /// Replaces an item with the same ID or inserts it by ordinal.
+    fn upsert(&mut self, item: Item) {
+        if let Some(&position) = self.positions.get(&item.id) {
+            if self.items[position].ordinal == item.ordinal {
+                self.items[position] = item;
+                return;
+            }
+            self.items.remove(position);
+            self.reindex();
+        }
+        let position = self
+            .items
+            .partition_point(|known| known.ordinal <= item.ordinal);
+        let appended = position == self.items.len();
+        self.items.insert(position, item);
+        if appended {
+            let item = &self.items[position];
+            self.positions.insert(item.id.clone(), position);
+        } else {
+            self.reindex();
+        }
+    }
+
+    /// Appends streamed text where `docs/API.md` puts it: the text of an agent message or
+    /// reasoning item, or the output of a tool call.
+    fn append_text(&mut self, item_id: &str, delta: &str) {
+        let Some(&position) = self.positions.get(item_id) else {
+            return;
+        };
+        match &mut self.items[position].kind {
+            ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => {
+                text.push_str(delta);
+            }
+            ItemKind::ToolCall(call) => {
+                call.append_output(delta);
+            }
+            _ => {}
+        }
+    }
+
+    /// Adds an older page in front. Items already present are skipped. Returns how many were
+    /// added, so a list can keep its viewport anchored on the item it showed.
+    pub fn prepend(&mut self, page: Vec<Item>, has_more: bool) -> usize {
+        let oldest = self.oldest_ordinal().unwrap_or(u64::MAX);
+        let mut older: Vec<Item> = page
+            .into_iter()
+            .filter(|item| item.ordinal < oldest && !self.positions.contains_key(&item.id))
+            .collect();
+        older.sort_by_key(|item| item.ordinal);
+        older.dedup_by(|later, earlier| later.id == earlier.id);
+        let added = older.len();
+        self.has_more = has_more;
+        if added > 0 {
+            older.append(&mut self.items);
+            self.items = older;
+            self.reindex();
+        }
+        self.revision += 1;
+        added
+    }
+
+    fn reindex(&mut self) {
+        self.positions.clear();
+        self.positions.extend(
+            self.items
+                .iter()
+                .enumerate()
+                .map(|(position, item)| (item.id.clone(), position)),
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use arco_proto::{
+        PermissionOption, PermissionOptionKind, RequestBody, RequestResolution, ToolCall,
+        ToolContent, ToolKind, ToolStatus,
+    };
+
+    pub(crate) fn message(id: &str, ordinal: u64, text: &str) -> Item {
+        Item {
+            id: id.into(),
+            ordinal,
+            ts: None,
+            turn_id: None,
+            kind: ItemKind::AgentMessage {
+                text: text.into(),
+                streaming: false,
+            },
+        }
+    }
+
+    fn text_of(timeline: &Timeline, id: &str) -> String {
+        match &timeline.item(id).unwrap().kind {
+            ItemKind::AgentMessage { text, .. } => text.clone(),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn events_apply_once_in_order_and_gaps_are_reported() {
+        let mut timeline = Timeline::from_snapshot(vec![message("a", 1, "Hello")], 10, false);
+        let delta = |text: &str| ThreadEvent::TextDelta {
+            item_id: "a".into(),
+            delta: text.into(),
+        };
+        assert_eq!(timeline.apply(10, &delta(" stale")), Applied::Stale);
+        assert_eq!(timeline.apply(11, &delta(" world")), Applied::Changed);
+        assert_eq!(timeline.apply(11, &delta(" again")), Applied::Stale);
+        assert_eq!(timeline.apply(13, &delta("!")), Applied::Gap);
+        assert_eq!(timeline.seq(), 11);
+        assert_eq!(text_of(&timeline, "a"), "Hello world");
+    }
+
+    #[test]
+    fn streaming_appends_in_place_and_updates_replace() {
+        let mut timeline = Timeline::from_snapshot(Vec::new(), 0, false);
+        let mut item = message("m", 5, "");
+        item.kind = ItemKind::AgentMessage {
+            text: String::new(),
+            streaming: true,
+        };
+        timeline.apply(1, &ThreadEvent::ItemAdded { item });
+        for (seq, delta) in [(2, "Fake "), (3, "stream")] {
+            timeline.apply(
+                seq,
+                &ThreadEvent::TextDelta {
+                    item_id: "m".into(),
+                    delta: delta.into(),
+                },
+            );
+        }
+        assert_eq!(text_of(&timeline, "m"), "Fake stream");
+        timeline.apply(
+            4,
+            &ThreadEvent::ItemUpdated {
+                item: message("m", 5, "Final"),
+            },
+        );
+        assert_eq!(text_of(&timeline, "m"), "Final");
+        // An update for an unknown id is an addition.
+        timeline.apply(
+            5,
+            &ThreadEvent::ItemUpdated {
+                item: message("n", 6, "New"),
+            },
+        );
+        assert_eq!(timeline.items().len(), 2);
+        // A delta for an item this client never saw is dropped.
+        timeline.apply(
+            6,
+            &ThreadEvent::TextDelta {
+                item_id: "missing".into(),
+                delta: "x".into(),
+            },
+        );
+        assert_eq!(timeline.items().len(), 2);
+    }
+
+    #[test]
+    fn tool_output_deltas_follow_the_terminal_block() {
+        let call = ToolCall {
+            call_id: "c".into(),
+            kind: ToolKind::Execute,
+            name: Some("shell".into()),
+            title: "Run".into(),
+            status: ToolStatus::InProgress,
+            input: None,
+            output: None,
+            content: vec![ToolContent::Terminal {
+                command: Some("ls".into()),
+                cwd: None,
+                output: "a\n".into(),
+                output_deferred: None,
+                exit_code: None,
+            }],
+            locations: Vec::new(),
+            child_thread_ids: Vec::new(),
+        };
+        let item = Item {
+            id: "t".into(),
+            ordinal: 1,
+            ts: None,
+            turn_id: None,
+            kind: ItemKind::ToolCall(call),
+        };
+        let mut timeline = Timeline::from_snapshot(vec![item], 0, false);
+        timeline.apply(
+            1,
+            &ThreadEvent::TextDelta {
+                item_id: "t".into(),
+                delta: "b\n".into(),
+            },
+        );
+        let ItemKind::ToolCall(call) = &timeline.item("t").unwrap().kind else {
+            panic!("tool call expected");
+        };
+        let ToolContent::Terminal { output, .. } = &call.content[0] else {
+            panic!("terminal expected");
+        };
+        assert_eq!(output, "a\nb\n");
+    }
+
+    #[test]
+    fn items_stay_ordered_by_ordinal() {
+        let mut timeline =
+            Timeline::from_snapshot(vec![message("c", 30, ""), message("a", 10, "")], 0, false);
+        timeline.apply(
+            1,
+            &ThreadEvent::ItemAdded {
+                item: message("b", 20, ""),
+            },
+        );
+        timeline.apply(
+            2,
+            &ThreadEvent::ItemAdded {
+                item: message("d", 40, ""),
+            },
+        );
+        let ids: Vec<_> = timeline
+            .items()
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "b", "c", "d"]);
+        assert_eq!(text_of(&timeline, "d"), "");
+        assert_eq!(timeline.item("b").unwrap().ordinal, 20);
+    }
+
+    #[test]
+    fn older_pages_prepend_only_unknown_older_items() {
+        let mut timeline =
+            Timeline::from_snapshot(vec![message("c", 3, ""), message("d", 4, "")], 9, true);
+        let added = timeline.prepend(
+            vec![
+                message("b", 2, ""),
+                message("a", 1, ""),
+                message("c", 3, "dup"),
+            ],
+            false,
+        );
+        assert_eq!(added, 2);
+        assert!(!timeline.has_more());
+        assert_eq!(timeline.oldest_ordinal(), Some(1));
+        assert_eq!(timeline.snapshot_seq(), 9);
+        let ids: Vec<_> = timeline
+            .items()
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "b", "c", "d"]);
+        assert_eq!(text_of(&timeline, "c"), "");
+    }
+
+    #[test]
+    fn pending_requests_are_the_unresolved_ones() {
+        let request = |id: &str, resolution: Option<RequestResolution>| Item {
+            id: id.into(),
+            ordinal: id.len() as u64,
+            ts: None,
+            turn_id: None,
+            kind: ItemKind::Request(InteractionRequest {
+                request_id: id.into(),
+                call_id: None,
+                title: "Run?".into(),
+                detail: None,
+                body: RequestBody::Permission {
+                    options: vec![PermissionOption {
+                        id: "allow".into(),
+                        label: "Allow".into(),
+                        kind: PermissionOptionKind::AllowOnce,
+                    }],
+                },
+                resolution,
+            }),
+        };
+        let timeline = Timeline::from_snapshot(
+            vec![
+                request("p", None),
+                request("pp", Some(RequestResolution::Cancelled)),
+            ],
+            0,
+            false,
+        );
+        let pending: Vec<_> = timeline
+            .pending_requests()
+            .map(|request| request.request_id.as_str())
+            .collect();
+        assert_eq!(pending, ["p"]);
+    }
+}

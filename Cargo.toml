@@ -1,0 +1,34 @@
+# Arco Mobile is a separate workspace so its Makepad, TLS and WebSocket dependencies never enter
+# the desktop lockfile at the repository root.
+[workspace]
+resolver = "3"
+members = ["core", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+repository = "https://github.com/PPBOND/arco"
+publish = false
+
+[workspace.dependencies]
+arco-proto = { path = "../../crates/arco-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+# Makepad's shader compiler and text layout dominate frame time on phones.
+[profile.release.package.makepad-widgets]
+opt-level = 2
+
+[profile.release.package.makepad-platform]
+opt-level = 2
+
+[profile.release.package.makepad-draw]
+opt-level = 2

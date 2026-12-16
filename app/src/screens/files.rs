@@ -1,0 +1,415 @@
+//! Read-only workspace browsing: Git changes, folders, file previews and single-file diffs. The
+//! same list picks a host file to attach to a draft.
+
+use arco_mobile_core::proto::rpc::FilePreviewContent;
+use makepad_widgets::*;
+
+use crate::state::{AppAction, AppState};
+
+live_design! {
+    use link::theme::*;
+    use link::shaders::*;
+    use link::widgets::*;
+    use crate::style::*;
+
+    EntryRow = <ListRow> {
+        flow: Right, spacing: 10
+        align: {y: 0.5}
+        padding: {left: 16, right: 16, top: 10, bottom: 10}
+        icon = <Icon> {
+            icon_walk: { width: 20, height: 20 }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/file.svg"), color: #98A2B3 }
+        }
+        name = <ArcoText> { width: Fill, draw_text: { wrap: Ellipsis } }
+        tag = <MutedText> {}
+    }
+
+    pub FilesScreen = {{FilesScreen}} {
+        width: Fill, height: Fill
+        flow: Down
+        <View> {
+            width: Fill, height: Fit
+            flow: Down, spacing: 4
+            padding: {left: 16, right: 16, top: 10, bottom: 6}
+            mode = <ErrorText> { width: Fill }
+            git = <MutedText> { width: Fill }
+            location = <View> {
+                width: Fill, height: Fit
+                spacing: 8, align: {y: 0.5}
+                up = <QuietButton> { text: "Up" }
+                path = <StrongText> { width: Fill, draw_text: { wrap: Ellipsis } }
+            }
+            error = <ErrorText> { width: Fill }
+        }
+        list = <PortalList> {
+            width: Fill, height: Fill
+            Section = <View> {
+                width: Fill, height: Fit
+                padding: {left: 16, right: 16, top: 12, bottom: 4}
+                text = <MutedText> {}
+            }
+            Change = <EntryRow> {}
+            Folder = <EntryRow> {
+                icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: #667085 } }
+            }
+            File = <EntryRow> {}
+        }
+    }
+
+    LineRow = <View> {
+        width: Fill, height: Fit
+        padding: {left: 10, right: 10, top: 1, bottom: 1}
+        show_bg: true
+        draw_bg: { color: #FFFFFF }
+        number = <Label> {
+            width: 40
+            padding: 0
+            draw_text: { text_style: <THEME_FONT_CODE> { font_size: 8.5 }, color: #98A2B3 }
+        }
+        text = <Label> {
+            width: Fill
+            padding: 0
+            draw_text: { wrap: Word, text_style: <THEME_FONT_CODE> { font_size: 9.0 }, color: #101828 }
+        }
+    }
+
+    pub PreviewScreen = {{PreviewScreen}} {
+        width: Fill, height: Fill
+        flow: Down
+        <View> {
+            width: Fill, height: Fit
+            flow: Down, spacing: 4
+            padding: {left: 16, right: 16, top: 10, bottom: 8}
+            path = <StrongText> { width: Fill }
+            note = <MutedText> { width: Fill }
+        }
+        lines = <PortalList> {
+            width: Fill, height: Fill
+            Line = <LineRow> {}
+        }
+    }
+}
+
+/// One row of the file browser.
+enum Row<'a> {
+    Section(String),
+    Change { path: &'a str, status: &'a str },
+    Folder { name: &'a str, path: &'a str },
+    File { name: &'a str, path: &'a str },
+}
+
+fn rows(state: &AppState) -> Vec<Row<'_>> {
+    let Some(files) = state.session().map(|session| &session.files) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    if files.dir.is_empty()
+        && let Some(status) = files
+            .status
+            .as_ref()
+            .filter(|status| !status.files.is_empty())
+    {
+        rows.push(Row::Section(format!("Changes ({})", status.files.len())));
+        rows.extend(status.files.iter().map(|change| Row::Change {
+            path: &change.path,
+            status: &change.status,
+        }));
+        rows.push(Row::Section("Files".to_owned()));
+    }
+    rows.extend(files.entries.iter().map(|entry| {
+        if entry.is_dir {
+            Row::Folder {
+                name: &entry.name,
+                path: &entry.path,
+            }
+        } else {
+            Row::File {
+                name: &entry.name,
+                path: &entry.path,
+            }
+        }
+    }));
+    rows
+}
+
+#[derive(Live, LiveHook, Widget)]
+pub struct FilesScreen {
+    #[deref]
+    view: View,
+}
+
+impl Widget for FilesScreen {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+        let Event::Actions(actions) = event else {
+            return;
+        };
+        let Some(state) = scope.data.get::<AppState>() else {
+            return;
+        };
+        let mut intents = Vec::new();
+        if self.button(ids!(up)).clicked(actions)
+            && let Some(files) = state.session().map(|session| &session.files)
+        {
+            let parent = files.dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+            intents.push(AppAction::Browse(parent.to_owned()));
+        }
+        let list = self.portal_list(ids!(list));
+        let rows = rows(state);
+        let attaching = state.attach_to.is_some();
+        for (index, _) in super::tapped_rows(&list, actions) {
+            match rows.get(index) {
+                Some(Row::Change { path, .. }) => intents.push(if attaching {
+                    AppAction::PickFile((*path).to_owned())
+                } else {
+                    AppAction::PreviewDiff((*path).to_owned())
+                }),
+                Some(Row::Folder { path, .. }) => {
+                    intents.push(AppAction::Browse((*path).to_owned()))
+                }
+                Some(Row::File { path, .. }) => intents.push(if attaching {
+                    AppAction::PickFile((*path).to_owned())
+                } else {
+                    AppAction::PreviewFile((*path).to_owned())
+                }),
+                Some(Row::Section(_)) | None => {}
+            }
+        }
+        for intent in intents {
+            cx.widget_action(self.widget_uid(), &scope.path, intent);
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if let Some(state) = scope.data.get::<AppState>()
+            && let Some(files) = state.session().map(|session| &session.files)
+        {
+            let mode = if state.attach_to.is_some() {
+                "Tap a file to attach it. The agent reads it on the host."
+            } else {
+                ""
+            };
+            self.label(ids!(mode)).set_text(cx, mode);
+            let git = match &files.status {
+                Some(status) if status.is_repo => format!(
+                    "Branch {} · {}",
+                    status.branch.as_deref().unwrap_or("(detached)"),
+                    if status.dirty {
+                        "uncommitted changes"
+                    } else {
+                        "clean"
+                    }
+                ),
+                Some(_) => "Not a Git repository".to_owned(),
+                None => String::new(),
+            };
+            self.label(ids!(git)).set_text(cx, &git);
+            let path = if files.dir.is_empty() {
+                "/"
+            } else {
+                files.dir.as_str()
+            };
+            self.label(ids!(path)).set_text(cx, path);
+            self.button(ids!(up)).set_visible(cx, !files.dir.is_empty());
+            let error = match (&files.error, files.loading) {
+                (Some(error), _) => error.clone(),
+                (None, true) => "Loading…".to_owned(),
+                (None, false) => String::new(),
+            };
+            self.label(ids!(error)).set_text(cx, &error);
+        }
+        let list_uid = self.portal_list(ids!(list)).widget_uid();
+        while let Some(widget) = self.view.draw_walk(cx, scope, walk).step() {
+            if widget.widget_uid() != list_uid {
+                continue;
+            }
+            let Some(state) = scope.data.get::<AppState>() else {
+                continue;
+            };
+            let rows = rows(state);
+            let list = widget.as_portal_list();
+            let Some(mut list) = list.borrow_mut() else {
+                continue;
+            };
+            list.set_item_range(cx, 0, rows.len());
+            while let Some(index) = list.next_visible_item(cx) {
+                let Some(row) = rows.get(index) else {
+                    continue;
+                };
+                let item = match row {
+                    Row::Section(text) => {
+                        let item = list.item(cx, index, live_id!(Section));
+                        item.label(ids!(text)).set_text(cx, text);
+                        item
+                    }
+                    Row::Change { path, status } => {
+                        let item = list.item(cx, index, live_id!(Change));
+                        item.label(ids!(name)).set_text(cx, path);
+                        item.label(ids!(tag)).set_text(cx, status);
+                        item
+                    }
+                    Row::Folder { name, .. } => {
+                        let item = list.item(cx, index, live_id!(Folder));
+                        item.label(ids!(name)).set_text(cx, name);
+                        item.label(ids!(tag)).set_text(cx, "");
+                        item
+                    }
+                    Row::File { name, .. } => {
+                        let item = list.item(cx, index, live_id!(File));
+                        item.label(ids!(name)).set_text(cx, name);
+                        item.label(ids!(tag)).set_text(cx, "");
+                        item
+                    }
+                };
+                item.draw_all(cx, &mut Scope::empty());
+            }
+        }
+        DrawStep::done()
+    }
+}
+
+/// What the preview shows, split into lines once per loaded preview.
+#[derive(Default)]
+struct Lines {
+    key: Option<(String, usize, bool)>,
+    text: String,
+    ranges: Vec<std::ops::Range<usize>>,
+    diff: bool,
+}
+
+#[derive(Live, LiveHook, Widget)]
+pub struct PreviewScreen {
+    #[deref]
+    view: View,
+    #[rust]
+    lines: Lines,
+}
+
+impl Widget for PreviewScreen {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if let Some(state) = scope.data.get::<AppState>() {
+            self.load(cx, state);
+        }
+        let list_uid = self.portal_list(ids!(lines)).widget_uid();
+        while let Some(widget) = self.view.draw_walk(cx, scope, walk).step() {
+            if widget.widget_uid() != list_uid {
+                continue;
+            }
+            let list = widget.as_portal_list();
+            let Some(mut list) = list.borrow_mut() else {
+                continue;
+            };
+            list.set_item_range(cx, 0, self.lines.ranges.len());
+            while let Some(index) = list.next_visible_item(cx) {
+                let Some(range) = self.lines.ranges.get(index) else {
+                    continue;
+                };
+                let text = &self.lines.text[range.clone()];
+                let row = list.item(cx, index, live_id!(Line));
+                let (number, color) = if self.lines.diff {
+                    let color = match text.as_bytes().first() {
+                        Some(b'+') if !text.starts_with("+++") => vec4(0.86, 0.98, 0.90, 1.0),
+                        Some(b'-') if !text.starts_with("---") => vec4(1.0, 0.91, 0.91, 1.0),
+                        Some(b'@') => vec4(0.93, 0.95, 1.0, 1.0),
+                        _ => vec4(1.0, 1.0, 1.0, 1.0),
+                    };
+                    (String::new(), color)
+                } else {
+                    ((index + 1).to_string(), vec4(1.0, 1.0, 1.0, 1.0))
+                };
+                row.apply_over(cx, live! { draw_bg: { color: (color) } });
+                row.label(ids!(number)).set_text(cx, &number);
+                row.label(ids!(text)).set_text(cx, text);
+                row.draw_all(cx, &mut Scope::empty());
+            }
+        }
+        DrawStep::done()
+    }
+}
+
+impl PreviewScreen {
+    fn load(&mut self, cx: &mut Cx2d, state: &AppState) {
+        let Some(preview) = state
+            .session()
+            .and_then(|session| session.files.preview.as_ref())
+        else {
+            return;
+        };
+        self.label(ids!(path)).set_text(cx, &preview.path);
+        let (note, text, diff) = if preview.loading {
+            ("Loading…".to_owned(), String::new(), false)
+        } else if let Some(error) = &preview.error {
+            (error.clone(), String::new(), false)
+        } else if let Some(diff) = &preview.diff {
+            let note = match (diff.binary, diff.truncated) {
+                (true, _) => "Binary file; no text diff.".to_owned(),
+                (false, true) => "Uncommitted changes (shortened).".to_owned(),
+                (false, false) => "Uncommitted changes.".to_owned(),
+            };
+            let text = diff
+                .diff
+                .clone()
+                .or_else(|| diff.new_text.clone())
+                .unwrap_or_default();
+            (note, text, true)
+        } else if let Some(file) = &preview.file {
+            match &file.content {
+                FilePreviewContent::Text {
+                    text, truncated, ..
+                } => {
+                    let note = if *truncated {
+                        format!("{} bytes, showing the first part.", file.size_bytes)
+                    } else {
+                        format!("{} bytes", file.size_bytes)
+                    };
+                    (note, text.clone(), false)
+                }
+                FilePreviewContent::Image { mime_type, .. } => (
+                    format!(
+                        "{mime_type} image, {} bytes. Image preview is not available yet.",
+                        file.size_bytes
+                    ),
+                    String::new(),
+                    false,
+                ),
+                FilePreviewContent::Unsupported { reason } => {
+                    (reason.clone(), String::new(), false)
+                }
+            }
+        } else {
+            (String::new(), String::new(), false)
+        };
+        self.label(ids!(note)).set_text(cx, &note);
+        let key = (preview.path.clone(), text.len(), diff);
+        if self.lines.key.as_ref() != Some(&key) {
+            let mut ranges = Vec::new();
+            let mut start = 0;
+            for (offset, byte) in text.bytes().enumerate() {
+                if byte == b'\n' {
+                    let end = if offset > start && text.as_bytes()[offset - 1] == b'\r' {
+                        offset - 1
+                    } else {
+                        offset
+                    };
+                    ranges.push(start..end);
+                    start = offset + 1;
+                }
+            }
+            if start < text.len() {
+                ranges.push(start..text.len());
+            }
+            self.lines = Lines {
+                key: Some(key),
+                text,
+                ranges,
+                diff,
+            };
+            self.portal_list(ids!(lines))
+                .set_first_id_and_scroll(0, 0.0);
+        }
+    }
+}

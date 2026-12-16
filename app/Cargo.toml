@@ -1,0 +1,40 @@
+[package]
+name = "arco-mobile"
+description = "Arco Mobile: conversations from paired Arco hosts on Android and iOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+# Arco's own code is MIT. Files under src/kit are adapted from Moly Kit and stay Apache-2.0.
+license = "MIT AND Apache-2.0"
+
+# Android and iOS load the library; desktop builds run the binary for development.
+[lib]
+name = "arco_mobile"
+
+[[bin]]
+name = "arco-mobile"
+path = "src/main.rs"
+
+[dependencies]
+arco-mobile-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+# Pinned to the Makepad revision Moly v0.2.4 (33b09e82) ships with on Android and iOS.
+makepad-widgets = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
+makepad-code-editor = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", default-features = false }
+
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
+security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory"] }

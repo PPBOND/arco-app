@@ -1,0 +1,34 @@
+Arco Mobile
+Copyright the Arco contributors. Arco's own code is licensed under the MIT License (see the
+repository's LICENSE file).
+
+This directory contains material from the following projects.
+
+Moly Kit (https://github.com/moly-ai/moly-ai)
+  Version v0.2.4, commit 33b09e82f78e4e5744889c0aae4d90e0e191c60d.
+  Copyright the Moly Kit authors. Licensed under the Apache License, Version 2.0; a copy is in
+  LICENSES/Apache-2.0.txt.
+  Adapted files, each marked with its own modification notice:
+    app/src/kit/theme.rs                from moly-kit/src/widgets/theme_moly_kit_light.rs
+    app/src/kit/message_markdown.rs     from moly-kit/src/widgets/message_markdown.rs
+    app/src/kit/message_loading.rs      from moly-kit/src/widgets/message_loading.rs
+    app/src/kit/chat_line.rs            from moly-kit/src/widgets/chat_line.rs
+    app/src/kit/messages.rs             from moly-kit/src/widgets/messages.rs
+    app/src/kit/prompt_input.rs         from moly-kit/src/widgets/prompt_input.rs
+  Unmodified resources: app/resources/kit/copy.svg, send.svg, stop.svg and jump_to_bottom.svg
+  from moly-kit/resources.
+  Changes: the widgets render Arco timeline items instead of AITK chat messages. They never send
+  model requests, run tools, read phone files or use AITK, MCP, speech or realtime features.
+
+Makepad (https://github.com/makepad/makepad, fork https://github.com/wyeworks/makepad)
+  Revision 1aa19396cc42763865deecbe8b5de2b5ddabc67a, used as a Cargo dependency.
+  Licensed under the MIT License or the Apache License, Version 2.0.
+  Makepad bundles fonts with their own licenses, including LXGW WenKai and Noto Color Emoji
+  (SIL Open Font License 1.1). Their license texts are in the Makepad repository.
+
+Other Rust dependencies are listed in Cargo.lock and keep their own licenses, among them
+rustls (Apache-2.0 OR ISC OR MIT), rustls-webpki (ISC), ring (Apache-2.0 AND ISC), webpki-roots
+(CDLA-Permissive-2.0), tokio and tokio-tungstenite (MIT) and tungstenite (MIT OR Apache-2.0).
+A distributed app must ship their notices; generate the list from Cargo.lock when packaging.
+
+The Arco logo in app/resources/arco.png is Arco's own mark (apps/web/public/favicon.png).

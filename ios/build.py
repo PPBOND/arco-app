@@ -9,6 +9,7 @@ import platform
 import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -47,13 +48,15 @@ def copy_resources(metadata, package, destination):
         )
 
 
-def assemble(metadata, package, executable, sdk, platform_name, bundle, staging):
+def assemble(metadata, package, executable, target, sdk, platform_name, bundle, staging):
     bundle.mkdir()
     shutil.copy2(executable, bundle / APP)
     copy_resources(metadata, package, bundle)
     shutil.copy2(WORKSPACE / "NOTICE", bundle)
     shutil.copy2(WORKSPACE.parent.parent / "LICENSE", bundle)
     shutil.copytree(WORKSPACE / "LICENSES", bundle / "LICENSES")
+    # Every linked package and bundled font of this target, with its license.
+    run(sys.executable, WORKSPACE / "notices.py", target, bundle / "THIRD_PARTY_NOTICES.txt")
 
     run("xcrun", "--sdk", sdk, "ibtool", "--compile", bundle / "LaunchScreen.storyboardc",
         IOS / "LaunchScreen.storyboard", "--minimum-deployment-target", MIN_IOS,
@@ -81,6 +84,8 @@ def assemble(metadata, package, executable, sdk, platform_name, bundle, staging)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", action="store_true", help="build an unsigned arm64 device bundle")
+    parser.add_argument("--simulator-target", choices=["aarch64-apple-ios-sim", "x86_64-apple-ios"],
+                        help="simulator architecture; defaults to this Mac's")
     args = parser.parse_args()
     if platform.system() != "Darwin":
         parser.error("macOS and Xcode with the iOS SDK are required")
@@ -89,8 +94,14 @@ def main():
         target, sdk, platform_name = "aarch64-apple-ios", "iphoneos", "iPhoneOS"
     else:
         simulator_targets = {"arm64": "aarch64-apple-ios-sim", "x86_64": "x86_64-apple-ios"}
-        target = simulator_targets[platform.machine()]
+        target = args.simulator_target or simulator_targets[platform.machine()]
         sdk, platform_name = "iphonesimulator", "iPhoneSimulator"
+    if target == "aarch64-apple-ios-sim":
+        # The pinned Makepad sets `apple_sim` for this target and then loads resources from the
+        # crates' source folders, not from the bundle. The app works on this Mac only.
+        print("note: aarch64-apple-ios-sim reads Makepad resources from this checkout; use "
+              "--device or --simulator-target x86_64-apple-ios to check the bundled resources",
+              file=sys.stderr)
     sdk_path = run("xcrun", "--sdk", sdk, "--show-sdk-path", capture=True).strip()
     env = {**os.environ, "SDKROOT": sdk_path, "IPHONEOS_DEPLOYMENT_TARGET": MIN_IOS}
 
@@ -108,7 +119,7 @@ def main():
         staging = Path(work)
         bundle = staging / "Arco.app"
         executable = destination / "release" / APP
-        assemble(metadata, package, executable, sdk, platform_name, bundle, staging)
+        assemble(metadata, package, executable, target, sdk, platform_name, bundle, staging)
         bundle.rename(output / bundle.name)
     print(output / "Arco.app")
 

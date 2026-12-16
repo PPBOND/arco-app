@@ -1,27 +1,28 @@
 //! The app shell: screens, navigation, pairing, the host connection and persistence.
 
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
-    sync::mpsc,
-};
+use std::{collections::BTreeMap, fs, path::PathBuf, sync::mpsc, time::Instant};
 
 use arco_mobile_core::{
+    drafts::DraftStore,
     hosts::{HostBook, HostRecord, SecretStore},
     net::{self, Connection, Endpoint, NetEvent},
     now_ms,
     pairing::{self, HostOrigin, PairFailure, PairRequest},
     proto::{RequestBody, RequestResolution, rpc::AuthSession},
     random,
-    session::{Draft, Link, NEW_THREAD, NoticeKind, Refusal},
+    session::{Link, NoticeKind, Refusal, Session},
 };
 use makepad_widgets::*;
 
 use crate::{
     kit::messages::MessagesWidgetRefExt,
+    screens::sheet,
     state::{Active, AppAction, AppState, Confirm, PairForm, Picker, QuestionsDraft, Screen},
 };
+
+/// Network events redraw the screen at most this often. A streamed reply lays its Markdown out
+/// again on every draw, so the cap bounds that work; input from the user still redraws at once.
+const NET_REDRAW_SECONDS: f64 = 0.08;
 
 live_design! {
     use link::theme::*;
@@ -44,9 +45,11 @@ live_design! {
                 pass: { clear_color: (ARCO_BG) }
                 show_bg: true
                 draw_bg: { color: (ARCO_BG) }
-                body = <View> {
+                // Keep the window's KeyboardView: it lifts the composer above the soft keyboard.
+                body = {
                     width: Fill, height: Fill
                     flow: Overlay
+                    keyboard_min_shift: 30
                     shell = <View> {
                         width: Fill, height: Fill
                         flow: Down
@@ -147,6 +150,8 @@ enum Inbound {
     Paired {
         origin: HostOrigin,
         device_name: String,
+        /// The pairing screen generation that asked, see [`AppState::pair_generation`].
+        generation: u64,
         result: Result<AuthSession, PairFailure>,
     },
 }
@@ -160,10 +165,16 @@ struct Runtime {
     generation: u64,
     inbox: mpsc::Receiver<Inbound>,
     sender: mpsc::Sender<Inbound>,
-    /// The drafts last written for the active host, to skip identical writes.
-    saved_drafts: String,
+    /// The drafts and receipts file of the active host.
+    drafts: Option<DraftStore>,
+    /// The session's drafts revision last written, to skip identical writes.
+    saved_revision: Option<u64>,
+    /// A failed draft write was shown once; the next success resets it.
+    save_reported: bool,
     /// The host this phone saw ready, to record its name once per connection.
     labeled: bool,
+    /// The host's 401 was acted on for this connection.
+    rejection_handled: bool,
 }
 
 #[derive(Live, LiveHook)]
@@ -179,6 +190,11 @@ pub struct App {
     /// The toast the timer belongs to.
     #[rust]
     toast_serial: u64,
+    /// A redraw postponed by [`NET_REDRAW_SECONDS`].
+    #[rust]
+    redraw_timer: Timer,
+    #[rust]
+    last_net_redraw: Option<Instant>,
 }
 
 impl LiveRegister for App {
@@ -194,8 +210,16 @@ impl LiveRegister for App {
 impl AppMain for App {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
         self.match_event(cx, event);
+        #[cfg(target_os = "ios")]
+        if let Event::WindowGeomChange(_) = event {
+            self.apply_safe_area(cx);
+        }
         let mut scope = Scope::with_data(&mut self.state);
         self.ui.handle_event(cx, event, &mut scope);
+        // The composers change drafts inside the screens; save every change as it happens.
+        if matches!(event, Event::Actions(_)) {
+            self.save_typed_drafts();
+        }
     }
 }
 
@@ -228,12 +252,17 @@ impl MatchEvent for App {
             generation: 0,
             inbox,
             sender,
-            saved_drafts: String::new(),
+            drafts: None,
+            saved_revision: None,
+            save_reported: false,
             labeled: false,
+            rejection_handled: false,
         });
         if let Some(host_id) = last {
             self.connect(&host_id);
         }
+        #[cfg(target_os = "ios")]
+        self.apply_safe_area(cx);
         self.refresh(cx);
     }
 
@@ -241,36 +270,39 @@ impl MatchEvent for App {
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
-        let mut inbound = Vec::new();
+        let active_id = self.state.active.as_ref().map(|active| active.record.id.clone());
+        let mut events = Vec::new();
+        let mut paired = Vec::new();
         while let Ok(message) = runtime.inbox.try_recv() {
-            inbound.push(message);
-        }
-        for message in inbound {
             match message {
                 Inbound::Net {
                     host_id,
                     generation,
                     event,
                 } => {
-                    let current = self
-                        .runtime
-                        .as_ref()
-                        .is_some_and(|runtime| runtime.generation == generation);
-                    if let Some(active) = self.state.active.as_mut()
-                        && active.record.id == host_id
-                        && current
-                    {
-                        active.session.on_net(*event);
+                    if generation == runtime.generation && active_id.as_ref() == Some(&host_id) {
+                        events.push(*event);
                     }
                 }
                 Inbound::Paired {
                     origin,
                     device_name,
+                    generation,
                     result,
-                } => self.on_paired(origin, device_name, result),
+                } => paired.push((origin, device_name, generation, result)),
             }
         }
-        self.refresh(cx);
+        if !events.is_empty()
+            && let Some(active) = self.state.active.as_mut()
+        {
+            // One batch: a long backlog reloads the thread instead of replaying every delta.
+            active.session.on_net_batch(events);
+        }
+        for (origin, device_name, generation, result) in paired {
+            self.on_paired(cx, origin, device_name, generation, result);
+        }
+        self.settle(cx);
+        self.redraw_soon(cx);
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
@@ -311,6 +343,11 @@ impl MatchEvent for App {
         if self.toast_timer.is_timer(event).is_some() {
             self.state.toast = None;
             self.refresh(cx);
+        }
+        if self.redraw_timer.is_timer(event).is_some() {
+            self.redraw_timer = Timer::default();
+            self.last_net_redraw = Some(Instant::now());
+            self.ui.redraw(cx);
         }
     }
 
@@ -359,6 +396,12 @@ impl MatchEvent for App {
             true
         };
         self.refresh(cx);
+        if !handled {
+            // Nothing left to close: leave like other apps. The patched activity no longer runs
+            // Android's default action before asking the app (see android/README.md).
+            #[cfg(target_os = "android")]
+            move_task_to_back();
+        }
         handled
     }
 }
@@ -390,6 +433,7 @@ impl App {
                 self.state.confirm = Some(Confirm::RemoveHost { host_id, label });
             }
             AppAction::AddHost => {
+                self.state.pair_generation += 1;
                 self.state.pair = PairForm {
                     device_name: default_device_name(cx),
                     ..Default::default()
@@ -446,7 +490,23 @@ impl App {
                 self.ui.messages(ids!(messages)).follow_end(cx);
             }
             AppAction::Stop => {
-                let result = self.state.session_mut().map(|session| session.interrupt());
+                let queued = self
+                    .state
+                    .session()
+                    .and_then(|session| session.thread.as_ref())
+                    .map_or(0, |thread| thread.queue.len());
+                if queued > 0 {
+                    self.state.confirm = Some(Confirm::Stop { queued });
+                } else {
+                    let result = self.state.session_mut().map(|session| session.interrupt());
+                    self.report(result);
+                }
+            }
+            AppAction::CancelQueued(queue_id) => {
+                let result = self
+                    .state
+                    .session_mut()
+                    .map(|session| session.cancel_queued(&queue_id));
                 self.report(result);
             }
             AppAction::LoadOlder => {
@@ -473,6 +533,11 @@ impl App {
                     .state
                     .session_mut()
                     .map(|session| session.respond(&request_id, resolution));
+                if matches!(result, Some(Ok(())))
+                    && matches!(&self.state.picker, Some(Picker::Request { request_id: open }) if *open == request_id)
+                {
+                    self.state.picker = None;
+                }
                 self.report(result);
                 self.ui.messages(ids!(messages)).follow_end(cx);
             }
@@ -494,22 +559,20 @@ impl App {
                     self.report(result);
                 }
             }
-            AppAction::OpenPicker {
+            AppAction::OpenPicker(picker) => self.state.picker = Some(picker),
+            AppAction::PickOption {
                 new_thread,
                 option_id,
+                value,
             } => {
-                self.state.picker = Some(Picker {
-                    new_thread,
-                    option_id,
-                });
-            }
-            AppAction::PickOption(value) => {
-                if let Some(picker) = self.state.picker.take() {
-                    self.apply_option(picker.new_thread, &picker.option_id, &value, false);
-                }
+                self.state.picker = None;
+                self.apply_option(new_thread, &option_id, &value, false);
             }
             AppAction::ClosePicker => self.state.picker = None,
             AppAction::ChooseAgent(agent_id) => {
+                if self.state.picker == Some(Picker::Agents) {
+                    self.state.picker = None;
+                }
                 if let Some(session) = self.state.session_mut() {
                     session.choose_agent(&agent_id);
                 }
@@ -592,6 +655,11 @@ impl App {
         if !self.state.go_back() {
             return;
         }
+        if leaving == Screen::Pair {
+            // An answer still on its way belongs to a form the user left.
+            self.state.pair_generation += 1;
+            self.state.pair.busy = false;
+        }
         let Some(session) = self.state.session_mut() else {
             return;
         };
@@ -613,7 +681,7 @@ impl App {
     /// The draft the current screen edits.
     fn draft_key(&self) -> Option<String> {
         match self.state.screen {
-            Screen::NewThread => Some(NEW_THREAD.to_owned()),
+            Screen::NewThread => self.state.session()?.new_thread_draft_key(),
             Screen::Chat => self
                 .state
                 .session()
@@ -631,7 +699,7 @@ impl App {
         let Some(session) = self.state.session() else {
             return;
         };
-        let cwd = if key == NEW_THREAD {
+        let cwd = if self.state.screen == Screen::NewThread {
             session.new_thread.cwd.clone()
         } else {
             session
@@ -749,15 +817,16 @@ impl App {
                 ..
             } => self.apply_option(new_thread, &option_id, &value, true),
             Confirm::SendAsNew { key } => {
-                if let Some(session) = self.state.session_mut() {
-                    session.release_unknown(&key);
-                    let result = if key == NEW_THREAD {
-                        session.start_thread()
-                    } else {
-                        session.send()
-                    };
-                    self.report(Some(result));
-                }
+                // Same content, same conversation or project, agent and options; a new ID.
+                let result = self
+                    .state
+                    .session_mut()
+                    .map(|session| session.resend_unknown(&key));
+                self.report(result);
+            }
+            Confirm::Stop { .. } => {
+                let result = self.state.session_mut().map(|session| session.interrupt());
+                self.report(result);
             }
         }
     }
@@ -819,24 +888,34 @@ impl App {
                 return;
             }
         };
-        let mut session = arco_mobile_core::session::Session::new(&record.device_id);
-        let drafts = load_drafts(&runtime.data_dir, &record.id);
-        runtime.saved_drafts = serde_json::to_string(&drafts).unwrap_or_default();
+        let mut session = Session::new(&record.device_id);
+        let store = DraftStore::new(&runtime.data_dir, &record.id);
+        let (drafts, problem) = store.load();
         session.import_drafts(drafts);
+        // The file already holds what was just read.
+        runtime.saved_revision = problem.is_none().then(|| session.drafts_revision());
+        runtime.drafts = Some(store);
+        runtime.save_reported = false;
         runtime.connection = Some(connection);
         runtime.labeled = false;
+        runtime.rejection_handled = false;
         self.state.active = Some(Active { record, session });
         self.state.expanded.clear();
         self.state.reset_to(Screen::Hosts);
         self.state.show(Screen::Projects);
+        if let Some(problem) = problem {
+            self.state.toast(problem, true);
+        }
     }
 
     fn disconnect(&mut self) {
-        self.save_drafts();
+        self.save_typed_drafts();
         if let Some(runtime) = self.runtime.as_mut() {
             // Dropping stops the thread without waiting for it.
             runtime.connection = None;
             runtime.generation += 1;
+            runtime.drafts = None;
+            runtime.saved_revision = None;
         }
         self.state.active = None;
         self.state.picker = None;
@@ -862,31 +941,41 @@ impl App {
         {
             self.disconnect();
         }
-        self.forget_host(host_id);
-        self.state.toast(
-            "Removed from this phone. The host still lists the device until you revoke it there under Remote access.",
-            false,
-        );
+        match self.forget_host(host_id) {
+            Ok(()) => self.state.toast(
+                "Removed from this phone. The host still lists the device until you revoke it there under Remote access.",
+                false,
+            ),
+            Err(error) => self.state.toast(error, true),
+        }
     }
 
-    fn forget_host(&mut self, host_id: &str) {
+    /// Deletes the host's credential, record and drafts on this phone. On failure the host
+    /// stays listed, so removing it again retries.
+    fn forget_host(&mut self, host_id: &str) -> Result<(), String> {
         let Some(runtime) = self.runtime.as_mut() else {
-            return;
+            return Ok(());
         };
-        if let Err(error) = runtime.book.remove(host_id, runtime.secrets.as_ref()) {
-            self.state
-                .toast(format!("Could not remove the host: {error}"), true);
-            return;
-        }
-        let _ = fs::remove_file(drafts_path(&runtime.data_dir, host_id));
+        let removed = runtime.book.remove(host_id, runtime.secrets.as_ref());
         self.state.hosts = runtime.book.hosts().to_vec();
+        if let Err(error) = removed {
+            return Err(format!(
+                "Could not remove the host from this phone: {error}. Try again."
+            ));
+        }
         self.state.reset_to(Screen::Hosts);
+        DraftStore::new(&runtime.data_dir, host_id)
+            .remove()
+            .map_err(|error| {
+                format!("The host was removed, but its saved drafts could not be deleted: {error}")
+            })
     }
 
     fn submit_pairing(&mut self) {
         let Some(runtime) = self.runtime.as_ref() else {
             return;
         };
+        let generation = self.state.pair_generation;
         let form = &mut self.state.pair;
         if form.busy {
             return;
@@ -898,17 +987,11 @@ impl App {
                 return;
             }
         };
-        if link.origin.is_insecure() && !form.allow_insecure {
+        if link.origin.is_insecure() && !form.trusts(&link.origin) {
             form.error = Some("Confirm that you trust this network first.".into());
             return;
         }
-        let typed = form.code.trim();
-        let code = if typed.is_empty() {
-            link.code.clone().unwrap_or_default()
-        } else {
-            typed.to_owned()
-        };
-        let code = match pairing::normalize_code(&code) {
+        let code = match pairing::normalize_code(&form.code) {
             Ok(code) => code,
             Err(error) => {
                 form.error = Some(error.to_string());
@@ -949,23 +1032,34 @@ impl App {
             let _ = sender.send(Inbound::Paired {
                 origin,
                 device_name,
+                generation,
                 result,
             });
             SignalToUI::set_ui_signal();
         });
     }
 
+    /// A pairing answer. The host already lists the device when it succeeded, so the pairing is
+    /// always kept; only the form that asked, still on screen, connects to it.
     fn on_paired(
         &mut self,
+        cx: &mut Cx,
         origin: HostOrigin,
         device_name: String,
+        generation: u64,
         result: Result<AuthSession, PairFailure>,
     ) {
-        self.state.pair.busy = false;
+        let current =
+            generation == self.state.pair_generation && self.state.screen == Screen::Pair;
+        if current {
+            self.state.pair.busy = false;
+        }
         let session = match result {
             Ok(session) => session,
             Err(failure) => {
-                self.state.pair.error = Some(failure.to_string());
+                if current {
+                    self.state.pair.error = Some(failure.to_string());
+                }
                 return;
             }
         };
@@ -989,24 +1083,88 @@ impl App {
                 .book
                 .add(record.clone(), &session.session, runtime.secrets.as_ref())
         {
-            self.state.pair.error = Some(format!("Could not save the pairing: {error}"));
+            let text = format!(
+                "The host paired this phone, but saving the pairing failed: {error}. Revoke the device on the host."
+            );
+            if current {
+                self.state.pair.error = Some(text);
+            } else {
+                self.state.toast(text, true);
+            }
             return;
         }
         self.state.hosts = runtime.book.hosts().to_vec();
-        self.state.pair = PairForm::default();
-        self.connect(&record.id);
+        if current {
+            self.state.pair = PairForm {
+                device_name: default_device_name(cx),
+                ..Default::default()
+            };
+            self.connect(&record.id);
+        } else {
+            self.state.toast(
+                format!(
+                    "Paired with {}. It is in the list of hosts.",
+                    record.origin
+                ),
+                false,
+            );
+        }
     }
 
     // --- after every change -----------------------------------------------------------------
 
-    /// Forwards queued requests, applies session outcomes and redraws.
+    /// Applies session outcomes and redraws now. Used after user input.
     fn refresh(&mut self, cx: &mut Cx) {
-        self.flush();
-        self.apply_outcomes();
-        self.flush();
-        self.save_drafts();
-        self.update_shell(cx);
+        self.settle(cx);
         self.ui.redraw(cx);
+    }
+
+    /// Saves receipts, forwards queued requests, applies session outcomes and updates the shell,
+    /// without drawing.
+    fn settle(&mut self, cx: &mut Cx) {
+        self.commit();
+        self.apply_outcomes();
+        self.commit();
+        self.update_shell(cx);
+    }
+
+    /// Redraws after network events, at most every [`NET_REDRAW_SECONDS`].
+    fn redraw_soon(&mut self, cx: &mut Cx) {
+        if !self.redraw_timer.is_empty() {
+            return;
+        }
+        let elapsed = self
+            .last_net_redraw
+            .map_or(f64::MAX, |last| last.elapsed().as_secs_f64());
+        if elapsed >= NET_REDRAW_SECONDS {
+            self.last_net_redraw = Some(Instant::now());
+            self.ui.redraw(cx);
+        } else {
+            self.redraw_timer = cx.start_timeout(NET_REDRAW_SECONDS - elapsed);
+        }
+    }
+
+    /// Writes the drafts file, then hands queued requests to the connection. A first submit
+    /// leaves only once its receipt is on storage: if that write fails it is taken back and its
+    /// text stays in the composer, because after a crash nothing could tell whether it arrived.
+    fn commit(&mut self) {
+        let submitting = self
+            .state
+            .session()
+            .is_some_and(Session::has_new_submits);
+        if let Err(error) = self.save_drafts(submitting) {
+            if submitting {
+                if let Some(session) = self.state.session_mut() {
+                    session.withdraw_new_submits(&format!(
+                        "this phone could not save it first ({error})"
+                    ));
+                }
+                let _ = self.save_drafts(false);
+            } else {
+                self.report_save_error(error);
+            }
+        }
+        self.flush();
     }
 
     fn flush(&mut self) {
@@ -1051,26 +1209,41 @@ impl App {
             self.state
                 .toast(notice.text.clone(), notice.kind == NoticeKind::Error);
         }
-        if started.is_some() && self.state.screen == Screen::NewThread {
-            self.state.screen = Screen::Chat;
-            self.state.expanded.clear();
+        if let Some(started) = started {
+            self.on_started(started);
         }
+        self.close_settled_sheets();
         if revoked {
             self.disconnect();
-            self.forget_host(&host_id);
-            self.state.toast(
-                "The host revoked this device and it was removed here.",
-                false,
-            );
+            match self.forget_host(&host_id) {
+                Ok(()) => self.state.toast(
+                    "The host revoked this device and it was removed here.",
+                    false,
+                ),
+                Err(error) => self.state.toast(
+                    format!("The host revoked this device. {error}"),
+                    true,
+                ),
+            }
             return;
         }
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
         if rejected {
-            // The host answered 401: the stored credential is dead, so drop it.
-            let _ = runtime.secrets.delete(&host_id);
-            runtime.connection = None;
+            if !runtime.rejection_handled {
+                // The host answered 401: the stored credential is dead, so drop it.
+                runtime.rejection_handled = true;
+                runtime.connection = None;
+                if let Err(error) = runtime.secrets.delete(&host_id) {
+                    self.state.toast(
+                        format!(
+                            "The host no longer accepts this device, and its stored credential could not be deleted: {error}. Remove the host to try again."
+                        ),
+                        true,
+                    );
+                }
+            }
             return;
         }
         if let Some(hostname) = hostname
@@ -1090,27 +1263,88 @@ impl App {
         }
     }
 
-    fn save_drafts(&mut self) {
-        let (Some(runtime), Some(active)) = (self.runtime.as_mut(), self.state.active.as_ref())
-        else {
+    /// A start this phone sent was confirmed. Only the form that sent it, still on screen,
+    /// moves to the new conversation; anywhere else the user is told and stays put.
+    fn on_started(&mut self, started: arco_mobile_core::session::Started) {
+        let on_form = self.state.screen == Screen::NewThread;
+        let Some(session) = self.state.session_mut() else {
             return;
         };
-        let drafts = active.session.export_drafts();
-        let text = serde_json::to_string(&drafts).unwrap_or_default();
-        if text == runtime.saved_drafts {
+        if on_form && session.new_thread_draft_key().as_deref() == Some(started.key.as_str()) {
+            session.open_started(&started);
+            self.state.screen = Screen::Chat;
+            self.state.expanded.clear();
+        } else {
+            session.release_started(&started);
+            self.state.toast(
+                format!(
+                    "Started \"{}\". Open it from the conversation list.",
+                    started.summary.title
+                ),
+                false,
+            );
+        }
+    }
+
+    /// Closes sheets for a request that was answered elsewhere. Waits while a reload is on its
+    /// way, when the timeline on screen may be behind.
+    fn close_settled_sheets(&mut self) {
+        let Some(thread) = self.state.session().and_then(|session| session.thread.as_ref()) else {
+            return;
+        };
+        if thread.timeline.is_none() || thread.is_syncing() {
             return;
         }
-        let path = drafts_path(&runtime.data_dir, &active.record.id);
-        let written = if drafts.is_empty() {
-            match fs::remove_file(&path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            }
-        } else {
-            fs::write(&path, &text)
+        if let Some(draft) = &self.state.questions
+            && !sheet::request_pending(&self.state, &draft.request_id)
+        {
+            self.state.questions = None;
+            self.state
+                .toast("These questions were answered or withdrawn elsewhere.", false);
+        }
+        if let Some(Picker::Request { request_id }) = &self.state.picker
+            && !sheet::request_pending(&self.state, request_id)
+        {
+            self.state.picker = None;
+        }
+    }
+
+    /// Writes the active host's drafts if they changed since the last write. `durable` makes
+    /// the data reach storage before the call returns.
+    fn save_drafts(&mut self, durable: bool) -> Result<(), String> {
+        let (Some(runtime), Some(active)) = (self.runtime.as_mut(), self.state.active.as_ref())
+        else {
+            return Ok(());
         };
-        if written.is_ok() {
-            runtime.saved_drafts = text;
+        let Some(store) = runtime.drafts.as_ref() else {
+            return Ok(());
+        };
+        let revision = active.session.drafts_revision();
+        if runtime.saved_revision == Some(revision) {
+            return Ok(());
+        }
+        store
+            .save(&active.session.export_drafts(), durable)
+            .map_err(|error| error.to_string())?;
+        runtime.saved_revision = Some(revision);
+        runtime.save_reported = false;
+        Ok(())
+    }
+
+    /// Saves typing as it happens. A failure is shown once until a write succeeds again.
+    fn save_typed_drafts(&mut self) {
+        if let Err(error) = self.save_drafts(false) {
+            self.report_save_error(error);
+        }
+    }
+
+    fn report_save_error(&mut self, error: String) {
+        if let Some(runtime) = self.runtime.as_mut()
+            && !runtime.save_reported
+        {
+            runtime.save_reported = true;
+            self.state
+                .toast(format!("Could not save drafts on this phone: {error}"), true);
         }
     }
 
@@ -1158,6 +1392,17 @@ impl App {
         if let Some((text, action)) = confirm {
             self.ui.label(ids!(dialog.text)).set_text(cx, &text);
             self.ui.button(ids!(dialog.confirm)).set_text(cx, action);
+        }
+    }
+
+    /// iOS only: keeps the header below the status bar and the composer above the Home
+    /// indicator. The pinned Makepad backend draws edge to edge and reports no insets.
+    #[cfg(target_os = "ios")]
+    fn apply_safe_area(&mut self, cx: &mut Cx) {
+        if let Some((top, bottom)) = safe_area_insets() {
+            self.ui
+                .widget(ids!(main_window.body))
+                .apply_over(cx, live! { padding: { top: (top), bottom: (bottom) } });
         }
     }
 
@@ -1245,6 +1490,10 @@ fn confirm_text(confirm: &Confirm) -> (String, &'static str) {
             "The host could not confirm the earlier attempt. Sending again may duplicate it. Check the conversation first.".to_owned(),
             "Send again",
         ),
+        Confirm::Stop { queued } => (
+            format!("Stop the current turn? {queued} queued message(s) may be cleared by the host: ordinary conversations clear the queue on Stop, managed ones keep it. Cancel single messages in the queue instead if you want to keep the others."),
+            "Stop",
+        ),
     }
 }
 
@@ -1263,21 +1512,73 @@ fn data_dir(cx: &Cx) -> PathBuf {
     base.join("ArcoMobileDev")
 }
 
-fn drafts_path(dir: &Path, host_id: &str) -> PathBuf {
-    dir.join(format!("drafts-{host_id}.json"))
-}
-
-fn load_drafts(dir: &Path, host_id: &str) -> BTreeMap<String, Draft> {
-    fs::read(drafts_path(dir, host_id))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
 fn default_device_name(cx: &Cx) -> String {
     match cx.os_type() {
         OsType::Android(params) => format!("Arco Mobile (Android {})", params.android_version),
         OsType::Ios(params) => format!("Arco Mobile ({})", params.device_model),
         _ => "Arco Mobile".to_owned(),
+    }
+}
+
+/// Android only: moves the app's task to the back, as Android does for a launcher activity when
+/// Back finds nothing to close.
+#[cfg(target_os = "android")]
+fn move_task_to_back() {
+    use jni::{
+        JNIEnv,
+        objects::{JObject, JValue},
+    };
+    // SAFETY: Makepad attaches the calling thread to the app's JVM; the activity is Makepad's
+    // global reference, valid while the app runs, and is not deleted here.
+    unsafe {
+        let raw =
+            makepad_widgets::makepad_platform::os::linux::android::android_jni::attach_jni_env();
+        let Ok(mut env) = JNIEnv::from_raw(raw as *mut jni::sys::JNIEnv) else {
+            return;
+        };
+        let activity = JObject::from_raw(makepad_android_state::get_activity() as jni::sys::jobject);
+        if activity.is_null() {
+            return;
+        }
+        let _ = env.call_method(&activity, "moveTaskToBack", "(Z)Z", &[JValue::Bool(1)]);
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
+}
+
+/// iOS only: the safe-area insets of the app window in points, top and bottom.
+#[cfg(target_os = "ios")]
+fn safe_area_insets() -> Option<(f64, f64)> {
+    use makepad_widgets::makepad_platform::makepad_objc_sys::{
+        class, msg_send, runtime::Object, sel, sel_impl,
+    };
+    // SAFETY: Makepad runs the app on the main thread, where UIKit may be called. Each object is
+    // checked for nil before use, and `getValue:size:` writes the 32 bytes of the UIEdgeInsets
+    // { top, left, bottom, right } (CGFloat is f64 on 64-bit iOS) into a buffer of that size.
+    // Reading the struct through an NSValue avoids struct-return calling conventions.
+    unsafe {
+        let app: *mut Object = msg_send![class!(UIApplication), sharedApplication];
+        if app.is_null() {
+            return None;
+        }
+        let windows: *mut Object = msg_send![app, windows];
+        if windows.is_null() {
+            return None;
+        }
+        let window: *mut Object = msg_send![windows, firstObject];
+        if window.is_null() {
+            return None;
+        }
+        let key: *mut Object =
+            msg_send![class!(NSString), stringWithUTF8String: c"safeAreaInsets".as_ptr()];
+        let value: *mut Object = msg_send![window, valueForKey: key];
+        if value.is_null() {
+            return None;
+        }
+        let mut insets = [0f64; 4];
+        let size = std::mem::size_of_val(&insets);
+        let () = msg_send![value, getValue: insets.as_mut_ptr().cast::<std::ffi::c_void>() size: size];
+        Some((insets[0], insets[2]))
     }
 }

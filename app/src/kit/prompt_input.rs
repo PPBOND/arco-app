@@ -144,7 +144,7 @@ live_design! {
     }
 }
 
-#[derive(Default, Copy, Clone, PartialEq)]
+#[derive(Debug, Default, Copy, Clone, PartialEq)]
 pub enum Task {
     #[default]
     Send,

@@ -2,14 +2,14 @@
 
 use arco_mobile_core::{
     proto::AuthState,
-    session::{Delivery, Draft, NEW_THREAD},
+    session::{Delivery, Draft},
 };
 use makepad_widgets::*;
 
 use crate::{
     kit::prompt_input::{PromptInputWidgetExt, Task},
-    screens::chat::draw_picker,
-    state::{AppAction, AppState},
+    screens::{chat::option_chips, sheet},
+    state::{AppAction, AppState, Picker},
     style,
 };
 
@@ -78,24 +78,53 @@ live_design! {
 }
 
 const AGENT_SLOTS: usize = 6;
-const OPTION_SLOTS: usize = 4;
 
 #[derive(Live, LiveHook, Widget)]
 pub struct NewThreadScreen {
     #[deref]
     view: View,
+    /// What each sheet row did when it was last drawn.
+    #[rust]
+    sheet_actions: Vec<AppAction>,
 }
 
-fn agent_ids(state: &AppState) -> Vec<String> {
-    state.session().map_or_else(Vec::new, |session| {
+/// One agent chip: the agent it chooses, or the sheet with every agent.
+#[derive(Debug, Clone, PartialEq)]
+enum AgentChip {
+    Agent(String),
+    All(usize),
+}
+
+/// Installed agents as chips. Past the chips' room the last one opens the full list.
+fn agent_chips(state: &AppState) -> Vec<AgentChip> {
+    let installed: Vec<String> = state.session().map_or_else(Vec::new, |session| {
         session
             .agents
             .iter()
             .filter(|agent| agent.installed)
-            .take(AGENT_SLOTS)
             .map(|agent| agent.id.clone())
             .collect()
-    })
+    });
+    let direct = if installed.len() > AGENT_SLOTS {
+        AGENT_SLOTS - 1
+    } else {
+        installed.len()
+    };
+    let mut chips: Vec<AgentChip> = installed[..direct]
+        .iter()
+        .cloned()
+        .map(AgentChip::Agent)
+        .collect();
+    if direct < installed.len() {
+        chips.push(AgentChip::All(installed.len()));
+    }
+    chips
+}
+
+/// The draft of the form on screen: the one of its project.
+fn form_draft(state: &AppState) -> Option<&Draft> {
+    let session = state.session()?;
+    session.draft(&session.new_thread_draft_key()?)
 }
 
 impl Widget for NewThreadScreen {
@@ -111,8 +140,9 @@ impl Widget for NewThreadScreen {
                 .data
                 .get_mut::<AppState>()
                 .and_then(AppState::session_mut)
+            && let Some(key) = session.new_thread_draft_key()
         {
-            session.set_draft_text(NEW_THREAD, &text);
+            session.set_draft_text(&key, &text);
             self.redraw(cx);
         }
         let Some(state) = scope.data.get::<AppState>() else {
@@ -128,24 +158,25 @@ impl Widget for NewThreadScreen {
         if prompt.clear_files_pressed(actions) {
             intents.push(AppAction::DetachFile(String::new()));
         }
-        let agents = agent_ids(state);
+        let agents = agent_chips(state);
         let slots = [ids!(a0), ids!(a1), ids!(a2), ids!(a3), ids!(a4), ids!(a5)];
         for (index, id) in slots.iter().enumerate() {
-            if self.button(*id).clicked(actions)
-                && let Some(agent) = agents.get(index)
-            {
-                intents.push(AppAction::ChooseAgent(agent.clone()));
+            if self.button(*id).clicked(actions) {
+                match agents.get(index) {
+                    Some(AgentChip::Agent(agent)) => {
+                        intents.push(AppAction::ChooseAgent(agent.clone()));
+                    }
+                    Some(AgentChip::All(_)) => intents.push(AppAction::OpenPicker(Picker::Agents)),
+                    None => {}
+                }
             }
         }
-        let options = state.options(true);
+        let chips = option_chips(state.options(true), true);
         for (index, id) in [ids!(o0), ids!(o1), ids!(o2), ids!(o3)].iter().enumerate() {
             if self.button(*id).clicked(actions)
-                && let Some(option) = options.get(index)
+                && let Some((_, picker)) = chips.get(index)
             {
-                intents.push(AppAction::OpenPicker {
-                    new_thread: true,
-                    option_id: option.id.clone(),
-                });
+                intents.push(AppAction::OpenPicker(picker.clone()));
             }
         }
         if self.button(ids!(prepare)).clicked(actions) {
@@ -159,16 +190,11 @@ impl Widget for NewThreadScreen {
         {
             intents.push(AppAction::ClosePicker);
         }
-        if let Some(picker) = state.picker.as_ref().filter(|picker| picker.new_thread) {
-            let choices = options
-                .iter()
-                .find(|option| option.id == picker.option_id)
-                .map(|option| option.choices.as_slice())
-                .unwrap_or_default();
+        if state.picker.as_ref().is_some_and(Picker::on_new_thread) {
             let list = self.portal_list(ids!(picker.list));
             for (row, _) in super::tapped_rows(&list, actions) {
-                if let Some(choice) = choices.get(row) {
-                    intents.push(AppAction::PickOption(choice.value.clone()));
+                if let Some(action) = self.sheet_actions.get(row) {
+                    intents.push(action.clone());
                 }
             }
         }
@@ -186,7 +212,8 @@ impl Widget for NewThreadScreen {
             if widget.widget_uid() == picker_uid
                 && let Some(state) = scope.data.get::<AppState>()
             {
-                draw_picker(cx, &widget, state);
+                let (_, rows) = sheet::picker_rows(state);
+                self.sheet_actions = sheet::draw_rows(cx, &widget, &rows);
             }
         }
         DrawStep::done()
@@ -202,21 +229,26 @@ impl NewThreadScreen {
         self.label(ids!(project))
             .set_text(cx, form.cwd.as_deref().unwrap_or("Choose a project first"));
 
-        let agents = agent_ids(state);
+        let agents = agent_chips(state);
         let slots = [ids!(a0), ids!(a1), ids!(a2), ids!(a3), ids!(a4), ids!(a5)];
         for (index, id) in slots.iter().enumerate() {
             let button = self.button(*id);
-            match agents
-                .get(index)
-                .and_then(|id| session.agents.iter().find(|agent| &agent.id == id))
-            {
-                Some(agent) => {
-                    button.set_visible(cx, true);
-                    let chosen = form.agent_id.as_deref() == Some(agent.id.as_str());
-                    let mark = if chosen { "✓ " } else { "" };
-                    button.set_text(cx, &format!("{mark}{}", agent.name));
-                }
-                None => button.set_visible(cx, false),
+            let label = match agents.get(index) {
+                Some(AgentChip::Agent(id)) => session
+                    .agents
+                    .iter()
+                    .find(|agent| &agent.id == id)
+                    .map(|agent| {
+                        let chosen = form.agent_id.as_deref() == Some(agent.id.as_str());
+                        let mark = if chosen { "✓ " } else { "" };
+                        format!("{mark}{}", agent.name)
+                    }),
+                Some(AgentChip::All(count)) => Some(format!("All agents ({count})")),
+                None => None,
+            };
+            button.set_visible(cx, label.is_some());
+            if let Some(label) = label {
+                button.set_text(cx, &label);
             }
         }
         let chosen = form
@@ -240,21 +272,13 @@ impl NewThreadScreen {
         self.label(ids!(agent_note)).set_text(cx, &note);
 
         let options = state.options(true);
-        for (index, id) in [ids!(o0), ids!(o1), ids!(o2), ids!(o3)]
-            .iter()
-            .enumerate()
-            .take(OPTION_SLOTS)
-        {
+        let chips = option_chips(options, true);
+        for (index, id) in [ids!(o0), ids!(o1), ids!(o2), ids!(o3)].iter().enumerate() {
             let button = self.button(*id);
-            match options.get(index) {
-                Some(option) => {
+            match chips.get(index) {
+                Some((label, _)) => {
                     button.set_visible(cx, true);
-                    let value = option
-                        .choices
-                        .iter()
-                        .find(|choice| choice.value == option.current_value)
-                        .map_or(option.current_value.as_str(), |choice| choice.name.as_str());
-                    button.set_text(cx, &format!("{}: {value}", option.name));
+                    button.set_text(cx, label);
                 }
                 None => button.set_visible(cx, false),
             }
@@ -277,7 +301,7 @@ impl NewThreadScreen {
             .set_visible(cx, needs_session && !form.loading);
 
         let empty = Draft::default();
-        let draft = session.draft(NEW_THREAD).unwrap_or(&empty);
+        let draft = form_draft(state).unwrap_or(&empty);
         let delivery = draft.attempt.as_ref().map(|attempt| attempt.delivery);
         let text = match delivery {
             Some(Delivery::Sending) => "Starting…",
@@ -305,12 +329,11 @@ impl NewThreadScreen {
         prompt.set_attach_visible(cx, form.cwd.is_some());
         style::set_enabled(cx, &self.button(ids!(prepare)), state.is_ready());
 
-        let picker = state.picker.as_ref().filter(|picker| picker.new_thread);
+        let picker = state.picker.as_ref().filter(|picker| picker.on_new_thread());
         self.view(ids!(picker)).set_visible(cx, picker.is_some());
-        if let Some(picker) = picker
-            && let Some(option) = options.iter().find(|option| option.id == picker.option_id)
-        {
-            self.label(ids!(picker.title)).set_text(cx, &option.name);
+        if picker.is_some() {
+            let (title, _) = sheet::picker_rows(state);
+            self.label(ids!(picker.title)).set_text(cx, &title);
         }
     }
 }

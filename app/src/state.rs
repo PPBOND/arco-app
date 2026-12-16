@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use arco_mobile_core::{
     hosts::HostRecord,
+    pairing::{self, HostOrigin},
     proto::{ConfigOption, RequestResolution},
     session::{Link, Session},
 };
@@ -33,14 +34,58 @@ pub struct Active {
 pub struct PairForm {
     pub link: String,
     pub code: String,
+    /// The code came from the link, so another link replaces or clears it.
+    pub code_from_link: bool,
     pub device_name: String,
-    /// The user confirmed plain HTTP for this private-network address.
-    pub allow_insecure: bool,
+    /// The private-network address whose plain HTTP the user accepted. Another address needs
+    /// its own confirmation.
+    pub trusted: Option<HostOrigin>,
     pub busy: bool,
     pub error: Option<String>,
     /// The session proposal is reused while origin, code and name stay the same, so retrying
     /// after a lost answer recovers the device instead of spending another code.
     pub proposal: Option<(String, String)>,
+}
+
+impl PairForm {
+    /// A pasted or typed link. Its code fills the code field; a link without one clears a code
+    /// that came from an earlier link, never one the user typed.
+    pub fn set_link(&mut self, text: String) {
+        self.link = text;
+        match pairing::parse_link(&self.link).ok().and_then(|link| link.code) {
+            Some(code) => {
+                self.code = code;
+                self.code_from_link = true;
+            }
+            None if self.code_from_link => {
+                self.code.clear();
+                self.code_from_link = false;
+            }
+            None => {}
+        }
+        self.error = None;
+    }
+
+    pub fn set_code(&mut self, text: String) {
+        self.code = text;
+        self.code_from_link = false;
+        self.error = None;
+    }
+
+    /// The origin the link names, if it parses.
+    pub fn origin(&self) -> Option<HostOrigin> {
+        pairing::parse_link(&self.link).ok().map(|link| link.origin)
+    }
+
+    /// Accepts plain HTTP for the address now in the link, or withdraws that.
+    pub fn set_trusted(&mut self, trusted: bool) {
+        self.trusted = if trusted { self.origin() } else { None };
+    }
+
+    /// The user accepted plain HTTP for exactly this address.
+    pub fn trusts(&self, origin: &HostOrigin) -> bool {
+        self.trusted.as_ref() == Some(origin)
+    }
 }
 
 /// A question the user must answer before an action runs.
@@ -61,6 +106,11 @@ pub enum Confirm {
     SendAsNew {
         key: String,
     },
+    /// Stop while messages wait in the queue. Whether the host keeps them depends on the
+    /// conversation, so the user is told before stopping.
+    Stop {
+        queued: usize,
+    },
 }
 
 /// Answers being assembled for a questions request.
@@ -72,11 +122,29 @@ pub struct QuestionsDraft {
     pub free: std::collections::BTreeMap<String, String>,
 }
 
-/// Which option list the picker shows.
+/// What the bottom sheet lists. Each kind lists every entry, so nothing is cut off at the
+/// number of buttons a screen has room for.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Picker {
-    pub new_thread: bool,
-    pub option_id: String,
+pub enum Picker {
+    /// The values of one option.
+    Values { new_thread: bool, option_id: String },
+    /// Every option of the open thread or of the new conversation.
+    Options { new_thread: bool },
+    /// Every choice of one permission request.
+    Request { request_id: String },
+    /// Every installed agent, for the new conversation.
+    Agents,
+}
+
+impl Picker {
+    /// The new-conversation screen shows this sheet; the chat screen shows the others.
+    pub fn on_new_thread(&self) -> bool {
+        match self {
+            Self::Values { new_thread, .. } | Self::Options { new_thread } => *new_thread,
+            Self::Request { .. } => false,
+            Self::Agents => true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -94,6 +162,9 @@ pub struct AppState {
     pub confirm: Option<Confirm>,
     pub questions: Option<QuestionsDraft>,
     pub picker: Option<Picker>,
+    /// Bumped when the pairing screen is left or reset, so a late pairing answer does not act
+    /// on whatever the user is doing now.
+    pub pair_generation: u64,
     /// Bumped whenever something visible changed outside the session.
     pub revision: u64,
 }
@@ -195,6 +266,7 @@ pub enum AppAction {
     // Conversation
     Send,
     Stop,
+    CancelQueued(String),
     LoadOlder,
     ToggleItem(String),
     CopyText(String),
@@ -209,11 +281,12 @@ pub enum AppAction {
     },
     SubmitQuestions,
     DismissQuestions,
-    OpenPicker {
+    OpenPicker(Picker),
+    PickOption {
         new_thread: bool,
         option_id: String,
+        value: String,
     },
-    PickOption(String),
     ClosePicker,
     ChooseAgent(String),
     PrepareOptions,
@@ -230,4 +303,54 @@ pub enum AppAction {
     Confirmed,
     Cancelled,
     DismissToast,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_link_replaces_or_clears_only_a_code_it_supplied() {
+        let mut form = PairForm::default();
+        form.set_link("https://one.example.test/#pair=1111aaaa".into());
+        assert_eq!(form.code, "1111aaaa");
+        // An address without a code must not keep the first host's code.
+        form.set_link("https://two.example.test/".into());
+        assert_eq!(form.code, "");
+        form.set_code("2222bbbb".into());
+        form.set_link("https://three.example.test".into());
+        assert_eq!(form.code, "2222bbbb", "a typed code stays");
+        form.set_link("https://four.example.test/#pair=4444dddd".into());
+        assert_eq!(form.code, "4444dddd");
+    }
+
+    #[test]
+    fn plain_http_trust_belongs_to_one_address() {
+        let mut form = PairForm::default();
+        form.set_link("http://192.168.1.20:47600/#pair=1111aaaa".into());
+        form.set_trusted(true);
+        let first = form.origin().unwrap();
+        assert!(form.trusts(&first));
+        form.set_link("http://192.168.1.30:47600/".into());
+        let second = form.origin().unwrap();
+        assert!(!form.trusts(&second), "another address needs its own confirmation");
+        form.set_link("http://192.168.1.20:47600/".into());
+        assert!(form.trusts(&first));
+        form.set_trusted(false);
+        assert!(!form.trusts(&first));
+    }
+
+    #[test]
+    fn sheets_belong_to_the_screen_that_opened_them() {
+        assert!(Picker::Agents.on_new_thread());
+        assert!(!Picker::Request { request_id: "r".into() }.on_new_thread());
+        assert!(Picker::Options { new_thread: true }.on_new_thread());
+        assert!(
+            !Picker::Values {
+                new_thread: false,
+                option_id: "model".into()
+            }
+            .on_new_thread()
+        );
+    }
 }

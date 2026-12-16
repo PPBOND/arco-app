@@ -30,7 +30,7 @@ use arco_mobile_core::{
     pairing::{self, HostOrigin, PairFailure, PairRequest},
     proto::{ItemKind, RequestResolution, StopReason},
     random,
-    session::{Delivery, Draft, Link, NEW_THREAD, Session, Target},
+    session::{Delivery, Draft, Link, Session, Target, new_thread_key},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -477,8 +477,9 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
     assert!(
         timeline
             .items()
-            .windows(2)
-            .all(|pair| pair[0].ordinal < pair[1].ordinal)
+            .iter()
+            .zip(timeline.items().iter().skip(1))
+            .all(|(older, newer)| older.ordinal < newer.ordinal)
     );
     let snapshot_seqs: Vec<Value> = phone
         .sent_params("threads.items")
@@ -573,14 +574,15 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
     phone.until("agent options", |session| {
         session.new_thread.agent_id.as_deref() == Some("fake") && !session.new_thread.loading
     });
-    phone
-        .session
-        .set_draft_text(NEW_THREAD, "Hello from the phone");
+    let key = new_thread_key(&workspace);
+    phone.session.set_draft_text(&key, "Hello from the phone");
     phone.session.start_thread().unwrap();
-    phone.until("the started thread", |session| {
-        session.draft(NEW_THREAD).is_none()
-    });
+    phone.until("the started thread", |session| session.draft(&key).is_none());
     let started = phone.session.take_started().expect("a started thread");
+    assert_eq!(started.key, key);
+    // Still on the form that started it, the phone opens the new conversation.
+    phone.session.open_started(&started);
+    let started = started.thread_id;
     phone.until("an approval request", |session| {
         pending_request(session).is_some()
     });
@@ -652,6 +654,7 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
     let attempt = |id: &str| Draft {
         text: "Request approval before stop".into(),
         files: Vec::new(),
+        inserted: Vec::new(),
         attempt: Some(arco_mobile_core::session::Attempt {
             client_message_id: id.into(),
             content: vec![arco_mobile_core::proto::ContentBlock::Text {

@@ -46,29 +46,39 @@ pub fn tool_summary(call: &ToolCall) -> String {
     format!("{state} · {}", first_line(title))
 }
 
-/// The expanded body of a tool call: terminal output, diffs, text and locations.
+/// The expanded body of a tool call: terminal output, diffs, text and locations. It is built
+/// only up to [`DETAIL_LIMIT`], so a long output costs the same on every draw however much the
+/// tool printed.
 pub fn tool_details(call: &ToolCall) -> String {
     let mut out = String::new();
     for content in &call.content {
+        if out.len() > DETAIL_LIMIT {
+            break;
+        }
         if !out.is_empty() {
             out.push_str("\n\n");
         }
         match content {
-            ToolContent::Text { text } => out.push_str(text),
+            ToolContent::Text { text } => push_capped(&mut out, text),
             ToolContent::Diff {
                 path,
                 old_text,
                 new_text,
                 unified,
             } => match unified {
-                Some(unified) => out.push_str(unified),
+                Some(unified) => push_capped(&mut out, unified),
                 None => {
-                    out.push_str(&format!("--- {path}\n+++ {path}\n"));
-                    for line in old_text.as_deref().unwrap_or_default().lines() {
-                        out.push_str(&format!("-{line}\n"));
-                    }
-                    for line in new_text.as_deref().unwrap_or_default().lines() {
-                        out.push_str(&format!("+{line}\n"));
+                    push_capped(&mut out, &format!("--- {path}\n+++ {path}\n"));
+                    let old = old_text.as_deref().unwrap_or_default().lines();
+                    let new = new_text.as_deref().unwrap_or_default().lines();
+                    let lines = old.map(|line| ('-', line)).chain(new.map(|line| ('+', line)));
+                    for (sign, line) in lines {
+                        if out.len() > DETAIL_LIMIT {
+                            break;
+                        }
+                        out.push(sign);
+                        push_capped(&mut out, line);
+                        out.push('\n');
                     }
                 }
             },
@@ -80,12 +90,12 @@ pub fn tool_details(call: &ToolCall) -> String {
                 ..
             } => {
                 if let Some(command) = command {
-                    out.push_str(&format!("$ {command}\n"));
+                    push_capped(&mut out, &format!("$ {command}\n"));
                 }
                 if output_deferred == &Some(true) {
                     out.push_str("(Output is on the host and was not loaded.)");
                 } else {
-                    out.push_str(output);
+                    push_capped(&mut out, output);
                 }
                 if let Some(code) = exit_code {
                     out.push_str(&format!("\n[exit {code}]"));
@@ -95,6 +105,9 @@ pub fn tool_details(call: &ToolCall) -> String {
         }
     }
     for location in &call.locations {
+        if out.len() > DETAIL_LIMIT {
+            break;
+        }
         if !out.is_empty() {
             out.push('\n');
         }
@@ -107,6 +120,17 @@ pub fn tool_details(call: &ToolCall) -> String {
         out.push_str("No output.");
     }
     truncate(out, DETAIL_LIMIT)
+}
+
+/// Appends as much of `text` as still fits one byte past the limit, so [`truncate`] sees the
+/// overflow and marks it.
+fn push_capped(out: &mut String, text: &str) {
+    let room = (DETAIL_LIMIT + 1).saturating_sub(out.len());
+    let mut end = text.len().min(room);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.push_str(&text[..end]);
 }
 
 pub fn plan_text(entries: &[arco_mobile_core::proto::PlanEntry]) -> String {
@@ -277,6 +301,22 @@ mod tests {
         }]);
         assert_eq!(tool_details(&diff), "--- a.rs\n+++ a.rs\n-old\n+new\n");
         assert_eq!(tool_details(&call(Vec::new())), "No output.");
+    }
+
+    #[test]
+    fn huge_tool_output_is_cut_while_it_is_built() {
+        let output = "界".repeat(4 * DETAIL_LIMIT);
+        let terminal = call(vec![ToolContent::Terminal {
+            command: Some("yes".into()),
+            cwd: None,
+            output,
+            output_deferred: None,
+            exit_code: Some(0),
+        }]);
+        let details = tool_details(&terminal);
+        assert!(details.starts_with("$ yes\n界"));
+        assert!(details.ends_with("(truncated)"));
+        assert!(details.len() <= DETAIL_LIMIT + "\n… (truncated)".len());
     }
 
     #[test]

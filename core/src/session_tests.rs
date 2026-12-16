@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use arco_proto::{
     AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState, ConfigCategory, ConfigChoice,
     ConfigOption, ContentBlock, InteractionRequest, Item, ItemKind, PermissionOption,
-    PermissionOptionKind, Question, QuestionChoice, RequestBody, RequestResolution, ThreadEvent,
-    ThreadSource, ThreadStatus, ThreadSummary, ThreadUsage,
+    PermissionOptionKind, Question, QuestionChoice, QueuedMessage, RequestBody, RequestResolution,
+    ThreadEvent, ThreadSource, ThreadStatus, ThreadSummary, ThreadUsage,
     rpc::{
         AgentOptionsResult, AgentsResult, AppInfo, ErrorCode, OptionsResult, ServerEvent,
         ThreadItemsResult, ThreadOpenResult, ThreadResult, ThreadsListResult,
@@ -450,12 +450,16 @@ fn unknown_delivery_keeps_the_text_until_the_user_sends_it_as_new() {
     assert_eq!(session.send(), Err(Refusal::Busy));
     assert!(sent(&mut session).is_empty());
 
-    session.release_unknown("fake:a");
+    session.resend_unknown("fake:a").unwrap();
     assert_eq!(session.draft("fake:a").unwrap().text, "Retry me");
-    session.send().unwrap();
     let (_, params) = find(&sent(&mut session), "threads.send");
     assert_ne!(params["clientMessageId"], message_id);
     assert!(params.get("recoverOnly").is_none());
+    assert_eq!(params["threadId"], "fake:a");
+    assert_eq!(
+        params["content"],
+        serde_json::json!([{"type": "text", "text": "Retry me"}])
+    );
 }
 
 #[test]
@@ -694,10 +698,12 @@ fn a_new_conversation_starts_once_and_opens() {
     let (_, params) = find(&sent(&mut session), "agents.options");
     assert_eq!(params["selected"], serde_json::json!({"model": "chosen"}));
     assert_eq!(session.start_thread(), Err(Refusal::Empty));
-    session.set_draft_text(NEW_THREAD, "Fix the bug");
-    session.attach_file(NEW_THREAD, "src/lib.rs");
+    let key = new_thread_key("/work");
+    assert_eq!(session.new_thread_draft_key().as_deref(), Some(key.as_str()));
+    session.set_draft_text(&key, "Fix the bug");
+    session.attach_file(&key, "src/lib.rs");
     assert_eq!(
-        session.draft(NEW_THREAD).unwrap().text,
+        session.draft(&key).unwrap().text,
         "Fix the bug @src/lib.rs "
     );
     session.start_thread().unwrap();
@@ -719,8 +725,12 @@ fn a_new_conversation_starts_once_and_opens() {
             thread: summary("fake:live", "/work", ThreadStatus::Running),
         })),
     );
-    assert_eq!(session.draft(NEW_THREAD), None);
-    assert_eq!(session.take_started().as_deref(), Some("fake:live"));
+    assert_eq!(session.draft(&key), None);
+    let started = session.take_started().unwrap();
+    assert_eq!((started.thread_id.as_str(), &started.key), ("fake:live", &key));
+    // Settling the receipt does not navigate; the form that started it opens it.
+    assert!(session.thread.is_none());
+    session.open_started(&started);
     assert_eq!(
         find(&sent(&mut session), "threads.open").1["threadId"],
         "fake:live"
@@ -867,4 +877,399 @@ fn file_blocks_follow_the_mention_text() {
     );
     session.detach_file("fake:a", "README.md");
     assert!(session.draft("fake:a").unwrap().files.is_empty());
+}
+
+/// A connected session with the fake agent signed in and the new-conversation form of `cwd`.
+fn form_ready(cwd: &str) -> Session {
+    let mut session = ready();
+    let (agents, _) = find(&sent(&mut session), "agents.list");
+    reply(
+        &mut session,
+        agents,
+        Ok(Reply::Agents(AgentsResult {
+            agents: vec![agent("fake", AuthState::Ok)],
+        })),
+    );
+    session.begin_new_thread(cwd);
+    let (options, _) = find(&sent(&mut session), "agents.options");
+    reply(
+        &mut session,
+        options,
+        Ok(Reply::AgentOptions(AgentOptionsResult {
+            options: Vec::new(),
+            commands: Vec::new(),
+            needs_session: false,
+        })),
+    );
+    session
+}
+
+fn queued(id: &str) -> QueuedMessage {
+    QueuedMessage {
+        id: id.into(),
+        content: vec![ContentBlock::Text { text: id.into() }],
+    }
+}
+
+#[test]
+fn a_late_start_answer_never_switches_away_from_the_open_thread() {
+    let mut session = form_ready("/work");
+    let key = new_thread_key("/work");
+    session.set_draft_text(&key, "Start B");
+    session.start_thread().unwrap();
+    let (start, _) = find(&sent(&mut session), "threads.start");
+    // The user leaves the form, opens A and types there before B's answer arrives.
+    session.open_thread("fake:a");
+    let (open, _) = find(&sent(&mut session), "threads.open");
+    reply(
+        &mut session,
+        open,
+        Ok(Reply::ThreadOpen(Box::new(snapshot(
+            "fake:a",
+            Vec::new(),
+            3,
+            false,
+        )))),
+    );
+    session.set_draft_text("fake:a", "Reply in A");
+    reply(
+        &mut session,
+        start,
+        Ok(Reply::Thread(ThreadResult {
+            thread: summary("fake:b", "/work", ThreadStatus::Running),
+        })),
+    );
+    assert_eq!(session.thread.as_ref().unwrap().id, "fake:a");
+    assert!(sent(&mut session).is_empty(), "A stays open and subscribed");
+    assert_eq!(session.draft("fake:a").unwrap().text, "Reply in A");
+    assert_eq!(session.draft(&key), None);
+    let started = session.take_started().unwrap();
+    assert_eq!((started.thread_id.as_str(), &started.key), ("fake:b", &key));
+    // The screen does not show it, so the subscription threads.start made is dropped.
+    session.release_started(&started);
+    assert_eq!(
+        find(&sent(&mut session), "threads.close").1["threadId"],
+        "fake:b"
+    );
+    assert_eq!(session.thread.as_ref().unwrap().id, "fake:a");
+}
+
+#[test]
+fn a_recovered_start_settles_without_navigating() {
+    let mut session = form_ready("/work");
+    let key = new_thread_key("/work");
+    session.set_draft_text(&key, "Start B");
+    session.start_thread().unwrap();
+    let (start, params) = find(&sent(&mut session), "threads.start");
+    let message_id = params["clientMessageId"].clone();
+    reply(&mut session, start, Err(Failure::Disconnected));
+    session.on_net(NetEvent::Offline {
+        reason: "gone".into(),
+        retry_in: std::time::Duration::from_secs(1),
+    });
+    session.on_net(NetEvent::Ready { info: info() });
+    let (check, params) = find(&sent(&mut session), "threads.start");
+    assert_eq!(params["recoverOnly"], true);
+    assert_eq!(params["clientMessageId"], message_id);
+    session.open_thread("fake:a");
+    sent(&mut session);
+    reply(
+        &mut session,
+        check,
+        Ok(Reply::Thread(ThreadResult {
+            thread: summary("fake:b", "/work", ThreadStatus::Idle),
+        })),
+    );
+    assert_eq!(session.thread.as_ref().unwrap().id, "fake:a");
+    assert_eq!(session.take_started().unwrap().thread_id, "fake:b");
+    assert_eq!(session.draft(&key), None);
+}
+
+#[test]
+fn an_unreadable_start_answer_still_settles_the_receipt() {
+    let mut session = form_ready("/work");
+    let key = new_thread_key("/work");
+    session.set_draft_text(&key, "Hello");
+    session.start_thread().unwrap();
+    let (start, _) = find(&sent(&mut session), "threads.start");
+    reply(
+        &mut session,
+        start,
+        Err(Failure::Malformed("missing field `thread`".into())),
+    );
+    // The host only sends a result on success: the message was taken, never "not sent".
+    assert_eq!(session.draft(&key), None);
+    let notices = session.take_notices();
+    assert!(notices.iter().all(|notice| notice.kind == NoticeKind::Info));
+    assert!(notices[0].text.contains("accepted"));
+    find(&sent(&mut session), "threads.list");
+}
+
+#[test]
+fn new_conversation_drafts_belong_to_their_project() {
+    let mut session = form_ready("/one");
+    let one = new_thread_key("/one");
+    session.set_draft_text(&one, "For one");
+    session.attach_file(&one, "same.rs");
+    session.begin_new_thread("/two");
+    sent(&mut session);
+    let two = new_thread_key("/two");
+    assert_eq!(session.new_thread_draft_key(), Some(two.clone()));
+    assert_eq!(session.draft(&two), None);
+    session.set_draft_text(&two, "For two");
+    session.attach_file(&two, "same.rs");
+    session.start_thread().unwrap();
+    let (start, params) = find(&sent(&mut session), "threads.start");
+    assert_eq!(params["cwd"], "/two");
+    assert_eq!(params["content"][0]["text"], "For two @same.rs ");
+    assert_eq!(session.draft(&one).unwrap().text, "For one @same.rs ");
+
+    // A start the host cannot confirm goes again to its own project, agent and options, even
+    // after the form moved on.
+    reply(&mut session, start, Err(rpc_error(ErrorCode::DeliveryUnknown)));
+    let (check, _) = find(&sent(&mut session), "threads.start");
+    reply(&mut session, check, Err(rpc_error(ErrorCode::DeliveryUnknown)));
+    session.begin_new_thread("/one");
+    sent(&mut session);
+    assert_eq!(session.start_thread(), Ok(()));
+    let (_, params) = find(&sent(&mut session), "threads.start");
+    assert_eq!(params["cwd"], "/one");
+    session.resend_unknown(&two).unwrap();
+    let (_, params) = find(&sent(&mut session), "threads.start");
+    assert_eq!(params["cwd"], "/two");
+    assert_eq!(params["agentId"], "fake");
+    assert_eq!(params["content"][0]["text"], "For two @same.rs ");
+    assert!(params.get("recoverOnly").is_none());
+}
+
+#[test]
+fn answers_wait_while_the_conversation_reloads() {
+    let mut session = viewing("fake:a", vec![permission("one", 1), permission("two", 2)], 5);
+    let allow = RequestResolution::Selected {
+        option_id: "allow".into(),
+    };
+    // A missed event starts a reload; until it arrives the requests on screen may be settled.
+    event(
+        &mut session,
+        "fake:a",
+        7,
+        ThreadEvent::Usage {
+            usage: ThreadUsage::default(),
+        },
+    );
+    let (reopen, _) = find(&sent(&mut session), "threads.open");
+    assert!(session.thread.as_ref().unwrap().is_syncing());
+    assert_eq!(session.respond("two", allow.clone()), Err(Refusal::Syncing));
+    assert!(sent(&mut session).is_empty());
+    // Meanwhile another device answered "one".
+    let mut answered = permission("one", 1);
+    if let ItemKind::Request(request) = &mut answered.kind {
+        request.resolution = Some(allow.clone());
+    }
+    reply(
+        &mut session,
+        reopen,
+        Ok(Reply::ThreadOpen(Box::new(snapshot(
+            "fake:a",
+            vec![answered, permission("two", 2)],
+            9,
+            false,
+        )))),
+    );
+    assert_eq!(
+        session.respond("one", allow.clone()),
+        Err(Refusal::NotPending)
+    );
+    session.respond("two", allow).unwrap();
+    assert_eq!(
+        find(&sent(&mut session), "threads.respond").1["requestId"],
+        "two"
+    );
+}
+
+#[test]
+fn an_update_to_an_old_item_does_not_skip_unread_history() {
+    let newest: Vec<Item> = (901..=1000)
+        .map(|ordinal| message(&format!("m{ordinal}"), ordinal, ""))
+        .collect();
+    let mut session = ready();
+    sent(&mut session);
+    session.open_thread("fake:a");
+    let (open, _) = find(&sent(&mut session), "threads.open");
+    reply(
+        &mut session,
+        open,
+        Ok(Reply::ThreadOpen(Box::new(snapshot(
+            "fake:a", newest, 40, true,
+        )))),
+    );
+    // Another device answers the request at ordinal 200.
+    let mut old = permission("old", 200);
+    if let ItemKind::Request(request) = &mut old.kind {
+        request.resolution = Some(RequestResolution::Cancelled);
+    }
+    event(
+        &mut session,
+        "fake:a",
+        41,
+        ThreadEvent::ItemUpdated { item: old },
+    );
+    assert_eq!(
+        session.thread.as_ref().unwrap().timeline.as_ref().unwrap().items().len(),
+        100
+    );
+    session.load_older();
+    let (_, params) = find(&sent(&mut session), "threads.items");
+    assert_eq!(params["before"], 901);
+    assert_eq!(params["snapshotSeq"], 40);
+}
+
+#[test]
+fn queued_messages_cancel_one_at_a_time_and_refusals_are_explained() {
+    let mut session = ready();
+    sent(&mut session);
+    session.open_thread("fake:a");
+    let (open, _) = find(&sent(&mut session), "threads.open");
+    let mut running = snapshot("fake:a", Vec::new(), 2, false);
+    running.thread.status = ThreadStatus::Running;
+    running.queue = vec![queued("q1"), queued("q2")];
+    reply(&mut session, open, Ok(Reply::ThreadOpen(Box::new(running))));
+
+    assert_eq!(session.cancel_queued("gone"), Err(Refusal::NotQueued));
+    session.cancel_queued("q1").unwrap();
+    assert_eq!(session.cancel_queued("q1"), Err(Refusal::Busy));
+    let (first, params) = find(&sent(&mut session), "threads.cancelQueued");
+    assert_eq!(
+        params,
+        serde_json::json!({"threadId": "fake:a", "queueId": "q1"})
+    );
+    // A managed thread's entry belongs to the device that queued it.
+    reply(&mut session, first, Err(rpc_error(ErrorCode::Unauthorized)));
+    assert!(
+        session
+            .take_notices()
+            .iter()
+            .any(|notice| notice.text.contains("another device"))
+    );
+    session.cancel_queued("q2").unwrap();
+    let (second, _) = find(&sent(&mut session), "threads.cancelQueued");
+    reply(&mut session, second, Err(rpc_error(ErrorCode::Busy)));
+    assert!(
+        session
+            .take_notices()
+            .iter()
+            .any(|notice| notice.text.contains("being delivered"))
+    );
+    session.cancel_queued("q2").unwrap();
+    let (third, _) = find(&sent(&mut session), "threads.cancelQueued");
+    reply(&mut session, third, Ok(Reply::Empty));
+    event(
+        &mut session,
+        "fake:a",
+        3,
+        ThreadEvent::Queue {
+            messages: vec![queued("q1")],
+        },
+    );
+    let thread = session.thread.as_ref().unwrap();
+    assert_eq!(thread.queue, vec![queued("q1")]);
+    assert!(thread.cancelling.is_empty());
+
+    // Typing does not take Stop away.
+    session.set_draft_text("fake:a", "typed while it runs");
+    session.interrupt().unwrap();
+    find(&sent(&mut session), "threads.interrupt");
+}
+
+#[test]
+fn a_submit_whose_receipt_cannot_be_saved_is_taken_back() {
+    let mut session = viewing("fake:a", Vec::new(), 1);
+    session.set_draft_text("fake:a", "Keep me");
+    let pending = session.pending_requests();
+    let revision = session.drafts_revision();
+    session.send().unwrap();
+    assert!(session.has_new_submits());
+    assert!(session.drafts_revision() > revision);
+    assert_eq!(session.withdraw_new_submits("the disk is full"), 1);
+    assert!(!session.has_new_submits());
+    assert!(
+        sent(&mut session)
+            .iter()
+            .all(|(_, method, _)| method != "threads.send")
+    );
+    assert_eq!(session.pending_requests(), pending);
+    let draft = session.draft("fake:a").unwrap();
+    assert_eq!(
+        (draft.text.as_str(), draft.attempt.is_none()),
+        ("Keep me", true)
+    );
+    assert!(session.take_notices().iter().any(|notice| {
+        notice.kind == NoticeKind::Error && notice.text.contains("the disk is full")
+    }));
+    // Checks of receipts that are already saved are never taken back.
+    session.send().unwrap();
+    let (id, _) = find(&sent(&mut session), "threads.send");
+    reply(&mut session, id, Err(rpc_error(ErrorCode::DeliveryUnknown)));
+    assert!(!session.has_new_submits());
+    assert_eq!(session.withdraw_new_submits("unused"), 0);
+    let (_, params) = find(&sent(&mut session), "threads.send");
+    assert_eq!(params["recoverOnly"], true);
+}
+
+#[test]
+fn a_backlog_past_the_limit_reloads_the_thread_and_keeps_replies() {
+    let mut session = viewing("fake:a", vec![message("m", 1, "Hi")], 5);
+    session.interrupt().unwrap();
+    let (stop, _) = find(&sent(&mut session), "threads.interrupt");
+    let delta = |seq: u64| {
+        NetEvent::Event(Box::new(ServerEvent::Thread {
+            thread_id: "fake:a".into(),
+            seq,
+            event: ThreadEvent::TextDelta {
+                item_id: "m".into(),
+                delta: "x".into(),
+            },
+        }))
+    };
+    // A short batch applies in order.
+    session.on_net_batch(vec![delta(6), delta(7)]);
+    let text = |session: &Session| match &session.thread.as_ref().unwrap().timeline.as_ref().unwrap().items()[0].kind {
+        ItemKind::AgentMessage { text, .. } => text.clone(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(text(&session), "Hixx");
+    let mut events: Vec<NetEvent> = (8..9 + BACKLOG_LIMIT as u64).map(delta).collect();
+    events.insert(
+        10,
+        NetEvent::Reply {
+            id: stop,
+            result: Ok(Reply::Empty),
+        },
+    );
+    session.on_net_batch(events);
+    let thread = session.thread.as_ref().unwrap();
+    assert!(!thread.interrupting, "the reply in the backlog still applies");
+    assert!(thread.is_syncing());
+    assert_eq!(text(&session), "Hixx");
+    find(&sent(&mut session), "threads.open");
+}
+
+#[test]
+fn detaching_takes_out_only_the_mention_attaching_added() {
+    let mut session = viewing("fake:a", Vec::new(), 1);
+    session.set_draft_text("fake:a", "See @typed.rs and");
+    session.attach_file("fake:a", "typed.rs");
+    session.attach_file("fake:a", "new.rs");
+    assert_eq!(
+        session.draft("fake:a").unwrap().text,
+        "See @typed.rs and @new.rs "
+    );
+    session.set_draft_text("fake:a", "See @typed.rs and @new.rs please");
+    session.detach_file("fake:a", "new.rs");
+    session.detach_file("fake:a", "typed.rs");
+    let draft = session.draft("fake:a").unwrap();
+    assert_eq!(draft.text, "See @typed.rs and please");
+    assert!(draft.files.is_empty() && draft.inserted.is_empty());
+    assert_eq!(without_mention("Fix @a.rs", "@a.rs"), "Fix");
+    assert_eq!(without_mention("@a.rs.bak @a.rs x", "@a.rs"), "@a.rs.bak x");
 }

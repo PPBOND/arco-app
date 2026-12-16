@@ -4,8 +4,13 @@
 //! a higher `seq` are applied in order; a gap means some were missed and the caller reopens.
 //! Streaming text is appended in place, so a long reply costs one append per delta instead of a
 //! copy of the history. Older pages are prepended without disturbing the items already shown.
+//!
+//! The loaded items are one contiguous range of the history, from the paging cursor to the newest
+//! item. An event about an item older than that range (another device answering an old request,
+//! for example) is kept aside until the page holding it arrives, so the cursor never jumps over
+//! history the phone has not read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use arco_proto::{InteractionRequest, Item, ItemKind, ThreadEvent};
 
@@ -22,8 +27,15 @@ pub enum Applied {
 
 #[derive(Debug, Clone, Default)]
 pub struct Timeline {
-    items: Vec<Item>,
-    positions: HashMap<String, usize>,
+    items: VecDeque<Item>,
+    /// Item ID to its position plus `base`. Prepending a page lowers `base` instead of
+    /// renumbering every loaded item, so paging to the start costs the size of each page only.
+    positions: HashMap<String, i64>,
+    base: i64,
+    /// The ordinal older pages are read before: the oldest item of the loaded range.
+    cursor: Option<u64>,
+    /// Items older than the loaded range that changed after the snapshot, by ID.
+    detached: HashMap<String, Item>,
     /// The last applied event sequence number.
     seq: u64,
     /// The `seq` of the snapshot whose ordinals older pages are read against.
@@ -38,8 +50,11 @@ impl Timeline {
         items.sort_by_key(|item| item.ordinal);
         items.dedup_by(|later, earlier| later.id == earlier.id);
         let mut timeline = Self {
-            items,
+            cursor: items.first().map(|item| item.ordinal),
+            items: items.into(),
             positions: HashMap::new(),
+            base: 0,
+            detached: HashMap::new(),
             seq,
             snapshot_seq: seq,
             has_more,
@@ -49,14 +64,12 @@ impl Timeline {
         timeline
     }
 
-    pub fn items(&self) -> &[Item] {
+    pub fn items(&self) -> &VecDeque<Item> {
         &self.items
     }
 
     pub fn item(&self, id: &str) -> Option<&Item> {
-        self.positions
-            .get(id)
-            .map(|&position| &self.items[position])
+        self.index_of(id).map(|index| &self.items[index])
     }
 
     pub fn seq(&self) -> u64 {
@@ -75,9 +88,9 @@ impl Timeline {
         self.revision
     }
 
-    /// The ordinal to read older history before.
-    pub fn oldest_ordinal(&self) -> Option<u64> {
-        self.items.first().map(|item| item.ordinal)
+    /// The ordinal to read older history before. Updates to older items never move it.
+    pub fn older_cursor(&self) -> Option<u64> {
+        self.cursor
     }
 
     /// Requests the agent is still waiting on, oldest first.
@@ -127,36 +140,59 @@ impl Timeline {
         Applied::Changed
     }
 
-    /// Replaces an item with the same ID or inserts it by ordinal.
+    fn index_of(&self, id: &str) -> Option<usize> {
+        self.positions
+            .get(id)
+            .map(|&position| (position - self.base) as usize)
+    }
+
+    /// An ordinal before the loaded range while older pages remain unread.
+    fn is_unloaded(&self, ordinal: u64) -> bool {
+        self.has_more && self.cursor.is_some_and(|cursor| ordinal < cursor)
+    }
+
+    /// Replaces an item with the same ID or inserts it by ordinal. Items older than the loaded
+    /// range wait in `detached` for their page.
     fn upsert(&mut self, item: Item) {
-        if let Some(&position) = self.positions.get(&item.id) {
-            if self.items[position].ordinal == item.ordinal {
-                self.items[position] = item;
+        if let Some(index) = self.index_of(&item.id) {
+            if self.items[index].ordinal == item.ordinal {
+                self.items[index] = item;
                 return;
             }
-            self.items.remove(position);
+            self.items.remove(index);
             self.reindex();
         }
-        let position = self
+        if self.detached.contains_key(&item.id) || self.is_unloaded(item.ordinal) {
+            self.detached.insert(item.id.clone(), item);
+            return;
+        }
+        let index = self
             .items
             .partition_point(|known| known.ordinal <= item.ordinal);
-        let appended = position == self.items.len();
-        self.items.insert(position, item);
-        if appended {
-            let item = &self.items[position];
-            self.positions.insert(item.id.clone(), position);
+        if index == self.items.len() {
+            self.positions
+                .insert(item.id.clone(), self.base + index as i64);
+            self.items.push_back(item);
         } else {
+            self.items.insert(index, item);
             self.reindex();
+        }
+        if self.cursor.is_none_or(|cursor| self.items[0].ordinal < cursor) {
+            self.cursor = Some(self.items[0].ordinal);
         }
     }
 
     /// Appends streamed text where `docs/API.md` puts it: the text of an agent message or
     /// reasoning item, or the output of a tool call.
     fn append_text(&mut self, item_id: &str, delta: &str) {
-        let Some(&position) = self.positions.get(item_id) else {
-            return;
+        let item = match self.index_of(item_id) {
+            Some(index) => &mut self.items[index],
+            None => match self.detached.get_mut(item_id) {
+                Some(item) => item,
+                None => return,
+            },
         };
-        match &mut self.items[position].kind {
+        match &mut item.kind {
             ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => {
                 text.push_str(delta);
             }
@@ -167,34 +203,53 @@ impl Timeline {
         }
     }
 
-    /// Adds an older page in front. Items already present are skipped. Returns how many were
-    /// added, so a list can keep its viewport anchored on the item it showed.
+    /// Adds an older page in front. Items already present are skipped; an item that changed
+    /// since the snapshot comes in its newer form. Returns how many were added, so a list can keep
+    /// its viewport anchored on the item it showed.
     pub fn prepend(&mut self, page: Vec<Item>, has_more: bool) -> usize {
-        let oldest = self.oldest_ordinal().unwrap_or(u64::MAX);
-        let mut older: Vec<Item> = page
-            .into_iter()
-            .filter(|item| item.ordinal < oldest && !self.positions.contains_key(&item.id))
-            .collect();
+        let cursor = self.cursor.unwrap_or(u64::MAX);
+        let mut older = Vec::with_capacity(page.len());
+        for item in page {
+            if item.ordinal < cursor && !self.positions.contains_key(&item.id) {
+                older.push(self.detached.remove(&item.id).unwrap_or(item));
+            }
+        }
         older.sort_by_key(|item| item.ordinal);
         older.dedup_by(|later, earlier| later.id == earlier.id);
-        let added = older.len();
         self.has_more = has_more;
-        if added > 0 {
-            older.append(&mut self.items);
-            self.items = older;
-            self.reindex();
+        // Changed items the page did not repeat still belong to the range it opened.
+        let reach = older.first().map(|item| item.ordinal);
+        let joined: Vec<String> = self
+            .detached
+            .values()
+            .filter(|item| !has_more || reach.is_some_and(|reach| item.ordinal >= reach))
+            .map(|item| item.id.clone())
+            .collect();
+        if !joined.is_empty() {
+            older.extend(joined.iter().filter_map(|id| self.detached.remove(id)));
+            older.sort_by_key(|item| item.ordinal);
+        }
+        let added = older.len();
+        if let Some(first) = older.first() {
+            self.cursor = Some(first.ordinal.min(cursor));
+        }
+        for item in older.into_iter().rev() {
+            self.base -= 1;
+            self.positions.insert(item.id.clone(), self.base);
+            self.items.push_front(item);
         }
         self.revision += 1;
         added
     }
 
     fn reindex(&mut self) {
+        self.base = 0;
         self.positions.clear();
         self.positions.extend(
             self.items
                 .iter()
                 .enumerate()
-                .map(|(position, item)| (item.id.clone(), position)),
+                .map(|(position, item)| (item.id.clone(), position as i64)),
         );
     }
 }
@@ -225,6 +280,14 @@ pub(crate) mod tests {
             ItemKind::AgentMessage { text, .. } => text.clone(),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    fn ids(timeline: &Timeline) -> Vec<&str> {
+        timeline
+            .items()
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect()
     }
 
     #[test]
@@ -347,12 +410,7 @@ pub(crate) mod tests {
                 item: message("d", 40, ""),
             },
         );
-        let ids: Vec<_> = timeline
-            .items()
-            .iter()
-            .map(|item| item.id.as_str())
-            .collect();
-        assert_eq!(ids, ["a", "b", "c", "d"]);
+        assert_eq!(ids(&timeline), ["a", "b", "c", "d"]);
         assert_eq!(text_of(&timeline, "d"), "");
         assert_eq!(timeline.item("b").unwrap().ordinal, 20);
     }
@@ -371,15 +429,71 @@ pub(crate) mod tests {
         );
         assert_eq!(added, 2);
         assert!(!timeline.has_more());
-        assert_eq!(timeline.oldest_ordinal(), Some(1));
+        assert_eq!(timeline.older_cursor(), Some(1));
         assert_eq!(timeline.snapshot_seq(), 9);
-        let ids: Vec<_> = timeline
-            .items()
-            .iter()
-            .map(|item| item.id.as_str())
-            .collect();
-        assert_eq!(ids, ["a", "b", "c", "d"]);
+        assert_eq!(ids(&timeline), ["a", "b", "c", "d"]);
         assert_eq!(text_of(&timeline, "c"), "");
+        // Positions stay right after the front grew.
+        assert_eq!(timeline.item("a").unwrap().ordinal, 1);
+        assert_eq!(timeline.item("d").unwrap().ordinal, 4);
+    }
+
+    /// The newest page is loaded (ordinals 901-1000) when another device answers the request at
+    /// ordinal 200. The update waits for its page; paging still walks back from 901 and reads every
+    /// ordinal exactly once.
+    #[test]
+    fn updates_to_unloaded_items_never_move_the_paging_cursor() {
+        let page = |from: u64, to: u64| -> Vec<Item> {
+            (from..=to)
+                .map(|ordinal| message(&format!("m{ordinal}"), ordinal, "old"))
+                .collect()
+        };
+        let mut timeline = Timeline::from_snapshot(page(901, 1000), 50, true);
+        timeline.apply(
+            51,
+            &ThreadEvent::ItemUpdated {
+                item: message("m200", 200, "answered elsewhere"),
+            },
+        );
+        timeline.apply(
+            52,
+            &ThreadEvent::TextDelta {
+                item_id: "m200".into(),
+                delta: "!".into(),
+            },
+        );
+        assert_eq!(timeline.items().len(), 100);
+        assert_eq!(timeline.older_cursor(), Some(901));
+        assert!(timeline.item("m200").is_none());
+
+        let mut requested = Vec::new();
+        while timeline.has_more() {
+            let before = timeline.older_cursor().unwrap();
+            requested.push(before);
+            let from = before.saturating_sub(100).max(1);
+            timeline.prepend(page(from, before - 1), from > 1);
+        }
+        assert_eq!(requested, [901, 801, 701, 601, 501, 401, 301, 201, 101]);
+        let ordinals: Vec<u64> = timeline.items().iter().map(|item| item.ordinal).collect();
+        assert_eq!(ordinals, (1..=1000).collect::<Vec<_>>());
+        assert_eq!(text_of(&timeline, "m200"), "answered elsewhere!");
+        assert_eq!(text_of(&timeline, "m199"), "old");
+    }
+
+    #[test]
+    fn a_detached_update_joins_even_when_its_page_skips_it() {
+        let mut timeline =
+            Timeline::from_snapshot(vec![message("c", 30, ""), message("d", 40, "")], 5, true);
+        timeline.apply(
+            6,
+            &ThreadEvent::ItemUpdated {
+                item: message("b", 20, "changed"),
+            },
+        );
+        // The host's page leaves the changed item out; it still lands in order.
+        timeline.prepend(vec![message("a", 10, "")], false);
+        assert_eq!(ids(&timeline), ["a", "b", "c", "d"]);
+        assert_eq!(text_of(&timeline, "b"), "changed");
     }
 
     #[test]

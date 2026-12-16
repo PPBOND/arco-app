@@ -8,6 +8,7 @@
 //! actions, then forwards the requests it queues to the connection thread in [`net`]. Tests drive
 //! the same state machine with recorded frames or a real Arco core.
 
+pub mod drafts;
 pub mod hosts;
 pub mod http;
 pub mod net;

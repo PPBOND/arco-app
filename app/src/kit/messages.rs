@@ -4,8 +4,10 @@
 // Adapted from Moly Kit v0.2.4 `widgets/messages.rs`. Changes for Arco: rows come from the open
 // Arco timeline (read in place through `Scope`, never copied); the filler and end-of-chat marker
 // trick is replaced by PortalList's `auto_tail`; older pages load at the top with the viewport
-// kept on the same item; line actions become Arco app actions. The jump-to-bottom button and the
-// code copy handling are kept.
+// kept on the same item; line actions become Arco app actions bound to the item each row showed
+// when it was drawn. The jump-to-bottom button and the code copy handling are kept.
+
+use std::collections::HashMap;
 
 use arco_mobile_core::{
     proto::{InteractionRequest, ItemKind, RequestBody, RequestResolution, ThreadStatus},
@@ -17,8 +19,20 @@ use makepad_widgets::*;
 use crate::{
     kit::{chat_line::ChatLineAction, message_loading::MessageLoadingWidgetRefExt},
     render,
-    state::{AppAction, AppState},
+    state::{AppAction, AppState, Picker},
 };
+
+/// Choice buttons a request line has room for. With more choices the last one opens them all.
+const REQUEST_BUTTONS: usize = 4;
+
+/// What one row showed when it was last drawn. A tap acts on that, never on whatever sits at the
+/// same position after an older page or a new snapshot moved the rows.
+#[derive(Debug, Clone)]
+struct DrawnRow {
+    item_id: String,
+    /// The action of each choice button of a pending request, in button order.
+    choices: Vec<AppAction>,
+}
 
 live_design! {
     use link::theme::*;
@@ -115,6 +129,14 @@ pub struct Messages {
     /// Jump to the newest line on the next draw and keep following it.
     #[rust]
     follow: bool,
+
+    /// Rows of the last draw, by list index.
+    #[rust]
+    drawn: HashMap<usize, DrawnRow>,
+
+    /// The host and thread the last draw showed.
+    #[rust]
+    drawn_for: Option<(String, String)>,
 }
 
 impl Widget for Messages {
@@ -190,19 +212,25 @@ impl Messages {
     }
 
     fn draw_list(&mut self, cx: &mut Cx2d, list_ref: PortalListRef, state: &AppState) {
-        let Some(thread) = state.session().and_then(|session| session.thread.as_ref()) else {
+        self.drawn.clear();
+        self.drawn_for = None;
+        let Some(active) = state.active.as_ref() else {
+            return;
+        };
+        let Some(thread) = active.session.thread.as_ref() else {
             return;
         };
         let Some(timeline) = thread.timeline.as_ref() else {
             return;
         };
+        self.drawn_for = Some((active.record.id.clone(), thread.id.clone()));
         let items = timeline.items();
         let top_rows = usize::from(timeline.has_more());
         let working = thread
             .summary
             .as_ref()
             .is_some_and(|summary| summary.status == ThreadStatus::Running);
-        let streaming = items.last().is_some_and(|item| {
+        let streaming = items.back().is_some_and(|item| {
             matches!(
                 &item.kind,
                 ItemKind::AgentMessage {
@@ -270,6 +298,7 @@ impl Messages {
                 continue;
             };
             let expanded = state.expanded.contains(&item.id);
+            let mut choices = Vec::new();
             let row = match &item.kind {
                 ItemKind::UserMessage { content } => {
                     let row = list.item(cx, index, live_id!(UserLine));
@@ -330,7 +359,7 @@ impl Messages {
                 }
                 ItemKind::Request(request) => {
                     let row = list.item(cx, index, live_id!(RequestLine));
-                    self.fill_request(cx, &row, thread, request);
+                    choices = self.fill_request(cx, &row, thread, request);
                     row
                 }
                 ItemKind::Notice { level, text, .. } => {
@@ -356,19 +385,27 @@ impl Messages {
                     row
                 }
             };
+            self.drawn.insert(
+                index,
+                DrawnRow {
+                    item_id: item.id.clone(),
+                    choices,
+                },
+            );
             row.draw_all(cx, &mut Scope::empty());
         }
         // Like Moly Kit's end-of-chat marker: the last row was laid out, so the end is in view.
         self.at_end = last_drawn || count == 0;
     }
 
+    /// Fills a request line and returns what each of its choice buttons does.
     fn fill_request(
         &self,
         cx: &mut Cx2d,
         row: &WidgetRef,
         thread: &OpenThread,
         request: &InteractionRequest,
-    ) {
+    ) -> Vec<AppAction> {
         row.label(ids!(title)).set_text(cx, &request.title);
         let detail = request.detail.as_deref().unwrap_or_default();
         row.view(ids!(detail)).set_visible(cx, !detail.is_empty());
@@ -378,14 +415,20 @@ impl Messages {
         );
         let pending = request.resolution.is_none();
         let busy = thread.responding.contains(&request.request_id);
-        let options = render::permission_options(request);
+        // While a reload is on its way the request may already be settled elsewhere.
+        let frozen = busy || thread.is_syncing();
+        let buttons = if pending {
+            request_buttons(request)
+        } else {
+            Vec::new()
+        };
         for (position, id) in [ids!(opt0), ids!(opt1), ids!(opt2), ids!(opt3)]
             .iter()
             .enumerate()
         {
             let button = row.button(*id);
-            match options.get(position).filter(|_| pending) {
-                Some((label, reject)) => {
+            match buttons.get(position) {
+                Some((label, reject, _)) => {
                     button.set_visible(cx, true);
                     button.set_text(cx, label);
                     let base = if *reject {
@@ -393,22 +436,24 @@ impl Messages {
                     } else {
                         rgb(0x3451D1)
                     };
-                    let enabled = if busy { 0.0 } else { 1.0 };
+                    let enabled = if frozen { 0.0 } else { 1.0 };
                     button.apply_over(cx, live! { draw_bg: { base: (base), enabled: (enabled) } });
-                    button.set_enabled(cx, !busy);
+                    button.set_enabled(cx, !frozen);
                 }
                 None => button.set_visible(cx, false),
             }
         }
         let questions = matches!(request.body, RequestBody::Questions { .. });
-        row.button(ids!(answer))
-            .set_visible(cx, pending && questions);
-        row.button(ids!(dismiss))
-            .set_visible(cx, pending && questions);
+        for id in [ids!(answer), ids!(dismiss)] {
+            let button = row.button(id);
+            button.set_visible(cx, pending && questions);
+            button.set_enabled(cx, !frozen);
+        }
         row.view(ids!(actions)).set_visible(cx, pending);
         let status = match render::resolution_label(request) {
             Some(label) => label,
             None if busy => "Sending your answer…".to_owned(),
+            None if thread.is_syncing() => "Updating the conversation…".to_owned(),
             None => String::new(),
         };
         row.label(ids!(status)).set_text(cx, &status);
@@ -418,34 +463,24 @@ impl Messages {
             "Request"
         };
         row.label(ids!(name)).set_text(cx, name);
+        buttons.into_iter().map(|(_, _, action)| action).collect()
     }
 
-    /// Turns a line action into an app action for the item behind `index`.
+    /// Turns a line action into an app action for the item the row showed when it was drawn.
+    /// Nothing happens if the screen moved to another host or thread since.
     fn intent(&self, state: &AppState, index: usize, line: ChatLineAction) -> Option<AppAction> {
-        let thread = state.session()?.thread.as_ref()?;
-        let item = thread
-            .timeline
-            .as_ref()?
-            .items()
-            .get(index.checked_sub(self.top_rows)?)?;
+        let active = state.active.as_ref()?;
+        let thread = active.session.thread.as_ref()?;
+        let (host_id, thread_id) = self.drawn_for.as_ref()?;
+        if *host_id != active.record.id || *thread_id != thread.id {
+            return None;
+        }
+        let drawn = self.drawn.get(&index)?;
+        let item = thread.timeline.as_ref()?.item(&drawn.item_id)?;
         match line {
             ChatLineAction::Copy => render::copy_text(item).map(AppAction::CopyText),
             ChatLineAction::Toggle => Some(AppAction::ToggleItem(item.id.clone())),
-            ChatLineAction::Option(position) => {
-                let ItemKind::Request(request) = &item.kind else {
-                    return None;
-                };
-                let RequestBody::Permission { options } = &request.body else {
-                    return None;
-                };
-                let option = options.get(position)?;
-                Some(AppAction::Respond {
-                    request_id: request.request_id.clone(),
-                    resolution: RequestResolution::Selected {
-                        option_id: option.id.clone(),
-                    },
-                })
-            }
+            ChatLineAction::Option(position) => drawn.choices.get(position).cloned(),
             ChatLineAction::Answer => match &item.kind {
                 ItemKind::Request(request) => {
                     Some(AppAction::OpenQuestions(request.request_id.clone()))
@@ -462,6 +497,44 @@ impl Messages {
             ChatLineAction::None => None,
         }
     }
+}
+
+/// The choice buttons of a pending permission request: label, whether it declines, and its
+/// action, bound to this request and option ID. Past the buttons' room the last one opens every
+/// choice in a sheet.
+fn request_buttons(request: &InteractionRequest) -> Vec<(String, bool, AppAction)> {
+    let RequestBody::Permission { options } = &request.body else {
+        return Vec::new();
+    };
+    let labels = render::permission_options(request);
+    let direct = if options.len() > REQUEST_BUTTONS {
+        REQUEST_BUTTONS - 1
+    } else {
+        options.len()
+    };
+    let mut buttons: Vec<(String, bool, AppAction)> = options[..direct]
+        .iter()
+        .zip(labels)
+        .map(|(option, (label, reject))| {
+            let action = AppAction::Respond {
+                request_id: request.request_id.clone(),
+                resolution: RequestResolution::Selected {
+                    option_id: option.id.clone(),
+                },
+            };
+            (label, reject, action)
+        })
+        .collect();
+    if direct < options.len() {
+        buttons.push((
+            format!("All choices ({})", options.len()),
+            false,
+            AppAction::OpenPicker(Picker::Request {
+                request_id: request.request_id.clone(),
+            }),
+        ));
+    }
+    buttons
 }
 
 /// `0xRRGGBB` as an opaque color, like Moly Kit's `hex_rgb_color`.
@@ -484,5 +557,49 @@ impl MessagesRef {
         if let Some(mut inner) = self.borrow_mut() {
             inner.anchor_prepended(added);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arco_mobile_core::proto::{PermissionOption, PermissionOptionKind};
+
+    fn request(choices: usize) -> InteractionRequest {
+        InteractionRequest {
+            request_id: "req".into(),
+            call_id: None,
+            title: "Run?".into(),
+            detail: None,
+            body: RequestBody::Permission {
+                options: (0..choices)
+                    .map(|index| PermissionOption {
+                        id: format!("o{index}"),
+                        label: format!("Choice {index}"),
+                        kind: if index == choices - 1 {
+                            PermissionOptionKind::RejectOnce
+                        } else {
+                            PermissionOptionKind::AllowOnce
+                        },
+                    })
+                    .collect(),
+            },
+            resolution: None,
+        }
+    }
+
+    #[test]
+    fn request_buttons_carry_their_request_and_reach_every_choice() {
+        let two = request_buttons(&request(2));
+        assert_eq!(two.len(), 2);
+        assert!(matches!(&two[1].2, AppAction::Respond { request_id, resolution: RequestResolution::Selected { option_id } }
+            if request_id == "req" && option_id == "o1"));
+        assert!(two[1].1, "the last choice declines");
+        // Five choices: three buttons and one that opens all five, so the fifth (here the
+        // rejection) is never out of reach.
+        let five = request_buttons(&request(5));
+        assert_eq!(five.len(), REQUEST_BUTTONS);
+        assert_eq!(five[3].0, "All choices (5)");
+        assert!(matches!(&five[3].2, AppAction::OpenPicker(Picker::Request { request_id }) if request_id == "req"));
     }
 }

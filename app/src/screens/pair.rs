@@ -72,26 +72,20 @@ impl Widget for PairScreen {
         if let Some(state) = scope.data.get_mut::<AppState>() {
             let form = &mut state.pair;
             if let Some(text) = self.text_input(ids!(link)).changed(actions) {
-                form.link = text;
-                // A scanned or pasted link fills in its code.
-                if let Ok(link) = pairing::parse_link(&form.link)
-                    && let Some(code) = link.code
-                {
-                    form.code = code;
-                }
-                form.error = None;
+                // A pasted link fills in its code; another address drops a code it filled.
+                form.set_link(text);
                 state.revision += 1;
             }
             let form = &mut state.pair;
             if let Some(text) = self.text_input(ids!(code)).changed(actions) {
-                form.code = text;
-                form.error = None;
+                form.set_code(text);
             }
             if let Some(text) = self.text_input(ids!(device_name)).changed(actions) {
                 form.device_name = text;
             }
             if let Some(allowed) = self.check_box(ids!(allow_insecure)).changed(actions) {
-                form.allow_insecure = allowed;
+                // The confirmation covers the address in the field now, and only that one.
+                form.set_trusted(allowed);
                 state.revision += 1;
             }
             // The destination line and the Pair button depend on what was typed.
@@ -108,23 +102,23 @@ impl Widget for PairScreen {
             self.set_field(cx, ids!(link), &form.link);
             self.set_field(cx, ids!(code), &form.code);
             self.set_field(cx, ids!(device_name), &form.device_name);
-            let (destination, insecure) = match pairing::parse_link(&form.link) {
+            let (destination, insecure, trusted) = match pairing::parse_link(&form.link) {
                 Ok(link) => (
                     format!("The code is sent only to {}.", link.origin),
                     link.origin.is_insecure(),
+                    form.trusts(&link.origin),
                 ),
-                Err(error) if !form.link.trim().is_empty() => (error.to_string(), false),
-                Err(_) => (String::new(), false),
+                Err(error) if !form.link.trim().is_empty() => (error.to_string(), false, false),
+                Err(_) => (String::new(), false, false),
             };
             self.label(ids!(destination)).set_text(cx, &destination);
             self.view(ids!(insecure)).set_visible(cx, insecure);
-            self.check_box(ids!(allow_insecure))
-                .set_active(cx, form.allow_insecure);
+            self.check_box(ids!(allow_insecure)).set_active(cx, trusted);
             self.label(ids!(error))
                 .set_text(cx, form.error.as_deref().unwrap_or_default());
             self.label(ids!(busy))
                 .set_text(cx, if form.busy { "Pairing…" } else { "" });
-            let ready = !form.busy && (!insecure || form.allow_insecure);
+            let ready = !form.busy && (!insecure || trusted);
             style::set_enabled(cx, &self.button(ids!(submit)), ready);
         }
         self.view.draw_walk(cx, scope, walk)

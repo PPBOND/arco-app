@@ -29,6 +29,7 @@ dependencies = [
  "arco-mobile-core",
  "futures-util",
  "jni",
+ "makepad-android-state",
  "makepad-code-editor",
  "makepad-widgets",
  "security-framework",

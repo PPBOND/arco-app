@@ -133,11 +133,19 @@ impl HostBook {
         self.write()
     }
 
-    /// Forgets a host and its credential.
+    /// Forgets a host and its credential. The credential goes first; if either step fails the
+    /// host stays listed, so removing it again retries the rest.
     pub fn remove(&mut self, id: &str, secrets: &dyn SecretStore) -> io::Result<()> {
         secrets.delete(id)?;
-        self.hosts.retain(|host| host.id != id);
-        self.write()
+        let Some(position) = self.hosts.iter().position(|host| host.id == id) else {
+            return Ok(());
+        };
+        let record = self.hosts.remove(position);
+        if let Err(error) = self.write() {
+            self.hosts.insert(position, record);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn write(&self) -> io::Result<()> {
@@ -210,5 +218,54 @@ mod tests {
         let reopened = HostBook::open(dir.path()).unwrap();
         assert_eq!(reopened.hosts().len(), 1);
         assert_eq!(reopened.get("two").unwrap().last_connected_at, Some(5));
+    }
+
+    /// A secret store that refuses to delete one key, like a Keystore entry that cannot be removed.
+    struct StuckSecrets {
+        inner: MemorySecrets,
+        stuck: &'static str,
+    }
+
+    impl SecretStore for StuckSecrets {
+        fn load(&self, key: &str) -> io::Result<Option<String>> {
+            self.inner.load(key)
+        }
+
+        fn save(&self, key: &str, secret: &str) -> io::Result<()> {
+            self.inner.save(key, secret)
+        }
+
+        fn delete(&self, key: &str) -> io::Result<()> {
+            if key == self.stuck {
+                return Err(io::Error::other("refused"));
+            }
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn a_failed_removal_keeps_the_host_listed_and_other_credentials_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = StuckSecrets {
+            inner: MemorySecrets::default(),
+            stuck: "one",
+        };
+        let mut book = HostBook::open(dir.path()).unwrap();
+        book.add(record("one", "https://one.example.test"), "secret-one", &secrets)
+            .unwrap();
+        book.add(record("two", "https://two.example.test"), "secret-two", &secrets)
+            .unwrap();
+        assert!(book.remove("one", &secrets).is_err());
+        // Still listed, in memory and on disk, so removing it again retries.
+        assert!(book.get("one").is_some());
+        assert!(HostBook::open(dir.path()).unwrap().get("one").is_some());
+        assert_eq!(secrets.load("two").unwrap().as_deref(), Some("secret-two"));
+
+        // A record that cannot be written back stays listed too.
+        let mut locked = HostBook::open(dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("hosts.json.tmp")).unwrap();
+        assert!(locked.remove("two", &secrets).is_err());
+        assert!(locked.get("two").is_some());
+        assert_eq!(secrets.load("one").unwrap().as_deref(), Some("secret-one"));
     }
 }

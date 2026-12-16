@@ -611,7 +611,7 @@ async fn handshake(
     .map_err(|_| failed("The host did not answer app.hello in time.".into()))??;
     match reply {
         Ok(raw) => match rpc::decode(ReplyKind::Hello, raw.as_deref()) {
-            Ok(Reply::Hello(info)) => Ok((socket, info)),
+            Ok(Reply::Hello(info)) => check_hello(info).map(|info| (socket, info)).map_err(failed),
             Ok(_) => unreachable!("Hello decodes to Reply::Hello"),
             Err(error) => Err(failed(error.to_string())),
         },
@@ -620,9 +620,115 @@ async fn handshake(
     }
 }
 
+/// Checks every `app.hello` answer, not only the first pairing: the host must see this phone as
+/// a paired remote device speaking this protocol. Otherwise the connection never reports
+/// [`NetEvent::Ready`] and no request is sent on it.
+pub fn check_hello(info: AppInfo) -> Result<AppInfo, String> {
+    if info.protocol_version != PROTOCOL_VERSION {
+        return Err(format!(
+            "The host speaks protocol version {}, this app version {PROTOCOL_VERSION}. Update the older one.",
+            info.protocol_version
+        ));
+    }
+    if !info.remote_client {
+        return Err(
+            "The host did not treat this connection as a paired device, so nothing was sent."
+                .to_owned(),
+        );
+    }
+    Ok(info)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn hello(protocol_version: u32, remote_client: bool) -> Value {
+        json!({
+            "version": "1.1.3",
+            "protocolVersion": protocol_version,
+            "platform": "windows",
+            "hostname": "desk",
+            "homeDir": "C:/Users/me",
+            "dataDir": "C:/Users/me/.arco",
+            "remoteClient": remote_client,
+        })
+    }
+
+    /// A WebSocket host on loopback that answers every request with `result`.
+    fn fake_host(result: Value) -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let runtime = super::runtime().unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                while let Ok((stream, _)) = listener.accept().await {
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                        continue;
+                    };
+                    while let Some(Ok(Message::Text(text))) = socket.next().await {
+                        let request: Value = serde_json::from_str(text.as_str()).unwrap();
+                        let reply = json!({"id": request["id"], "result": result});
+                        if socket
+                            .send(Message::Text(reply.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        });
+        address
+    }
+
+    /// Connects to a fake host and returns the first `Ready` or `Offline` reason.
+    fn first_outcome(result: Value) -> Result<AppInfo, String> {
+        let address = fake_host(result);
+        let origin = HostOrigin::parse(&format!("http://127.0.0.1:{}", address.port())).unwrap();
+        let (sender, events) = std::sync::mpsc::channel();
+        let connection = Connection::start(
+            Endpoint::new(origin),
+            format!("{}.{}", "a".repeat(32), "b".repeat(64)),
+            "test".into(),
+            move |event| {
+                let _ = sender.send(event);
+            },
+        )
+        .unwrap();
+        let outcome = loop {
+            match events.recv_timeout(Duration::from_secs(20)).unwrap() {
+                NetEvent::Ready { info } => break Ok(info),
+                NetEvent::Offline { reason, .. } => break Err(reason),
+                _ => {}
+            }
+        };
+        connection.shutdown();
+        outcome
+    }
+
+    #[test]
+    fn hello_answers_must_name_a_remote_client_of_this_protocol() {
+        assert!(check_hello(serde_json::from_value(hello(PROTOCOL_VERSION, true)).unwrap()).is_ok());
+        let local = check_hello(serde_json::from_value(hello(PROTOCOL_VERSION, false)).unwrap());
+        assert!(local.unwrap_err().contains("paired device"));
+        let newer = check_hello(serde_json::from_value(hello(PROTOCOL_VERSION + 1, true)).unwrap());
+        assert!(newer.unwrap_err().contains("protocol version"));
+    }
+
+    #[test]
+    fn a_reconnect_stops_before_ready_when_the_host_answers_as_local_or_newer() {
+        let info = first_outcome(hello(PROTOCOL_VERSION, true)).unwrap();
+        assert!(info.remote_client);
+        let local = first_outcome(hello(PROTOCOL_VERSION, false)).unwrap_err();
+        assert!(local.contains("paired device"), "{local}");
+        let newer = first_outcome(hello(PROTOCOL_VERSION + 1, true)).unwrap_err();
+        assert!(newer.contains("protocol version"), "{newer}");
+    }
 
     #[test]
     fn backoff_grows_to_ten_seconds_with_jitter() {

@@ -23,12 +23,15 @@ Moly Kit (https://github.com/moly-ai/moly-ai)
 Makepad (https://github.com/makepad/makepad, fork https://github.com/wyeworks/makepad)
   Revision 1aa19396cc42763865deecbe8b5de2b5ddabc67a, used as a Cargo dependency.
   Licensed under the MIT License or the Apache License, Version 2.0.
-  Makepad bundles fonts with their own licenses, including LXGW WenKai and Noto Color Emoji
-  (SIL Open Font License 1.1). Their license texts are in the Makepad repository.
+  Makepad bundles fonts with their own licenses: IBM Plex Sans, Noto Sans, Noto Color Emoji,
+  LXGW WenKai and Font Awesome Free under the SIL Open Font License 1.1 (LICENSES/OFL-1.1.txt),
+  and Liberation Mono 1.04 under the GNU General Public License v2 with Red Hat's Liberation
+  font exceptions (LICENSES/GPL-2.0.txt).
 
-Other Rust dependencies are listed in Cargo.lock and keep their own licenses, among them
-rustls (Apache-2.0 OR ISC OR MIT), rustls-webpki (ISC), ring (Apache-2.0 AND ISC), webpki-roots
-(CDLA-Permissive-2.0), tokio and tokio-tungstenite (MIT) and tungstenite (MIT OR Apache-2.0).
-A distributed app must ship their notices; generate the list from Cargo.lock when packaging.
+Every other package the app links keeps its own license. notices.py writes
+THIRD_PARTY_NOTICES.txt for one build target from `cargo metadata`: each linked package with its
+version, license expression and license files, and each bundled font with the copyright and
+license it states. The Android and iOS packages carry that file next to this NOTICE, the
+repository LICENSE and LICENSES/.
 
 The Arco logo in app/resources/arco.png is Arco's own mark (apps/web/public/favicon.png).

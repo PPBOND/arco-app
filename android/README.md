@@ -1,89 +1,110 @@
 # Android build and validation
 
-Arco Mobile uses the shared Rust app and Makepad activity. The package is `dev.arco.mobile`,
-the minimum Android version is 11 (API 30), and the target is API 33. The pinned Makepad
-activity uses API 30 window insets for the keyboard. The manifest allows Internet access
-and disables debugging and backups. Arco's Rust transport separately checks and confirms
-private LAN HTTP connections.
+Arco Mobile uses the shared Rust app and the Makepad activity. The package is `dev.arco.mobile`,
+the minimum Android version is 11 (API 30) and the target is API 33. The pinned Makepad activity
+uses API 30 window insets for the keyboard. The manifest asks for Internet access only, disables
+debugging and backups and uses Arco's launcher icons. Arco's Rust transport separately checks and
+confirms private LAN HTTP connections.
 
-## Build on the selected NAS
+The APK carries `arm64-v8a` only, like Moly's. The pinned Makepad does not compile for
+`x86_64-linux-android`: `platform/src/os/linux/openxr_sys.rs` assumes `c_char` is `u8`.
 
-Follow the local `remote-vm` skill to check NAS occupancy and recheck the selected host
-before building. Run these commands on that Linux host from an isolated checkout of the
-Arco revision being tested. Use a path without spaces for the checkout and isolated tools.
+## Build
+
+Run the build on the selected NAS (see the local `remote-vm` skill) or, when no NAS is reachable,
+on a Windows machine in an isolated directory. Use a path without spaces for the checkout and
+tools. Everything below stays inside one work directory: an isolated `RUSTUP_HOME`, the Makepad
+checkout and the SDK. Cargo's download cache may be shared.
 
 ```sh
-set -eu
-export ARCO_ANDROID_WORK="$(mktemp -d /data/arco-mobile-android.XXXXXXXX)"
-export CARGO_HOME="$ARCO_ANDROID_WORK/cargo"
-export RUSTUP_HOME="$ARCO_ANDROID_WORK/rustup"
-export CARGO_BUILD_JOBS=16
-export MAKEPAD_ANDROID_RUST_TOOLCHAIN=nightly-2026-12-14
-export MAKEPAD_ANDROID_UNSIGNED_MANIFEST="$PWD/apps/arco-mobile/android/AndroidManifest.xml"
-unset CARGO_TARGET_DIR
+# 1. Rust 1.100.1 with the Android target, in an isolated rustup home
+export RUSTUP_HOME="$WORK/rustup"
+rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android
 
-makepad_rev=1aa19396cc42763865deecbe8b5de2b5ddabc67a
-makepad_src="$ARCO_ANDROID_WORK/makepad"
-sdk="$ARCO_ANDROID_WORK/sdk"
-packager="$ARCO_ANDROID_WORK/tools/bin/cargo-makepad"
-git clone --no-checkout https://github.com/wyeworks/makepad "$makepad_src"
-git -C "$makepad_src" checkout --detach "$makepad_rev"
-git -C "$makepad_src" apply --check --unidiff-zero "$PWD/apps/arco-mobile/android/cargo-makepad.patch"
-git -C "$makepad_src" apply --unidiff-zero "$PWD/apps/arco-mobile/android/cargo-makepad.patch"
+# 2. cargo-makepad from the pinned Makepad revision with Arco's patch
+git clone --no-checkout https://github.com/wyeworks/makepad "$WORK/makepad"
+git -C "$WORK/makepad" checkout --detach 1aa19396cc42763865deecbe8b5de2b5ddabc67a
+git -C "$WORK/makepad" apply --unidiff-zero "$PWD/apps/arco-mobile/android/cargo-makepad.patch"
+cargo +1.100.1 build --release --manifest-path "$WORK/makepad/tools/cargo_makepad/Cargo.toml" \
+  --target-dir "$WORK/packager"
+PACKAGER="$WORK/packager/release/cargo-makepad"
 
-rustup toolchain install 1.100.1 --profile minimal
-rustup toolchain install "$MAKEPAD_ANDROID_RUST_TOOLCHAIN" --profile minimal \
-  --target aarch64-linux-android,x86_64-linux-android
-cargo +1.100.1 install --path "$makepad_src/tools/cargo_makepad" --root "$ARCO_ANDROID_WORK/tools"
-"$packager" android --sdk-path="$sdk" download-sdk
-"$packager" android --sdk-path="$sdk" expand-sdk
-rustup run "$MAKEPAD_ANDROID_RUST_TOOLCHAIN" rustc -Vv
-git rev-parse HEAD
+# 3. Android 33-ext4, Build Tools 33.0.1, NDK 25.2.9519653 and JDK 17
+"$PACKAGER" android --sdk-path="$WORK/sdk" download-sdk
+"$PACKAGER" android --sdk-path="$WORK/sdk" expand-sdk
+# The expanded JDK lacks lib/ct.sym and bin/keytool; copy both from the JDK archive in
+# $WORK/sdk/sources (jdk-17.0.2/lib/ct.sym, jdk-17.0.2/bin/keytool[.exe]).
 
+# 4. The unsigned APK, from apps/arco-mobile
 cd apps/arco-mobile
-export RUSTUP_TOOLCHAIN="$MAKEPAD_ANDROID_RUST_TOOLCHAIN"
-"$packager" android --sdk-path="$sdk" --package-name=dev.arco.mobile \
-  --app-label=arco_mobile --abi=aarch64,x86_64 build -p arco-mobile --release --locked
+export MAKEPAD_ANDROID_RUST_TOOLCHAIN=1.100.1
+export MAKEPAD=stable
+export MAKEPAD_ANDROID_UNSIGNED_MANIFEST="$PWD/android/AndroidManifest.xml"
+export MAKEPAD_ANDROID_RES="$PWD/../desktop/src-tauri/icons/android"
+export CARGO_BUILD_BUILD_DIR="$PWD/target"
+"$PACKAGER" android --sdk-path="$WORK/sdk" --package-name=dev.arco.mobile \
+  --app-label=arco_mobile --abi=aarch64 build -p arco-mobile --release --locked
 ```
 
-The SDK contains Android 33-ext4, Build Tools 33.0.1, NDK 25.2.9519653 and JDK 17.
-`cargo-makepad.patch` applies to the pinned tool in the isolated checkout. It uses the
-provided manifest, honors the selected Rust toolchain and leaves the APK unsigned when a
-custom manifest is supplied. It also emits Java 8 bytecode for the SDK 33 D8 compiler.
-The regular Makepad dependency remains pinned in the app lockfile. The build writes
-`target/makepad-android-apk/arco-mobile/apk/arco_mobile.apk`.
-Check for both `lib/arm64-v8a/libmakepad.so` and `lib/x86_64/libmakepad.so`.
+On Windows the host toolchain is `1.100.1-x86_64-pc-windows-gnu` with LLVM-MinGW on `PATH`, and
+`MAKEPAD_ANDROID_RUST_TOOLCHAIN` names it in full. Put `System32` first on `PATH` there, so
+cargo-makepad's `tar` is the Windows one that reads zip files.
 
-## Add notices and verify a test APK
+Why each setting matters:
 
-Copy the unsigned APK to a staging directory. Before signing, add the root `LICENSE`,
-mobile `NOTICE`, `LICENSES/Apache-2.0.txt`, and applicable Makepad, font and Cargo
-dependency notices under `assets/licenses/`. Use the dependency versions in the mobile
-`Cargo.lock`. From the staging directory, run `aapt add <apk> assets/licenses/<file> ...`
-and align the result again with `zipalign -f 4 <apk> <aligned-apk>`.
+| Setting | Reason |
+| --- | --- |
+| `MAKEPAD=stable` | cargo-makepad otherwise sets `MAKEPAD=lines`, which needs nightly Rust for `proc_macro_span`. The token only adds line information for live design. |
+| `CARGO_BUILD_BUILD_DIR` | cargo-makepad finds Makepad's fonts and icons through `<crate>.path` files that build scripts write next to `OUT_DIR`. A Cargo configuration with a separate `build.build-dir` moves them, and the APK then ships without fonts. |
+| `MAKEPAD_ANDROID_UNSIGNED_MANIFEST` | Uses this manifest and leaves the APK unsigned. |
+| `MAKEPAD_ANDROID_RES` | Overlays Arco's launcher icons on Makepad's resources. |
 
-Use a dedicated test keystore with `apksigner sign --ks <test-keystore> --out <test.apk>
-<aligned-apk>`. A test key can be generated with JDK 17 `keytool -genkeypair` in the
-isolated test directory. Keep the release signing key out of this process.
+`cargo-makepad.patch` changes the pinned tool as follows. It applies the settings above, compiles
+the activity as Java 8 bytecode for the SDK 33 D8 and looks one directory deeper for the `.path`
+files that newer Cargo writes. Android's own Back action no longer runs before the app sees the
+key. Back closes a sheet or goes back a screen; with nothing left, the app moves its task to the
+back through the activity, like Android does for launcher activities. The build writes
+`target/makepad-android-apk/arco-mobile/apk/arco_mobile.apk`. Check that it contains
+`lib/arm64-v8a/libmakepad.so` and `assets/makepad/makepad_widgets/resources/`.
 
-- `aapt dump badging <test.apk>` should show `dev.arco.mobile`, version `0.1.0`,
-  both native ABIs, and `dev.arco.mobile.MakepadApp` as the launcher. Confirm that
-  `android.permission.INTERNET` is the sole requested permission.
-- `aapt dump xmltree <test.apk> AndroidManifest.xml` should show `allowBackup` and
-  `debuggable` set to false. Check `zipalign -c 4 <test.apk>` and
-  `apksigner verify --verbose --print-certs <test.apk>`, then record its SHA-256.
+## Add notices, sign for testing and verify
 
-## Test on a disposable emulator
+From a staging directory, add the license files under `assets/licenses/`, align and sign with a
+throwaway test key. Keep the release signing key out of this process.
 
-Use an existing isolated API 30 or newer emulator and specify its serial in each
-`adb -s <emulator-serial>` command. Install the test APK and launch
-`dev.arco.mobile/.MakepadApp`. Check that the launcher stays open and review the
-emulator log for Java exceptions and native crashes.
+```sh
+python3 apps/arco-mobile/notices.py aarch64-linux-android assets/licenses/THIRD_PARTY_NOTICES.txt
+cp LICENSE apps/arco-mobile/NOTICE assets/licenses/ && cp -r apps/arco-mobile/LICENSES assets/licenses/
+aapt add arco_mobile.apk assets/licenses/...      # every file under assets/licenses
+zipalign -f -p 4 arco_mobile.apk aligned.apk
+keytool -genkeypair -keystore test.jks -storetype PKCS12 -alias arco-test -keyalg RSA \
+  -keysize 2048 -validity 30 -dname "CN=Arco Mobile test build, O=Not for release"
+java -jar apksigner.jar sign --ks test.jks --ks-key-alias arco-test --out test.apk aligned.apk
+```
 
-Pair with the disposable Arco Core fixture by pasting a link and by typing the host and
-code. Relaunch to verify that the device kept its credential. Check the keyboard and draft
-in a conversation. Open a long thread and page back to its first item. Disconnect and
-restore the emulator's network while a message is in flight, then check that the draft is
-present and the message was sent at most once. Answer a pending approval in its own
-conversation. Test Android Back with the keyboard visible and hidden. Record the Android
-API, ABI and observed result of each scenario.
+`notices.py` lists every package the app links for the target, with its version, license
+expression and license files, and each font Makepad bundles, with the copyright and license the
+font states. Then check:
+
+- `zipalign -c -p 4 test.apk` and `apksigner verify --verbose --print-certs test.apk`.
+- `aapt dump badging test.apk`: `dev.arco.mobile`, version `0.1.0`, `sdkVersion:'30'`,
+  `targetSdkVersion:'33'`, `native-code: 'arm64-v8a'`, the launcher icon, and
+  `android.permission.INTERNET` as the only permission.
+- `aapt dump xmltree test.apk AndroidManifest.xml`: `allowBackup` and `debuggable` are false.
+- The minimum API: every strong import of `libmakepad.so` must exist in the NDK stubs under
+  `sysroot/usr/lib/aarch64-linux-android/30/` for its needed libraries (`llvm-readelf
+  --needed-libs --dyn-syms`). The native linker uses the API 33 stubs.
+
+## Test on a disposable emulator or device
+
+Installing is a separate, authorized step. Use an isolated arm64 emulator image (API 30 or newer;
+x86_64 images with ARM translation also run it) or a test device. Specify its serial in each
+`adb -s <serial>` command. Install the test APK, launch `dev.arco.mobile/.MakepadApp`, check that
+the launcher stays open and review the log for Java exceptions and native crashes.
+
+Pair with the disposable Arco Core fixture by pasting a link and by typing the host and code.
+Relaunch to check that the device kept its credential. Type a draft, kill the app and reopen to
+check the draft. Open a long thread and page back to its first item. Turn the network off while a
+message is in flight and on again; the draft stays and the message arrives at most once. Answer a
+pending approval in its own conversation. Press Back with the keyboard open, with a sheet open, on
+an inner screen and on the host list. Record the Android version, ABI and result of each scenario.

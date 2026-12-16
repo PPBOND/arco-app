@@ -9,6 +9,7 @@ pub mod hosts;
 pub mod new_thread;
 pub mod pair;
 pub mod projects;
+pub mod sheet;
 pub mod threads;
 
 pub fn live_design(cx: &mut Cx) {

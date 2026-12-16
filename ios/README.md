@@ -27,6 +27,13 @@ simulator target for the active architecture, uses `Cargo.lock` and compiles the
 icon catalog with Xcode. It prints the new `.app` path under `target/arco-ios/` on success. A separate
 device build uses `rustup target add aarch64-apple-ios` and `python3 ios/build.py --device`. Both
 commands assemble the bundle without invoking signing, Simulator installation or device installation.
+Each bundle carries `THIRD_PARTY_NOTICES.txt` from `notices.py` for its target, next to `LICENSE`,
+`NOTICE` and `LICENSES/`.
+
+For `aarch64-apple-ios-sim` the pinned Makepad sets `apple_sim` and loads its resources from the
+crates' source folders instead of the bundle, so that simulator app runs only on the Mac that built
+it. Check bundle resources with the device build or with
+`python3 ios/build.py --simulator-target x86_64-apple-ios`.
 
 The pinned `cargo makepad apple ios … run-sim` writes device metadata and a default permission list,
 omits the bundle resource copy and immediately invokes Simulator installation. The Arco bundle
@@ -35,21 +42,21 @@ direct sockets and enforces the shared HTTPS and private-IPv4 rules itself.
 
 ## Verification record
 
-The current branch was checked on Windows with PowerShell 7.7.1 and Rust 1.100.1. Kettu listed only
-the Windows machine. The configured remote build aliases are Linux targets. Locked Cargo dependency
-resolution succeeded for `aarch64-apple-ios-sim`, `x86_64-apple-ios` and `aarch64-apple-ios`, including
-Makepad and `security-framework` 3.7.0. `rustc --print cfg` confirmed the simulator ABI for the first
-two targets. A Windows smoke check used the real Cargo graphs with stand-ins for `cargo build` and
-the Apple tools. It checked the bundle plist for each target, the storyboard XML, the RGB app icon,
-the Makepad resource paths and the packaged license files. Xcode compilation, linkage, Simulator
-launch and real-device behavior remain unverified.
+Checked on Windows with PowerShell 7.7.1 and Rust 1.100.1; no macOS or Xcode was available.
+`cargo check --locked -p arco-mobile` passes for `aarch64-apple-ios` and `aarch64-apple-ios-sim`
+with the Rust standard library for those targets. That type-checks the shared app, the Keychain
+store and the safe-area bridge, but nothing is linked or run: ring's C code was compiled for the
+check with LLVM's clang and three header stand-ins (`TargetConditionals.h`, `string.h`, `assert.h`)
+in place of the iOS SDK. An earlier Windows smoke check ran the bundle assembly with stand-ins for
+`cargo build` and the Apple tools. Xcode compilation, linkage, Simulator launch, Keychain and device
+behavior remain unverified.
 
-| Area | Source finding | Verify on iOS |
+| Area | Current state | Verify on iOS |
 | --- | --- | --- |
-| Keyboard and paste | Makepad implements UIKit text input and sends show/hide events. Its `Window` defaults to `KeyboardView`, while Arco replaces `body` with a plain `View`. | Paste a pairing link, enter a code and type in the composer with the software keyboard open. Check IME composition, Send visibility and layout after dismissing or changing keyboards. The shared layout needs review. |
-| Safe area | The pinned Makepad backend reports full `UIScreen.bounds`; the app shell has no UIKit safe-area insets. The launch storyboard only controls the launch surface. | On an iPhone with a sensor cutout and Home indicator, check the header, Send button, dialogs and toasts. Pass native safe-area insets to the shared layout. |
-| Background and resume | The pinned iOS delegate registers startup, with no iOS dispatch of Makepad `Foreground`, `Background`, `Pause` or `Resume`. The shared handlers already save state and request a reconnect when those events arrive. | Background while streaming and with an unsent draft. Resume after heartbeat timeout and after changing networks. Check that visibility and reconnect use the existing handlers. The iOS lifecycle bridge needs review. |
-| Cold start and recovery | Makepad supplies the sandbox data path, and shared startup reconnects to the most recently used host via Keychain. Drafts are saved during normal UI actions with an ordinary file write. Reconnect recovery uses `recoverOnly` for unresolved sends. Cold start leads to the project list, while a reconnect can reopen the in-memory thread. | Terminate and reopen with a draft and an unresolved send. Check credential isolation, draft recovery and zero duplicate sends. Test LAN permission granted and denied on a device when available. |
+| Keyboard and paste | The window keeps Makepad's `KeyboardView`, which lifts the composer above the keyboard. | Paste a pairing link, enter a code and type in the composer with the software keyboard open. Check IME composition, Send visibility and layout after dismissing or changing keyboards. |
+| Safe area | The pinned backend reports full `UIScreen.bounds`. At startup and on every geometry change the app reads the window's `safeAreaInsets` through key-value coding and pads the shell by the top and bottom insets. | On an iPhone with a sensor cutout and Home indicator, check the header, Send button, dialogs and toasts. |
+| Background and resume | The pinned iOS delegate registers startup only, so Makepad never sends `Foreground`, `Background`, `Pause` or `Resume` on iOS. Drafts and receipts no longer depend on them: every change is saved, and a receipt is on storage before its message leaves. Without the events the host is not told the screen is hidden, and a reconnect after resume waits for the heartbeat or backoff (at most about 25 s plus 10 s). | Background while streaming and with an unsent draft. Resume after a network change. A lifecycle bridge (UIApplication notifications to the shared handlers) is still to do. |
+| Cold start and recovery | Startup reconnects to the most recently used host via the Keychain and checks unresolved sends with `recoverOnly`. | Terminate and reopen with a draft and an unresolved send. Check credential isolation, draft recovery and zero duplicate sends. Test LAN permission granted and denied on a device. |
 
-The shared behavior findings above go to the dual-platform review. Simulator Keychain behavior and
-device Keychain behavior need separate verification with a development bundle.
+Simulator Keychain behavior and device Keychain behavior need separate verification with a
+development bundle.

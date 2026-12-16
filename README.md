@@ -38,6 +38,7 @@ flowchart LR
 | `core/src/rpc.rs` | Frames, typed replies, tolerant decoding of unknown timeline items |
 | `core/src/session.rs` | Lists, the open thread, drafts and delivery receipts, approvals, options, workspace previews |
 | `core/src/timeline.rs` | Ordered items, `seq` checks, streaming deltas in place, older pages |
+| `core/src/drafts.rs` | Drafts and send receipts on disk, written before a submit leaves |
 | `core/src/hosts.rs` | Paired hosts on disk and the secret-store interface |
 | `core/tests/real_core.rs` | End-to-end checks against a real Arco core |
 | `app/src/app.rs` | Shell, navigation, pairing, connection lifecycle, persistence |
@@ -45,6 +46,7 @@ flowchart LR
 | `app/src/kit/` | Chat widgets adapted from Moly Kit (Apache-2.0, see [NOTICE](NOTICE)) |
 | `app/src/secrets.rs` | Credential storage per platform |
 | `app/examples/dev_seed.rs` | Pairs a desktop development build with a local core |
+| `notices.py` | Writes THIRD_PARTY_NOTICES.txt for a build target from `cargo metadata` |
 
 ## Behavior worth knowing
 
@@ -53,7 +55,10 @@ flowchart LR
   network". The code goes only to the origin shown on screen. A session proposal is reused while
   origin, code and name stay the same, so a retry after a lost answer recovers the device without
   another code. One pairing per origin; removing a host revokes the device on the host first when
-  connected.
+  connected. Each `app.hello` answer, on every reconnect, must name a remote client of this
+  protocol version, or the connection stops before any request. A link that carries no code clears
+  a code an earlier link filled in, and plain HTTP trust covers one address only. A pairing that
+  completes after the user left the form is kept and listed but does not switch hosts.
 - **Credentials.** Each host has its own credential: an Android Keystore AES-GCM key wraps it on
   Android, the Keychain (`AfterFirstUnlockThisDeviceOnly`, not synchronized) keeps it on iOS, and
   DPAPI protects it in Windows development builds. `hosts.json` holds no secret. A `401` from
@@ -61,17 +66,28 @@ flowchart LR
 - **History.** A thread opens on its newest 100 items. Older pages load as the reader scrolls up,
   with `snapshotSeq` from the open, and the first visible line stays in place. Events apply only
   in `seq` order; a gap, `app.resync` or `history_changed` reopens the thread. Streaming text is
-  appended to the item in place.
-- **Sending.** Every message gets a new `clientMessageId`. If the answer is lost, the phone asks
-  again with `recoverOnly: true` once the host is reachable and never resubmits on its own. When
-  the host cannot confirm, the text stays in the composer and only an explicit "Send as a new
-  message" sends it again. Drafts and receipts survive app restarts.
+  appended to the item in place. A change to an item older than the loaded pages waits for its
+  page, so paging never skips history. More than 2048 queued thread events, for example after the
+  app sat in the background, reload the thread from one snapshot instead of replaying each.
+- **Sending.** Every message gets a new `clientMessageId`. Its receipt (ID, target, content) is
+  saved to storage before the request leaves; if that write fails the message is not sent and the
+  text stays. If the answer is lost, the phone asks again with `recoverOnly: true` once the host is
+  reachable and never resubmits on its own. When the host cannot confirm, only an explicit "Send as
+  a new message" sends the same content again, to the conversation or project, agent and options it
+  was meant for. Drafts are saved on every change, and the new-conversation draft belongs to its
+  project. A confirmed start opens the new conversation only if the user is still on its form.
+- **Stop and the queue.** Stop stays available while the user types. Messages waiting for the
+  current turn can be cancelled one by one; the host decides who may (`threads.cancelQueued`).
+  Stopping with messages queued asks first, since ordinary conversations clear the queue on Stop.
 - **Approvals and options.** Only a request still pending in the open thread can be answered, and
-  only with its own option or question IDs. A choice the agent marks as relaxing safeguards needs
-  a confirmation. A refused option change restores the last confirmed value.
+  only with its own option or question IDs. Each button carries the request and option it showed
+  when drawn, and answers wait while the thread reloads. A choice the agent marks as relaxing
+  safeguards needs a confirmation. A refused option change restores the last confirmed value.
+  Every option, choice and agent stays reachable: past the buttons' room a sheet lists them all.
 - **Files.** Browsing, file previews and single-file Git diffs are read-only and limited by the
   host to known project roots. Attaching a file inserts `@path` and a `file` block; the agent reads
-  it on the host. The phone uploads no files.
+  it on the host. Detaching removes a mention that attaching added, never one the user typed. The
+  phone uploads no files.
 
 ## Pinned upstream
 
@@ -124,13 +140,13 @@ ARCO_MOBILE_HOME=<data dir> cargo run -p arco-mobile
 
 ## Build for Android
 
-See the [Android build guide](android/README.md) for the isolated NAS build, the
-minimal-permission manifest, test signing and emulator checks.
+See the [Android build guide](android/README.md) for the isolated build, the minimal-permission
+manifest, license notices, test signing, the API 30 import check and emulator checks.
 
 ## Build for iOS
 
 See the [iOS build and verification guide](ios/README.md) for the simulator-first build of the same
-Rust executable, application bundle resources and outstanding runtime checks.
+Rust executable, application bundle resources, license notices and outstanding runtime checks.
 
 ## Platform ownership
 
@@ -148,4 +164,5 @@ Rust executable, application bundle resources and outstanding runtime checks.
 - Sending phone photos. `imageInput` agents receive host files only; a photo picker needs a
   platform bridge.
 - Translations and a dark theme; the interface is English and light.
-- Image previews of host files, queued-message editing, forks, rollback, search and usage views.
+- Image previews of host files, editing queued messages (cancel works), forks, rollback, search
+  and usage views.

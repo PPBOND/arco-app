@@ -17,9 +17,10 @@ use arco_proto::{
     rpc::{
         AgentOptionsParams, AgentOptionsResult, AppInfo, Empty, ErrorCode, FsEntry, GitDiffParams,
         GitDiffResult, GitStatusResult, PresenceParams, RemoteRevokeParams, ServerEvent,
-        ThreadIdParams, ThreadItemsParams, ThreadOpenParams, ThreadOpenResult, ThreadRespondParams,
-        ThreadSendParams, ThreadSetOptionParams, ThreadStartParams, ThreadsListParams,
-        WorkspaceFileParams, WorkspaceFileResult, WorkspacePathParams,
+        ThreadIdParams, ThreadItemsParams, ThreadOpenParams, ThreadOpenResult,
+        ThreadQueueCancelParams, ThreadRespondParams, ThreadSendParams, ThreadSetOptionParams,
+        ThreadStartParams, ThreadsListParams, WorkspaceFileParams, WorkspaceFileResult,
+        WorkspacePathParams,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -35,8 +36,15 @@ use crate::{
 pub const OPEN_PAGE: u32 = 100;
 pub const OLDER_PAGE: u32 = 100;
 pub const LIST_PAGE: u32 = 50;
-/// Draft key of the new-conversation composer.
-pub const NEW_THREAD: &str = "new";
+/// Queued thread events the UI applies one by one. A larger backlog, for example after the app
+/// sat in the background during a long reply, is dropped and the open thread reloads instead.
+pub const BACKLOG_LIMIT: usize = 2048;
+
+/// Draft key of the new-conversation composer of one project. Thread IDs are
+/// `<agentId>:<nativeId>` with a non-empty agent ID, so the leading colon never collides.
+pub fn new_thread_key(cwd: &str) -> String {
+    format!(":new:{cwd}")
+}
 
 /// One request ready for the connection thread.
 #[derive(Debug, Clone)]
@@ -87,6 +95,11 @@ pub enum Refusal {
     /// The choice relaxes the agent's safeguards and needs explicit confirmation.
     NeedsConfirmation,
     NoAgent,
+    /// The conversation is reloading after a reconnect or a missed event; what is on screen may
+    /// be out of date until it arrives.
+    Syncing,
+    /// The queued message already left the queue.
+    NotQueued,
 }
 
 impl std::fmt::Display for Refusal {
@@ -101,6 +114,8 @@ impl std::fmt::Display for Refusal {
             Self::Incomplete => "Answer every question first.",
             Self::NeedsConfirmation => "Confirm that you want to relax the agent's safeguards.",
             Self::NoAgent => "Choose an agent and a project first.",
+            Self::Syncing => "The conversation is updating. Try again in a moment.",
+            Self::NotQueued => "This message is no longer queued.",
         })
     }
 }
@@ -133,6 +148,8 @@ pub struct OpenThread {
     pub error: Option<String>,
     /// Requests with an answer in flight, so their buttons stay disabled.
     pub responding: HashSet<String>,
+    /// Queued messages with a cancel in flight.
+    pub cancelling: HashSet<String>,
     pub option_change: Option<OptionChange>,
     pub interrupting: bool,
     /// Items the last older page added in front, for keeping the viewport anchored. The screen
@@ -155,6 +172,7 @@ impl OpenThread {
             loading_older: false,
             error: None,
             responding: HashSet::new(),
+            cancelling: HashSet::new(),
             option_change: None,
             interrupting: false,
             prepended: 0,
@@ -172,6 +190,17 @@ impl OpenThread {
         })
     }
 
+    /// A fresh snapshot is on its way while an older one is on screen. Answers wait for it.
+    pub fn is_syncing(&self) -> bool {
+        self.loading && self.timeline.is_some()
+    }
+
+    fn set_queue(&mut self, queue: Vec<QueuedMessage>) {
+        self.cancelling
+            .retain(|queue_id| queue.iter().any(|message| &message.id == queue_id));
+        self.queue = queue;
+    }
+
     fn apply_snapshot(&mut self, snapshot: ThreadOpenResult) {
         let timeline = Timeline::from_snapshot(snapshot.items, snapshot.seq, snapshot.has_more);
         self.responding.retain(|request_id| {
@@ -184,7 +213,7 @@ impl OpenThread {
         self.options = snapshot.options;
         self.commands = snapshot.commands;
         self.usage = snapshot.usage;
-        self.queue = snapshot.queue;
+        self.set_queue(snapshot.queue);
         self.loading = false;
         self.loading_older = false;
         self.error = None;
@@ -214,6 +243,10 @@ pub struct Draft {
     /// Host paths inside the project, sent as `file` blocks next to `@path` mentions.
     #[serde(default)]
     pub files: Vec<String>,
+    /// Attached paths whose `@path` mention attaching added to the text, so detaching can take it
+    /// out again. Mentions the user typed are left alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inserted: Vec<String>,
     #[serde(default)]
     pub attempt: Option<Attempt>,
 }
@@ -280,6 +313,17 @@ pub enum Delivery {
     Unknown,
 }
 
+/// A conversation a `threads.start` of this phone created. The screen decides whether to open
+/// it: only the form that started it may navigate there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Started {
+    pub thread_id: String,
+    /// The draft key of the form, see [`new_thread_key`].
+    pub key: String,
+    /// What the host answered, shown until the first snapshot arrives.
+    pub summary: ThreadSummary,
+}
+
 /// The new-conversation form.
 #[derive(Debug, Clone, Default)]
 pub struct NewThread {
@@ -341,6 +385,10 @@ enum Pending {
     Interrupt {
         thread_id: String,
     },
+    CancelQueued {
+        thread_id: String,
+        queue_id: String,
+    },
     Respond {
         thread_id: String,
         request_id: String,
@@ -382,8 +430,10 @@ pub struct Session {
     pub new_thread: NewThread,
     pub files: Files,
     drafts: HashMap<String, Draft>,
+    /// Bumped whenever a draft or receipt changes, so the app writes the drafts file only then.
+    drafts_revision: u64,
     notices: Vec<Notice>,
-    started: Option<String>,
+    started: Option<Started>,
     revoked: bool,
     generation: u64,
     revision: u64,
@@ -407,6 +457,7 @@ impl Session {
             new_thread: NewThread::default(),
             files: Files::default(),
             drafts: HashMap::new(),
+            drafts_revision: 0,
             notices: Vec::new(),
             started: None,
             revoked: false,
@@ -432,13 +483,34 @@ impl Session {
         std::mem::take(&mut self.outbox)
     }
 
+    /// A first submit waits in the outbox. Its receipt must reach storage before it is sent.
+    pub fn has_new_submits(&self) -> bool {
+        self.outbox.iter().any(|outgoing| {
+            matches!(
+                self.pending.get(&outgoing.id),
+                Some(Pending::Submit { recover: false, .. })
+            )
+        })
+    }
+
     pub fn take_notices(&mut self) -> Vec<Notice> {
         std::mem::take(&mut self.notices)
     }
 
-    /// The thread a confirmed `threads.start` created, once, so the screen can show it.
-    pub fn take_started(&mut self) -> Option<String> {
+    /// The thread a confirmed `threads.start` created, once. Nothing navigates on its own: the
+    /// screen opens it only if the user is still on the form that started it.
+    pub fn take_started(&mut self) -> Option<Started> {
         self.started.take()
+    }
+
+    /// Changes whenever a draft or a receipt changed.
+    pub fn drafts_revision(&self) -> u64 {
+        self.drafts_revision
+    }
+
+    fn drafts_changed(&mut self) {
+        self.drafts_revision += 1;
+        self.touch();
     }
 
     /// `true` once the host confirmed that this device's pairing was revoked.
@@ -531,6 +603,32 @@ impl Session {
                     "The host no longer accepts this device. Pair it again.",
                 );
             }
+        }
+    }
+
+    /// Applies everything the connection queued since the UI last ran, in order. When more than
+    /// [`BACKLOG_LIMIT`] thread events piled up, they are skipped and the open thread reloads
+    /// from one snapshot instead; replies and other events are still applied in order.
+    pub fn on_net_batch(&mut self, events: Vec<NetEvent>) {
+        let is_thread_event = |event: &NetEvent| match event {
+            NetEvent::SkippedThreadEvent { .. } => true,
+            NetEvent::Event(event) => matches!(**event, ServerEvent::Thread { .. }),
+            _ => false,
+        };
+        let backlog = events.iter().filter(|event| is_thread_event(event)).count();
+        if backlog <= BACKLOG_LIMIT {
+            for event in events {
+                self.on_net(event);
+            }
+            return;
+        }
+        for event in events {
+            if !is_thread_event(&event) {
+                self.on_net(event);
+            }
+        }
+        if self.thread.as_ref().is_some_and(|thread| !thread.loading) {
+            self.reopen_thread();
         }
     }
 
@@ -757,6 +855,34 @@ impl Session {
         self.send_open(thread_id, generation);
     }
 
+    /// Opens a conversation this phone just started, showing the host's summary until the
+    /// snapshot arrives.
+    pub fn open_started(&mut self, started: &Started) {
+        self.open_thread(&started.thread_id);
+        if let Some(thread) = self
+            .thread
+            .as_mut()
+            .filter(|thread| thread.id == started.thread_id && thread.summary.is_none())
+        {
+            thread.summary = Some(started.summary.clone());
+        }
+    }
+
+    /// Unsubscribes from a conversation this phone started but does not show. `threads.start`
+    /// subscribed it, and its events would otherwise keep arriving.
+    pub fn release_started(&mut self, started: &Started) {
+        let open = self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.id == started.thread_id);
+        if !open && self.ready().is_ok() {
+            let params = ThreadIdParams {
+                thread_id: started.thread_id.clone(),
+            };
+            self.request("threads.close", &params, ReplyKind::Empty, Pending::Close);
+        }
+    }
+
     /// Leaves the thread and unsubscribes. The agent keeps running.
     pub fn close_thread(&mut self) {
         let Some(thread) = self.thread.take() else {
@@ -785,7 +911,7 @@ impl Session {
         if thread.loading || thread.loading_older || !timeline.has_more() {
             return;
         }
-        let Some(before) = timeline.oldest_ordinal() else {
+        let Some(before) = timeline.older_cursor() else {
             return;
         };
         let snapshot_seq = timeline.snapshot_seq();
@@ -850,7 +976,7 @@ impl Session {
             }
             Some(ThreadEvent::Commands { commands }) => thread.commands = commands,
             Some(ThreadEvent::Usage { usage }) => thread.usage = usage,
-            Some(ThreadEvent::Queue { messages }) => thread.queue = messages,
+            Some(ThreadEvent::Queue { messages }) => thread.set_queue(messages),
             Some(ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item }) => {
                 if let ItemKind::Request(request) = &item.kind
                     && request.resolution.is_some()
@@ -956,6 +1082,30 @@ impl Session {
                 }
                 if let Err(failure) = result {
                     self.notify(NoticeKind::Error, format!("Could not stop: {failure}"));
+                }
+            }
+            Pending::CancelQueued {
+                thread_id,
+                queue_id,
+            } => {
+                if let Some(thread) = self.thread.as_mut().filter(|thread| thread.id == thread_id) {
+                    thread.cancelling.remove(&queue_id);
+                }
+                if let Err(failure) = result {
+                    let text = match failure.code() {
+                        Some(ErrorCode::Unauthorized) => {
+                            "This queued message belongs to another device. Cancel it there or on the host.".to_owned()
+                        }
+                        Some(ErrorCode::Busy) => {
+                            "This message is being delivered and can no longer be cancelled."
+                                .to_owned()
+                        }
+                        _ if failure.is_uncertain() => {
+                            "The connection dropped while cancelling. Check the queue.".to_owned()
+                        }
+                        _ => format!("Could not cancel the queued message: {failure}"),
+                    };
+                    self.notify(NoticeKind::Error, text);
                 }
             }
             Pending::Respond {
@@ -1164,7 +1314,7 @@ impl Session {
             return;
         }
         draft.text = text.to_owned();
-        self.touch();
+        self.drafts_changed();
     }
 
     /// Attaches a host file by its path inside the project. The `@path` mention goes into the
@@ -1181,18 +1331,23 @@ impl Session {
             }
             draft.text.push_str(&mention);
             draft.text.push(' ');
+            draft.inserted.push(path.to_owned());
         }
         draft.files.push(path.to_owned());
-        self.touch();
+        self.drafts_changed();
     }
 
+    /// Detaches a file. A mention that attaching added goes too; one the user typed stays.
     pub fn detach_file(&mut self, key: &str, path: &str) {
-        if let Some(draft) = self.drafts.get_mut(key)
-            && !draft.is_locked()
-        {
-            draft.files.retain(|known| known != path);
-            self.touch();
+        let Some(draft) = self.drafts.get_mut(key).filter(|draft| !draft.is_locked()) else {
+            return;
+        };
+        draft.files.retain(|known| known != path);
+        if let Some(position) = draft.inserted.iter().position(|known| known == path) {
+            draft.inserted.remove(position);
+            draft.text = without_mention(&draft.text, &format!("@{path}"));
         }
+        self.drafts_changed();
     }
 
     /// Sends the draft of the open thread.
@@ -1214,6 +1369,7 @@ impl Session {
         };
         draft.attempt = Some(attempt.clone());
         let key = attempt_key(&attempt.target);
+        self.drafts_changed();
         self.submit(&key, &attempt, false);
         Ok(())
     }
@@ -1269,6 +1425,9 @@ impl Session {
             }
         }
         checks.sort_by(|left, right| left.0.cmp(&right.0));
+        if !checks.is_empty() {
+            self.drafts_changed();
+        }
         for (key, attempt) in checks {
             self.submit(&key, &attempt, true);
         }
@@ -1293,30 +1452,46 @@ impl Session {
         };
         match result {
             Ok(reply) => {
-                let started = matches!(attempt.target, Target::Start { .. });
                 self.drafts.remove(key);
-                if started && let Reply::Thread(result) = reply {
-                    let thread_id = result.thread.id.clone();
-                    self.merge_summaries(vec![result.thread.clone()]);
-                    self.started = Some(thread_id.clone());
-                    self.open_thread(&thread_id);
-                    if let Some(thread) = self.thread.as_mut()
-                        && thread.summary.is_none()
-                    {
-                        thread.summary = Some(result.thread);
-                    }
+                self.drafts_changed();
+                if let Reply::Thread(result) = reply {
+                    // Settling the receipt never navigates: the user may have moved on.
+                    self.started = Some(Started {
+                        thread_id: result.thread.id.clone(),
+                        key: key.to_owned(),
+                        summary: result.thread.clone(),
+                    });
+                    self.merge_summaries(vec![result.thread]);
                 }
+            }
+            Err(Failure::Malformed(_)) => {
+                // Only a success carries a result to decode, so the host took the message.
+                self.drafts.remove(key);
+                self.drafts_changed();
+                self.notify(
+                    NoticeKind::Info,
+                    "The host accepted the message, but this app could not read its answer. Check the conversation list.",
+                );
+                let project = self.list.project.clone();
+                self.show_threads(project);
             }
             Err(Failure::Disconnected) => {
                 attempt.delivery = Delivery::Unconfirmed;
+                self.drafts_changed();
                 self.notify(
                     NoticeKind::Info,
                     "The connection dropped while sending. Arco will check whether the host got the message; it will not resend it.",
                 );
             }
+            Err(Failure::NotSent) if recover => {
+                // The check itself never left the phone; ask again on the next connection.
+                attempt.delivery = Delivery::Unconfirmed;
+                self.drafts_changed();
+            }
             Err(failure) if failure.code() == Some(ErrorCode::DeliveryUnknown) => {
                 if recover {
                     attempt.delivery = Delivery::Unknown;
+                    self.drafts_changed();
                     self.notify(
                         NoticeKind::Error,
                         "The host cannot confirm this message. Check the conversation before sending it again.",
@@ -1324,11 +1499,13 @@ impl Session {
                 } else {
                     attempt.delivery = Delivery::Checking;
                     let attempt = attempt.clone();
+                    self.drafts_changed();
                     self.submit(key, &attempt, true);
                 }
             }
             Err(failure) if recover => {
                 attempt.delivery = Delivery::Unknown;
+                self.drafts_changed();
                 self.notify(
                     NoticeKind::Error,
                     format!("Could not confirm delivery: {failure}"),
@@ -1336,23 +1513,64 @@ impl Session {
             }
             Err(failure) => {
                 draft.attempt = None;
+                self.drafts_changed();
                 self.notify(NoticeKind::Error, format!("Not sent: {failure}"));
             }
         }
     }
 
-    /// After an unconfirmed send, keep the text but forget the old receipt. The next send uses a
-    /// new `clientMessageId`, so the user takes the duplicate risk explicitly.
-    pub fn release_unknown(&mut self, key: &str) {
-        if let Some(draft) = self.drafts.get_mut(key)
-            && draft
-                .attempt
-                .as_ref()
-                .is_some_and(|attempt| attempt.delivery == Delivery::Unknown)
-        {
-            draft.attempt = None;
-            self.touch();
+    /// Sends the content of an attempt the host could not confirm once more, to the target it
+    /// was meant for, under a new `clientMessageId`. The user confirmed the duplicate risk.
+    pub fn resend_unknown(&mut self, key: &str) -> Result<(), Refusal> {
+        self.ready()?;
+        let attempt = self
+            .drafts
+            .get_mut(key)
+            .and_then(|draft| draft.attempt.as_mut())
+            .ok_or(Refusal::Empty)?;
+        if attempt.delivery != Delivery::Unknown {
+            return Err(Refusal::Busy);
         }
+        attempt.client_message_id = random::client_message_id();
+        attempt.delivery = Delivery::Sending;
+        let attempt = attempt.clone();
+        self.drafts_changed();
+        self.submit(key, &attempt, false);
+        Ok(())
+    }
+
+    /// Takes back first submits that are still in the outbox, keeping their text. The app calls
+    /// it when their receipt could not be saved: without one, a restart could not check whether
+    /// the host got the message, so it is safer not to send it at all.
+    pub fn withdraw_new_submits(&mut self, reason: &str) -> usize {
+        let mut withdrawn = Vec::new();
+        self.outbox.retain(|outgoing| match self.pending.get(&outgoing.id) {
+            Some(Pending::Submit {
+                key,
+                client_message_id,
+                recover: false,
+            }) => {
+                withdrawn.push((outgoing.id, key.clone(), client_message_id.clone()));
+                false
+            }
+            _ => true,
+        });
+        for (id, key, client_message_id) in &withdrawn {
+            self.pending.remove(id);
+            if let Some(draft) = self.drafts.get_mut(key)
+                && draft
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| &attempt.client_message_id == client_message_id)
+            {
+                draft.attempt = None;
+            }
+        }
+        if !withdrawn.is_empty() {
+            self.drafts_changed();
+            self.notify(NoticeKind::Error, format!("Not sent: {reason}"));
+        }
+        withdrawn.len()
     }
 
     /// Drafts and unresolved receipts, for keeping across app restarts.
@@ -1379,7 +1597,7 @@ impl Session {
         if self.link == Link::Ready {
             self.recover_attempts();
         }
-        self.touch();
+        self.drafts_changed();
     }
 
     // --- controls -------------------------------------------------------------------------
@@ -1406,8 +1624,34 @@ impl Session {
         Ok(())
     }
 
+    /// Removes one waiting message from the open thread's queue. The host checks that this
+    /// device may: a managed thread's entry belongs to the device that queued it.
+    pub fn cancel_queued(&mut self, queue_id: &str) -> Result<(), Refusal> {
+        self.ready()?;
+        let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
+        if !thread.queue.iter().any(|message| message.id == queue_id) {
+            return Err(Refusal::NotQueued);
+        }
+        if !thread.cancelling.insert(queue_id.to_owned()) {
+            return Err(Refusal::Busy);
+        }
+        let params = ThreadQueueCancelParams {
+            thread_id: thread.id.clone(),
+            queue_id: queue_id.to_owned(),
+        };
+        let pending = Pending::CancelQueued {
+            thread_id: thread.id.clone(),
+            queue_id: queue_id.to_owned(),
+        };
+        self.request("threads.cancelQueued", &params, ReplyKind::Empty, pending);
+        self.touch();
+        Ok(())
+    }
+
     /// Answers a permission request or questions of the open thread. Only a request that is
-    /// still pending in this thread, with one of its own option or question IDs, is sent.
+    /// still pending in this thread, with one of its own option or question IDs, is sent, and
+    /// only while the thread is not reloading: until the new snapshot arrives the request on
+    /// screen may already be settled.
     pub fn respond(
         &mut self,
         request_id: &str,
@@ -1415,6 +1659,9 @@ impl Session {
     ) -> Result<(), Refusal> {
         self.ready()?;
         let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
+        if thread.is_syncing() {
+            return Err(Refusal::Syncing);
+        }
         let request = thread
             .timeline
             .as_ref()
@@ -1637,7 +1884,13 @@ impl Session {
         Ok(())
     }
 
-    /// Starts a conversation with the new-conversation draft as its first message.
+    /// The draft key of the new-conversation form on screen.
+    pub fn new_thread_draft_key(&self) -> Option<String> {
+        self.new_thread.cwd.as_deref().map(new_thread_key)
+    }
+
+    /// Starts a conversation in the form's project with that project's draft as its first
+    /// message. The receipt keeps the agent, folder and options it was sent with.
     pub fn start_thread(&mut self) -> Result<(), Refusal> {
         self.ready()?;
         let form = &self.new_thread;
@@ -1645,7 +1898,8 @@ impl Session {
             return Err(Refusal::NoAgent);
         };
         let options = form.selected.clone();
-        let draft = self.drafts.entry(NEW_THREAD.to_owned()).or_default();
+        let key = new_thread_key(&cwd);
+        let draft = self.drafts.entry(key.clone()).or_default();
         if draft.is_locked() {
             return Err(Refusal::Busy);
         }
@@ -1663,7 +1917,8 @@ impl Session {
             delivery: Delivery::Sending,
         };
         draft.attempt = Some(attempt.clone());
-        self.submit(NEW_THREAD, &attempt, false);
+        self.drafts_changed();
+        self.submit(&key, &attempt, false);
         Ok(())
     }
 
@@ -1809,8 +2064,29 @@ mod tests;
 fn attempt_key(target: &Target) -> String {
     match target {
         Target::Send { thread_id } => thread_id.clone(),
-        Target::Start { .. } => NEW_THREAD.to_owned(),
+        Target::Start { cwd, .. } => new_thread_key(cwd),
     }
+}
+
+/// `text` without its last whole-word `mention` and the space attaching put after it.
+fn without_mention(text: &str, mention: &str) -> String {
+    let mut search = text.len();
+    while let Some(start) = text[..search].rfind(mention) {
+        let end = start + mention.len();
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        if before.is_none_or(char::is_whitespace) && after.is_none_or(char::is_whitespace) {
+            let end = if after == Some(' ') { end + 1 } else { end };
+            let start = if after != Some(' ') && before == Some(' ') {
+                start - 1
+            } else {
+                start
+            };
+            return format!("{}{}", &text[..start], &text[end..]);
+        }
+        search = start;
+    }
+    text.to_owned()
 }
 
 /// Accepts only the request's own option IDs, or answers keyed by its own question IDs.

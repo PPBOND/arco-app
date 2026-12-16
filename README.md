@@ -124,21 +124,8 @@ ARCO_MOBILE_HOME=<data dir> cargo run -p arco-mobile
 
 ## Build for Android
 
-[cargo-makepad](https://github.com/wyeworks/makepad/tree/1aa19396cc42763865deecbe8b5de2b5ddabc67a/tools/cargo_makepad)
-installs the SDK 33 platform, build tools 33.0.1, NDK 25.2.9519653, JDK 17 and a nightly Rust
-toolchain with the Android target. Keep its SDK in an isolated directory.
-
-```text
-cargo install --locked --git https://github.com/wyeworks/makepad --rev 1aa19396cc42763865deecbe8b5de2b5ddabc67a cargo-makepad
-cargo makepad android --sdk-path=<isolated sdk dir> install-toolchain
-cargo makepad android --sdk-path=<isolated sdk dir> --package-name=<reverse-DNS id> --app-label=Arco build -p arco-mobile --release
-```
-
-cargo-makepad writes the APK under `target/makepad-android-apk/`. Before calling it
-installable, check what cargo-makepad's default manifest adds: it marks the app `debuggable` and
-`allowBackup`, requires Bluetooth LE and MIDI hardware features, and requests permissions this app
-does not use (location, Bluetooth, audio, media, all packages). Arco Mobile needs `INTERNET`
-(and `CAMERA` only if QR scanning is added). Release signing is outside this repository.
+See the [Android build guide](android/README.md) for the isolated NAS build, the
+minimal-permission manifest, test signing and emulator checks.
 
 ## Build for iOS
 

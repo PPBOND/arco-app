@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.arco.mobile"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+
+    <!-- Makepad's IME bridge calls WindowInsets.Type.ime() on startup. -->
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="33" />
+    <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Arco's own Rust sockets enforce the opt-in private LAN HTTP policy. -->
+    <application
+        android:allowBackup="false"
+        android:debuggable="false"
+        android:fullBackupContent="false"
+        android:label="Arco Mobile"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+        android:usesCleartextTraffic="false">
+        <activity
+            android:name=".MakepadApp"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

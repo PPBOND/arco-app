@@ -1,0 +1,27 @@
+diff --git a/tools/cargo_makepad/src/android/compile.rs b/tools/cargo_makepad/src/android/compile.rs
+--- a/tools/cargo_makepad/src/android/compile.rs
++++ b/tools/cargo_makepad/src/android/compile.rs
+@@ -94,0 +95,2 @@
++        let rust_toolchain = std::env::var("MAKEPAD_ANDROID_RUST_TOOLCHAIN")
++            .unwrap_or_else(|_| "nightly".to_owned());
+@@ -97 +99 @@
+-            "nightly",
++            rust_toolchain.as_str(),
+@@ -169 +171,8 @@
+-    let manifest_xml = variant.manifest_xml(app_label, "MakepadApp", java_url, urls.sdk_version);
++    let manifest_xml = match std::env::var_os("MAKEPAD_ANDROID_UNSIGNED_MANIFEST") {
++        Some(path) => {
++            let path = PathBuf::from(path);
++            std::fs::read_to_string(&path)
++                .map_err(|error| format!("Reading {}: {error}", path.display()))?
++        }
++        None => variant.manifest_xml(app_label, "MakepadApp", java_url, urls.sdk_version),
++    };
+@@ -248,0 +258,2 @@
++            "--release",
++            "8",
+@@ -527 +538,3 @@
+-    sign_apk(sdk_dir, &build_paths, urls)?;
++    if std::env::var_os("MAKEPAD_ANDROID_UNSIGNED_MANIFEST").is_none() {
++        sign_apk(sdk_dir, &build_paths, urls)?;
++    }

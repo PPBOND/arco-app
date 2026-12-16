@@ -57,7 +57,7 @@ def assemble(metadata, package, executable, target, sdk, platform_name, bundle, 
     import fonts
     fonts.rewrite_dir(bundle / "makepad")
     shutil.copy2(WORKSPACE / "NOTICE", bundle)
-    shutil.copy2(WORKSPACE.parent.parent / "LICENSE", bundle)
+    shutil.copy2(WORKSPACE / "LICENSE", bundle)
     shutil.copytree(WORKSPACE / "LICENSES", bundle / "LICENSES")
     # Every linked package and bundled font of this target, with its license.
     run(sys.executable, WORKSPACE / "notices.py", target, bundle / "THIRD_PARTY_NOTICES.txt")
@@ -68,7 +68,7 @@ def assemble(metadata, package, executable, target, sdk, platform_name, bundle, 
 
     catalog = staging / "Assets.xcassets"
     shutil.copytree(IOS / catalog.name, catalog)
-    icon = WORKSPACE.parent / "desktop/src-tauri/icons/ios/AppIcon-512@2x.png"
+    icon = IOS / "AppIcon.png"
     shutil.copy2(icon, catalog / "AppIcon.appiconset/Arco.png")
     partial_plist = staging / "AppIcon.plist"
     run("xcrun", "--sdk", sdk, "actool", catalog, "--compile", bundle,

@@ -1,1 +1,6 @@
 /target/
+__pycache__/
+# Local build tools, SDKs, keystores and packages never enter the repository.
+/.orchestra/
+*.apk
+*.jks

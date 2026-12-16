@@ -5,7 +5,8 @@
 //! readers, with an in-process fake agent that streams, asks for approval and stops on request.
 //! No agent CLI runs and no quota is spent.
 //!
-//! Build the fixture from the repository root and point the test at it:
+//! Build the fixture in a checkout of the Arco repository (https://github.com/PPBOND/arco) at the revision in
+//! Cargo.toml, and point the test at it:
 //!
 //! ```text
 //! cargo test --locked -p arco-core --test websocket --no-run

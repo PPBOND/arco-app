@@ -85,6 +85,7 @@ dependencies = [
 [[package]]
 name = "arco-proto"
 version = "1.1.5"
+source = "git+https://github.com/PPBOND/arco.git?rev=3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04#3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04"
 dependencies = [
  "serde",
  "serde_json",
@@ -94,6 +95,7 @@ dependencies = [
 [[package]]
 name = "arco-relay-channel"
 version = "1.1.5"
+source = "git+https://github.com/PPBOND/arco.git?rev=3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04#3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04"
 dependencies = [
  "anyhow",
  "arco-relay-wire",
@@ -107,6 +109,7 @@ dependencies = [
 [[package]]
 name = "arco-relay-client"
 version = "1.1.5"
+source = "git+https://github.com/PPBOND/arco.git?rev=3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04#3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04"
 dependencies = [
  "anyhow",
  "arco-relay-channel",

@@ -25,7 +25,7 @@ rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-androi
 # 2. cargo-makepad from the pinned Makepad revision with Arco's patch
 git clone --no-checkout https://github.com/wyeworks/makepad "$WORK/makepad"
 git -C "$WORK/makepad" checkout --detach 1aa19396cc42763865deecbe8b5de2b5ddabc67a
-git -C "$WORK/makepad" apply --unidiff-zero "$PWD/apps/arco-mobile/android/cargo-makepad.patch"
+git -C "$WORK/makepad" apply --unidiff-zero "$PWD/android/cargo-makepad.patch"
 cargo +1.100.1 build --release --manifest-path "$WORK/makepad/tools/cargo_makepad/Cargo.toml" \
   --target-dir "$WORK/packager"
 PACKAGER="$WORK/packager/release/cargo-makepad"
@@ -36,12 +36,11 @@ PACKAGER="$WORK/packager/release/cargo-makepad"
 # The expanded JDK lacks lib/ct.sym and bin/keytool; copy both from the JDK archive in
 # $WORK/sdk/sources (jdk-17.0.2/lib/ct.sym, jdk-17.0.2/bin/keytool[.exe]).
 
-# 4. The unsigned APK, from apps/arco-mobile
-cd apps/arco-mobile
+# 4. The unsigned APK, from the repository root
 export MAKEPAD_ANDROID_RUST_TOOLCHAIN=1.100.1
 export MAKEPAD=stable
 export MAKEPAD_ANDROID_UNSIGNED_MANIFEST="$PWD/android/AndroidManifest.xml"
-export MAKEPAD_ANDROID_RES="$PWD/../desktop/src-tauri/icons/android"
+export MAKEPAD_ANDROID_RES="$PWD/android/res"
 export CARGO_BUILD_BUILD_DIR="$PWD/target"
 "$PACKAGER" android --sdk-path="$WORK/sdk" --package-name=dev.arco.mobile \
   --app-label=arco_mobile --abi=aarch64 build -p arco-mobile --release --locked
@@ -87,9 +86,9 @@ align and sign with a throwaway test key. Keep the release signing key out of th
 
 ```sh
 pip install fonttools==4.60.1
-python3 apps/arco-mobile/fonts.py apk built.apk arco_mobile.apk   # built.apk from cargo-makepad
-python3 apps/arco-mobile/notices.py aarch64-linux-android assets/licenses/THIRD_PARTY_NOTICES.txt
-cp LICENSE apps/arco-mobile/NOTICE assets/licenses/ && cp -r apps/arco-mobile/LICENSES assets/licenses/
+python3 fonts.py apk built.apk arco_mobile.apk   # built.apk from cargo-makepad
+python3 notices.py aarch64-linux-android assets/licenses/THIRD_PARTY_NOTICES.txt
+cp LICENSE NOTICE assets/licenses/ && cp -r LICENSES assets/licenses/
 aapt add arco_mobile.apk assets/licenses/...      # every file under assets/licenses
 zipalign -f -p 4 arco_mobile.apk aligned.apk
 keytool -genkeypair -keystore test.jks -storetype PKCS12 -alias arco-test -keyalg RSA \

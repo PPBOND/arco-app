@@ -1,5 +1,5 @@
 // Copyright the Moly Kit authors. Licensed under the Apache License, Version 2.0; see
-// apps/arco-mobile/LICENSES/Apache-2.0.txt and apps/arco-mobile/NOTICE.
+// LICENSES/Apache-2.0.txt and NOTICE.
 //
 // Adapted from Moly Kit v0.2.4 `widgets/messages.rs`. Changes for Arco: rows come from the open
 // Arco timeline (read in place through `Scope`, never copied); the filler and end-of-chat marker

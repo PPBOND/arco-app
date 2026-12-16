@@ -1,5 +1,5 @@
 // Copyright the Moly Kit authors. Licensed under the Apache License, Version 2.0; see
-// apps/arco-mobile/LICENSES/Apache-2.0.txt and apps/arco-mobile/NOTICE.
+// LICENSES/Apache-2.0.txt and NOTICE.
 //
 // Adapted from Moly Kit v0.2.4 `widgets/message_markdown.rs`. Changes for Arco: math rendering
 // removed (no math widget dependency), Arco text colors, the copy icon path, and a variant for

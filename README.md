@@ -2,25 +2,29 @@
 
 Arco Mobile shows the conversations of a paired Arco host on Android and iOS. One Rust code base
 serves both platforms: the protocol and state live in [`core`](core), and the Makepad interface
-lives in [`app`](app). It is a separate Cargo workspace with its own lockfile, so nothing here
-changes the desktop build at the repository root.
+lives in [`app`](app). The desktop app, the core and the relay live in the
+[Arco repository](https://github.com/PPBOND/arco); this repository takes the RPC types and the
+relay transport from it at the revision named in [`Cargo.toml`](Cargo.toml).
 
 The phone is a thin client of the real Arco core. It reaches a computer in one of two ways:
 
 - **Through an Arco relay** (recommended, the path of the Kotlin and Swift controllers in
-  [`apps/mobile`](../mobile/README.md)). The phone scans or pastes the temporary `ARCO1.` invitation
-  the computer shows under Settings → Remote access → Add device, pairs with a fresh device key
+  [`apps/mobile`](https://github.com/PPBOND/arco/blob/main/apps/mobile/README.md)). The phone
+  scans or pastes the temporary `ARCO1.` invitation the computer shows under Settings → Remote
+  access → Add device, pairs with a fresh device key
   through a Noise handshake while both screens show the same five code groups, and afterwards
   authenticates every connection with that key, pinned to the computer's public key. The relay
   forwards encrypted records only. Transport, invitations and Noise come from
-  [`arco-relay-client`](../../crates/arco-relay-client), shared with the desktop and the other
-  controllers; see [the relay design](../../docs/design/relay/native_clients.md).
+  [`arco-relay-client`](https://github.com/PPBOND/arco/tree/main/crates/arco-relay-client),
+  shared with the desktop and the other controllers; see
+  [the relay design](https://github.com/PPBOND/arco/blob/main/docs/design/relay/native_clients.md).
 - **Directly** to a computer that serves paired devices itself (Tailscale Serve, a reverse proxy
   or the local network): `POST /api/auth/pair`, then `/api/ws` with the session.
 
 Both carry the same RPC frames: `app.hello`, then the paired-device subset of the
-[protocol](../../docs/API.md). Agents, tools, files and approvals stay on the host. The phone
-never starts a model request, runs a tool, injects text or calls a desktop-only method.
+[protocol](https://github.com/PPBOND/arco/blob/main/docs/API.md). Agents, tools, files and
+approvals stay on the host. The phone never starts a model request, runs a tool, injects text or
+calls a desktop-only method.
 
 ```mermaid
 flowchart LR
@@ -144,7 +148,8 @@ were copied into `app/src/kit` and adapted, which leaves out AITK, MCP, realtime
 
 ## Test
 
-Run from `apps/arco-mobile` with PowerShell 7 on Windows or a POSIX shell elsewhere.
+Run from the repository root with PowerShell 7 on Windows or a POSIX shell elsewhere. The first
+build fetches the Arco crates named in `Cargo.toml` from GitHub.
 
 ```text
 cargo test --locked -p arco-mobile-core
@@ -156,9 +161,10 @@ test binary of `arco-core`, which serves the real HTTP and WebSocket endpoints w
 No agent CLI runs and no quota is used.
 
 ```text
-# repository root (prepare the CPUI SDK first: node apps/windows-cpui/prepare-sdk.mjs)
+# in a checkout of https://github.com/PPBOND/arco at the revision in Cargo.toml
+# (prepare the CPUI SDK first: node apps/windows-cpui/prepare-sdk.mjs)
 cargo test --locked -p arco-core --test websocket --no-run
-# apps/arco-mobile, with the printed path of the websocket test binary
+# here, with the printed path of the websocket test binary
 ARCO_CORE_FIXTURE=<path> cargo test --locked -p arco-mobile-core --test real_core -- --ignored --test-threads=1
 ```
 

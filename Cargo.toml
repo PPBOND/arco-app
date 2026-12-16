@@ -1,5 +1,6 @@
-# Arco Mobile is a separate workspace so its Makepad, TLS and WebSocket dependencies never enter
-# the desktop lockfile at the repository root.
+# Arco Mobile builds on its own. The RPC types and the relay transport come from the Arco
+# repository at one revision, so the phone speaks exactly the protocol of that Arco: move the
+# revision forward together with the Arco release the app targets.
 [workspace]
 resolver = "3"
 members = ["core", "app"]
@@ -8,11 +9,13 @@ members = ["core", "app"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-repository = "https://github.com/PPBOND/arco"
+repository = "https://github.com/PPBOND/arco-app"
 publish = false
 
 [workspace.dependencies]
-arco-proto = { path = "../../crates/arco-proto" }
+arco-proto = { git = "https://github.com/PPBOND/arco.git", rev = "3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04" }
+arco-relay-client = { git = "https://github.com/PPBOND/arco.git", rev = "3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04" }
+arco-relay-channel = { git = "https://github.com/PPBOND/arco.git", rev = "3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 

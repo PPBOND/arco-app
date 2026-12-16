@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.png binary
+*.ttf binary
+# Upstream lines keep their trailing spaces so the patch applies to the pinned Makepad.
+android/*.patch whitespace=-blank-at-eol

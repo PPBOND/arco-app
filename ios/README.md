@@ -13,7 +13,7 @@ Simulator SDK. The Makepad revision uses the application delegate to create the 
 not implement `UIScene`. Verify compatibility before choosing a newer SDK. Use Python 3 and the
 repository Rust toolchain (stable, 1.100 or later).
 
-From `apps/arco-mobile` on Apple silicon:
+From the repository root on Apple silicon:
 
 ```sh
 xcodebuild -version

@@ -142,16 +142,8 @@ does not use (location, Bluetooth, audio, media, all packages). Arco Mobile need
 
 ## Build for iOS
 
-iOS needs macOS with Xcode. cargo-makepad builds the same crate:
-
-```text
-cargo makepad apple ios install-toolchain
-cargo makepad apple ios --org=<org id> --app=arco-mobile run-sim -p arco-mobile --release
-```
-
-Raw sockets are not subject to App Transport Security, but iOS asks for local network access
-before a socket reaches a LAN address; the bundle needs `NSLocalNetworkUsageDescription` for LAN
-hosts. Credentials use the Keychain through `security-framework`.
+See the [iOS build and verification guide](ios/README.md) for the simulator-first build of the same
+Rust executable, application bundle resources and outstanding runtime checks.
 
 ## Platform ownership
 

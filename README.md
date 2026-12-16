@@ -64,6 +64,7 @@ flowchart LR
 | `app/src/style.rs` | Colors, type and shared controls in the light style of Kettu's phone app |
 | `app/examples/dev_seed.rs` | Pairs a desktop development build with a local core |
 | `notices.py` | Writes THIRD_PARTY_NOTICES.txt for a build target from `cargo metadata` |
+| `fonts.py` | Replaces Makepad's Chinese and emoji fonts in a phone package with subsets |
 
 ## Behavior worth knowing
 
@@ -202,6 +203,10 @@ Rust executable, application bundle resources, license notices and outstanding r
 
 - Taking a new photo for a message; the picker offers the photos already on the phone.
 - A dark theme; the interface follows Kettu's light style.
+- Rare characters on phones. To keep the package small, phones carry the common Chinese
+  characters (GB2312 and Big5 level 1), kana, punctuation and symbols, and about 330 common
+  emoji (`fonts.py`). Other characters and emoji have no glyph there. The desktop build keeps
+  the full fonts.
 - Revoking this phone from the phone while a relay pairing still waits for the computer; remove it
   on the computer instead.
 - Image previews of host files, editing queued messages (cancel works), forks, rollback, search

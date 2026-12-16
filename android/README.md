@@ -74,12 +74,20 @@ page color with dark icons, so no black band covers the camera cutout. The build
 `target/makepad-android-apk/arco-mobile/apk/arco_mobile.apk`. Check that it contains
 `lib/arm64-v8a/libmakepad.so` and `assets/makepad/makepad_widgets/resources/`.
 
-## Add notices, sign for testing and verify
+## Shrink the fonts, add notices, sign for testing and verify
 
-From a staging directory, add the license files under `assets/licenses/`, align and sign with a
-throwaway test key. Keep the release signing key out of this process.
+Makepad bundles LXGW WenKai in two weights and Noto Color Emoji, about 48 MB before
+compression. `fonts.py` replaces them in the APK with subsets: the common Chinese characters of
+GB2312 and Big5 level 1, punctuation, symbols and kana, every character of the app's own text,
+and about 330 common emoji. The package shrinks from about 40 MB to about 12 MB. It needs
+fontTools.
+
+From a staging directory, subset the fonts, add the license files under `assets/licenses/`,
+align and sign with a throwaway test key. Keep the release signing key out of this process.
 
 ```sh
+pip install fonttools==4.60.1
+python3 apps/arco-mobile/fonts.py apk built.apk arco_mobile.apk   # built.apk from cargo-makepad
 python3 apps/arco-mobile/notices.py aarch64-linux-android assets/licenses/THIRD_PARTY_NOTICES.txt
 cp LICENSE apps/arco-mobile/NOTICE assets/licenses/ && cp -r apps/arco-mobile/LICENSES assets/licenses/
 aapt add arco_mobile.apk assets/licenses/...      # every file under assets/licenses
@@ -94,6 +102,8 @@ expression and license files, and each font Makepad bundles, with the copyright 
 font states. Then check:
 
 - `zipalign -c -p 4 test.apk` and `apksigner verify --verbose --print-certs test.apk`.
+- The fonts under `assets/makepad/makepad_fonts_*` are the subsets: LXGW WenKai about 5 MB per
+  weight and Noto Color Emoji under 1 MB.
 - `aapt dump badging test.apk`: `dev.arco.mobile`, version `0.1.0`, `sdkVersion:'30'`,
   `targetSdkVersion:'33'`, `native-code: 'arm64-v8a'`, the launcher icon,
   `android.permission.INTERNET` and `android.permission.CAMERA` as the only permissions, and the

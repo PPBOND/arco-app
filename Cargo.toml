@@ -18,8 +18,9 @@ serde_json = { version = "1", features = ["raw_value"] }
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
-codegen-units = 4
+# One codegen unit and full LTO keep the phone library small; only release builds pay the time.
+lto = "fat"
+codegen-units = 1
 strip = true
 panic = "abort"
 

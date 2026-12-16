@@ -28,6 +28,9 @@ Makepad (https://github.com/makepad/makepad, fork https://github.com/wyeworks/ma
   LXGW WenKai and Font Awesome Free under the SIL Open Font License 1.1 (LICENSES/OFL-1.1.txt),
   and Liberation Mono 1.04 under the GNU General Public License v2 with Red Hat's Liberation
   font exceptions (LICENSES/GPL-2.0.txt).
+  The Android and iOS packages carry subsets of LXGW WenKai and Noto Color Emoji made by
+  fonts.py. The subsets are Modified Versions under the SIL Open Font License 1.1; they keep
+  each font's name, copyright and license records, and neither font has a Reserved Font Name.
 
 Every other package the app links keeps its own license. notices.py writes
 THIRD_PARTY_NOTICES.txt for one build target from `cargo metadata`: each linked package with its

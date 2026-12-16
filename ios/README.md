@@ -38,7 +38,9 @@ it. Check bundle resources with the device build or with
 The pinned `cargo makepad apple ios … run-sim` writes device metadata and a default permission list,
 omits the bundle resource copy and immediately invokes Simulator installation. The Arco bundle
 includes `NSLocalNetworkUsageDescription` for user-selected LAN hosts and `NSCameraUsageDescription`
-for scanning the relay invitation or pairing QR code, in English and in `zh-Hans.lproj`. The Rust
+for scanning the relay invitation or pairing QR code, in English and in `zh-Hans.lproj`. The
+build replaces Makepad's Chinese and emoji fonts in the bundle with the subsets of `fonts.py`,
+which needs fontTools (`pip install fonttools==4.60.1`). The Rust
 transport makes direct sockets and enforces the shared HTTPS and private-IPv4 rules itself; relay
 connections verify the relay's certificate with the platform verifier. The interface language
 follows the first of `NSLocale.preferredLanguages`. The scan screen asks for the camera with

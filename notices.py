@@ -21,7 +21,7 @@ import sys
 WORKSPACE = Path(__file__).resolve().parent
 APP = "arco-mobile"
 # Arco's own crates; the repository LICENSE and the mobile NOTICE cover them.
-OWN = {"arco-mobile", "arco-mobile-core", "arco-proto"}
+OWN = {"arco-mobile", "arco-mobile-core", "arco-proto", "arco-relay-client", "arco-relay-channel"}
 LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|notice|copyright)([-._].*)?$", re.IGNORECASE)
 FONT = re.compile(r"\.(ttf|otf)$", re.IGNORECASE)
 # Fonts whose name table does not name their license, with what their publishers state.

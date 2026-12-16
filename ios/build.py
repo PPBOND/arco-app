@@ -52,6 +52,10 @@ def assemble(metadata, package, executable, target, sdk, platform_name, bundle, 
     bundle.mkdir()
     shutil.copy2(executable, bundle / APP)
     copy_resources(metadata, package, bundle)
+    # Phone bundles carry subsets of Makepad's Chinese and emoji fonts (see fonts.py).
+    sys.path.insert(0, str(WORKSPACE))
+    import fonts
+    fonts.rewrite_dir(bundle / "makepad")
     shutil.copy2(WORKSPACE / "NOTICE", bundle)
     shutil.copy2(WORKSPACE.parent.parent / "LICENSE", bundle)
     shutil.copytree(WORKSPACE / "LICENSES", bundle / "LICENSES")

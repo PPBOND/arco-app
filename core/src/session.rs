@@ -9,7 +9,10 @@
 //! answer is lost the session only asks again with `recoverOnly`, and it never resubmits on its
 //! own. The draft stays in the composer until the host confirms delivery.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
 use arco_proto::{
     AgentInfo, AuthState, ConfigOption, ContentBlock, ItemKind, Project, QueuedMessage,
@@ -271,7 +274,7 @@ pub struct Draft {
 }
 
 impl Draft {
-    fn content(&self) -> Vec<ContentBlock> {
+    pub(crate) fn content(&self) -> Vec<ContentBlock> {
         let mut content = vec![ContentBlock::Text {
             text: self.text.clone(),
         }];
@@ -281,7 +284,7 @@ impl Draft {
         }));
         content.extend(self.images.iter().map(|image| ContentBlock::Image {
             mime_type: image.mime_type.clone(),
-            data: Some(image.data.clone()),
+            data: Some(image.data.to_string()),
             uri: None,
         }));
         content
@@ -302,8 +305,12 @@ impl Draft {
 #[serde(rename_all = "camelCase")]
 pub struct DraftImage {
     pub mime_type: String,
-    /// The encoded image in base64, as the `image` block carries it.
-    pub data: String,
+    /// Names the file that keeps the image between restarts, beside the drafts file.
+    pub id: String,
+    /// The encoded image in base64, as the `image` block carries it. Shared, so saving drafts
+    /// copies no image, and never written into the drafts file itself (see `drafts`).
+    #[serde(skip)]
+    pub data: Arc<str>,
 }
 
 /// One submit, identified by its `clientMessageId`.
@@ -1385,7 +1392,8 @@ impl Session {
         }
         draft.images.push(DraftImage {
             mime_type: mime_type.to_owned(),
-            data: BASE64_STANDARD.encode(bytes),
+            id: random::hex(16),
+            data: BASE64_STANDARD.encode(bytes).into(),
         });
         self.drafts_changed();
         Ok(())

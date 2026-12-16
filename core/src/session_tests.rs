@@ -1310,10 +1310,14 @@ fn phone_images_follow_the_agent_and_the_limits() {
             uri: None,
         })
     );
-    // Images are saved with the draft and come back after a restart.
-    let saved = serde_json::to_string(&session.export_drafts()).unwrap();
+    // Images are saved beside the drafts and come back after a restart.
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::drafts::DraftStore::new(dir.path(), "host");
+    store.save(&session.export_drafts(), false).unwrap();
+    let (drafts, problem) = crate::drafts::DraftStore::new(dir.path(), "host").load();
+    assert_eq!(problem, None);
     let mut restarted = Session::new("device-1");
-    restarted.import_drafts(serde_json::from_str(&saved).unwrap());
+    restarted.import_drafts(drafts);
     assert_eq!(restarted.draft("fake:a"), Some(&draft));
 
     // An agent that does not take images refuses before anything is sent.

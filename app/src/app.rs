@@ -927,7 +927,7 @@ impl App {
             }
         };
         let mut session = Session::new(&record.device_id);
-        let store = DraftStore::new(&runtime.data_dir, &record.id);
+        let mut store = DraftStore::new(&runtime.data_dir, &record.id);
         let (drafts, problem) = store.load();
         session.import_drafts(drafts);
         // The file already holds what was just read.
@@ -1469,7 +1469,7 @@ impl App {
         else {
             return Ok(());
         };
-        let Some(store) = runtime.drafts.as_ref() else {
+        let Some(store) = runtime.drafts.as_mut() else {
             return Ok(());
         };
         let revision = active.session.drafts_revision();

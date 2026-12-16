@@ -1,20 +1,37 @@
 //! Drafts and send receipts of one host on disk.
 //!
-//! The file is the write-ahead record of every submit: the app hands a message to the connection
-//! only after its `clientMessageId`, target and content are saved, so after a crash or a cold start
-//! the phone can still ask the host about it instead of sending it twice. Each save replaces the
-//! whole file atomically, and a file that cannot be read is set aside rather than overwritten.
+//! The drafts file is the write-ahead record of every submit: the app hands a message to the
+//! connection only after its `clientMessageId`, target and content are saved, so after a crash or a
+//! cold start the phone can still ask the host about it instead of sending it twice. Each save
+//! replaces the whole file atomically, and a file that cannot be read is set aside rather than
+//! overwritten.
+//!
+//! Phone images stay out of that file. Each one is written once, under its ID, into a folder
+//! beside it, and the drafts file only names it, so typing in a draft with images rewrites a few
+//! kilobytes. An image file is written before the drafts file refers to it and deleted only after
+//! no saved draft refers to it any more, so a crash at any point leaves every reference readable.
 
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
 };
 
-use crate::session::Draft;
+use arco_proto::ContentBlock;
+
+use crate::session::{Attempt, Draft};
+
+/// How a saved receipt refers to an image file instead of carrying the image.
+const IMAGE_REFERENCE: &str = "arco-draft-image:";
 
 pub struct DraftStore {
     path: PathBuf,
+    images: PathBuf,
+    /// Image IDs with a file on disk.
+    stored: HashSet<String>,
+    /// Image files known to have reached storage.
+    synced: HashSet<String>,
 }
 
 impl DraftStore {
@@ -22,6 +39,9 @@ impl DraftStore {
     pub fn new(dir: &Path, host_id: &str) -> Self {
         Self {
             path: dir.join(format!("drafts-{host_id}.json")),
+            images: dir.join(format!("drafts-{host_id}.images")),
+            stored: HashSet::new(),
+            synced: HashSet::new(),
         }
     }
 
@@ -29,9 +49,54 @@ impl DraftStore {
         &self.path
     }
 
-    /// Reads the saved drafts, with a message when the file could not be used. An unreadable file
-    /// is renamed to `*.unreadable` first, so the next save cannot overwrite what is left of it.
-    pub fn load(&self) -> (BTreeMap<String, Draft>, Option<String>) {
+    /// Reads the saved drafts, with a message when something could not be used. An unreadable
+    /// file is renamed to `*.unreadable` first, so the next save cannot overwrite what is left of
+    /// it. Images whose file is gone are left out, and image files no draft names are deleted.
+    pub fn load(&mut self) -> (BTreeMap<String, Draft>, Option<String>) {
+        let (mut drafts, mut problem) = self.read_drafts();
+        let mut missing = 0;
+        for draft in drafts.values_mut() {
+            draft.images.retain_mut(|image| match self.read_image(&image.id) {
+                Some(data) => {
+                    image.data = data.into();
+                    true
+                }
+                None => {
+                    missing += 1;
+                    false
+                }
+            });
+            if let Some(attempt) = draft.attempt.as_mut() {
+                attempt.content.retain_mut(|block| match block {
+                    ContentBlock::Image { data, uri, .. } => {
+                        let Some(id) = uri.as_deref().and_then(|uri| uri.strip_prefix(IMAGE_REFERENCE))
+                        else {
+                            return true;
+                        };
+                        let Some(text) = self.read_image(id) else {
+                            missing += 1;
+                            return false;
+                        };
+                        *data = Some(text);
+                        *uri = None;
+                        true
+                    }
+                    _ => true,
+                });
+            }
+        }
+        if missing > 0 && problem.is_none() {
+            problem = Some(format!(
+                "{missing} attached image(s) of the saved drafts could not be read and were left out."
+            ));
+        }
+        self.stored = referenced(&drafts);
+        self.synced.clear();
+        self.delete_unreferenced_files();
+        (drafts, problem)
+    }
+
+    fn read_drafts(&self) -> (BTreeMap<String, Draft>, Option<String>) {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Default::default(),
@@ -60,43 +125,176 @@ impl DraftStore {
         }
     }
 
-    /// Replaces the file with `drafts`, or removes it when there are none. With `durable` the
-    /// data reaches storage before the old file is replaced; receipts of new submits need that,
-    /// plain typing does not.
-    pub fn save(&self, drafts: &BTreeMap<String, Draft>, durable: bool) -> io::Result<()> {
-        if drafts.is_empty() {
-            return match fs::remove_file(&self.path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            };
+    fn read_image(&self, id: &str) -> Option<String> {
+        if !is_image_id(id) {
+            return None;
         }
-        let bytes = serde_json::to_vec(drafts).map_err(io::Error::other)?;
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let staging = self.path.with_extension("json.tmp");
-        {
-            let mut file = fs::File::create(&staging)?;
-            io::Write::write_all(&mut file, &bytes)?;
-            if durable {
-                file.sync_all()?;
-            }
-        }
-        fs::rename(&staging, &self.path)
+        fs::read_to_string(self.images.join(id)).ok()
     }
 
-    /// Deletes the drafts of a host that was removed.
+    /// Replaces the drafts file with `drafts`, or removes it when there are none. With `durable`
+    /// the data, images included, reaches storage before the old file is replaced; receipts of
+    /// new submits need that, plain typing does not.
+    pub fn save(&mut self, drafts: &BTreeMap<String, Draft>, durable: bool) -> io::Result<()> {
+        for draft in drafts.values() {
+            for image in &draft.images {
+                self.keep_image(&image.id, &image.data, durable)?;
+            }
+        }
+        if drafts.is_empty() {
+            match fs::remove_file(&self.path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        } else {
+            let on_disk: BTreeMap<&String, Cow<Draft>> = drafts
+                .iter()
+                .map(|(key, draft)| (key, with_image_references(draft)))
+                .collect();
+            let bytes = serde_json::to_vec(&on_disk).map_err(io::Error::other)?;
+            write_atomically(&self.path, &bytes, durable)?;
+        }
+        let keep = referenced(drafts);
+        self.stored.retain(|id| keep.contains(id));
+        self.synced.retain(|id| keep.contains(id));
+        self.delete_unreferenced_files();
+        Ok(())
+    }
+
+    /// Writes an image file the first time its ID is saved, and flushes it to storage once
+    /// when a durable save needs it.
+    fn keep_image(&mut self, id: &str, data: &str, durable: bool) -> io::Result<()> {
+        if !is_image_id(id) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid image id"));
+        }
+        let path = self.images.join(id);
+        if !self.stored.contains(id) {
+            fs::create_dir_all(&self.images)?;
+            write_atomically(&path, data.as_bytes(), durable)?;
+            self.stored.insert(id.to_owned());
+            if durable {
+                self.synced.insert(id.to_owned());
+            }
+        } else if durable && !self.synced.contains(id) {
+            fs::File::open(&path)?.sync_all()?;
+            self.synced.insert(id.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Deletes image files that no saved draft names. A file that cannot be deleted now is
+    /// tried again on the next load.
+    fn delete_unreferenced_files(&self) {
+        let Ok(entries) = fs::read_dir(&self.images) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(|id| self.stored.contains(id)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Deletes the drafts and images of a host that was removed.
     pub fn remove(&self) -> io::Result<()> {
         match fs::remove_file(&self.path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        match fs::remove_dir_all(&self.images) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
     }
 }
 
+/// IDs come from `random::hex`; anything else never names a file.
+fn is_image_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn referenced(drafts: &BTreeMap<String, Draft>) -> HashSet<String> {
+    drafts
+        .values()
+        .flat_map(|draft| &draft.images)
+        .map(|image| image.id.clone())
+        .collect()
+}
+
+/// The draft as saved: a receipt's images become references to the image files. A draft is
+/// frozen while its receipt is unresolved, so the receipt's images are the draft's, in order.
+fn with_image_references(draft: &Draft) -> Cow<'_, Draft> {
+    let Some(attempt) = draft.attempt.as_ref() else {
+        return Cow::Borrowed(draft);
+    };
+    if !attempt
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image { data: Some(_), .. }))
+    {
+        return Cow::Borrowed(draft);
+    }
+    let mut images = draft.images.iter();
+    let content = attempt
+        .content
+        .iter()
+        .map(|block| {
+            let ContentBlock::Image {
+                mime_type,
+                data: Some(data),
+                ..
+            } = block
+            else {
+                return block.clone();
+            };
+            match images.next() {
+                Some(image) if *image.data == **data => ContentBlock::Image {
+                    mime_type: mime_type.clone(),
+                    data: None,
+                    uri: Some(format!("{IMAGE_REFERENCE}{}", image.id)),
+                },
+                // Not one of the draft's images: keep it in the file as it is.
+                _ => block.clone(),
+            }
+        })
+        .collect();
+    // Spelled out so that a new draft field cannot be left behind here.
+    Cow::Owned(Draft {
+        text: draft.text.clone(),
+        files: draft.files.clone(),
+        inserted: draft.inserted.clone(),
+        images: draft.images.clone(),
+        attempt: Some(Attempt {
+            client_message_id: attempt.client_message_id.clone(),
+            content,
+            target: attempt.target.clone(),
+            delivery: attempt.delivery,
+        }),
+    })
+}
+
+fn write_atomically(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let staging = path.with_extension("tmp");
+    {
+        let mut file = fs::File::create(&staging)?;
+        io::Write::write_all(&mut file, bytes)?;
+        if durable {
+            file.sync_all()?;
+        }
+    }
+    fs::rename(&staging, path)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
+    use crate::session::{Delivery, DraftImage, Target};
 
     fn drafts(text: &str) -> BTreeMap<String, Draft> {
         BTreeMap::from([(
@@ -108,14 +306,35 @@ mod tests {
         )])
     }
 
+    fn image(id: &str, data: &str) -> DraftImage {
+        DraftImage {
+            mime_type: "image/jpeg".into(),
+            id: id.into(),
+            data: data.into(),
+        }
+    }
+
+    fn image_files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir.join("drafts-abc.images"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
     #[test]
     fn drafts_round_trip_and_an_empty_set_removes_the_file() {
         let dir = tempfile::tempdir().unwrap();
-        let store = DraftStore::new(dir.path(), "abc");
+        let mut store = DraftStore::new(dir.path(), "abc");
         assert_eq!(store.load(), (BTreeMap::new(), None));
         store.save(&drafts("Hello"), true).unwrap();
         assert_eq!(store.load(), (drafts("Hello"), None));
-        assert!(!store.path().with_extension("json.tmp").exists());
+        assert!(!store.path().with_extension("tmp").exists());
         store.save(&BTreeMap::new(), false).unwrap();
         assert!(!store.path().exists());
         store.remove().unwrap();
@@ -124,7 +343,7 @@ mod tests {
     #[test]
     fn an_unreadable_file_is_kept_aside_and_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let store = DraftStore::new(dir.path(), "abc");
+        let mut store = DraftStore::new(dir.path(), "abc");
         fs::write(store.path(), b"{\"fake:a\": {\"text\": \"cut off").unwrap();
         let (loaded, problem) = store.load();
         assert!(loaded.is_empty());
@@ -141,9 +360,90 @@ mod tests {
     fn a_failed_save_reports_the_error() {
         let dir = tempfile::tempdir().unwrap();
         // A directory where the staging file should go makes the write fail.
-        let store = DraftStore::new(dir.path(), "abc");
-        fs::create_dir_all(store.path().with_extension("json.tmp")).unwrap();
+        let mut store = DraftStore::new(dir.path(), "abc");
+        fs::create_dir_all(store.path().with_extension("tmp")).unwrap();
         assert!(store.save(&drafts("Lost?"), true).is_err());
         assert!(!store.path().exists());
+    }
+
+    /// Typing in a draft with images rewrites the small drafts file, never the images.
+    #[test]
+    fn images_live_beside_the_drafts_file_and_are_written_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DraftStore::new(dir.path(), "abc");
+        let photo = "A".repeat(400 * 1024);
+        let mut saved = drafts("Look");
+        saved.get_mut("fake:a").unwrap().images =
+            vec![image("aa11", &photo), image("bb22", "Qk1Q")];
+        store.save(&saved, false).unwrap();
+        assert_eq!(image_files(dir.path()), ["aa11", "bb22"]);
+        let file = fs::read_to_string(store.path()).unwrap();
+        assert!(file.len() < 300, "{} bytes", file.len());
+        assert!(!file.contains("AAAA"));
+        let written = |id: &str| -> SystemTime {
+            fs::metadata(dir.path().join("drafts-abc.images").join(id))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        let first = written("aa11");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for text in ["Look a", "Look at", "Look at this"] {
+            saved.get_mut("fake:a").unwrap().text = text.into();
+            store.save(&saved, false).unwrap();
+        }
+        assert_eq!(written("aa11"), first, "the image file was not rewritten");
+        let (loaded, problem) = DraftStore::new(dir.path(), "abc").load();
+        assert_eq!(problem, None);
+        assert_eq!(loaded, saved);
+        assert_eq!(&*loaded["fake:a"].images[0].data, photo.as_str());
+    }
+
+    #[test]
+    fn receipts_refer_to_image_files_and_get_their_images_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DraftStore::new(dir.path(), "abc");
+        let mut saved = drafts("What is this?");
+        let draft = saved.get_mut("fake:a").unwrap();
+        draft.images = vec![image("cc33", "iVBORw==")];
+        draft.attempt = Some(Attempt {
+            client_message_id: "m1".into(),
+            content: draft.content(),
+            target: Target::Send {
+                thread_id: "fake:a".into(),
+            },
+            delivery: Delivery::Unconfirmed,
+        });
+        store.save(&saved, true).unwrap();
+        let file = fs::read_to_string(store.path()).unwrap();
+        assert!(file.contains("arco-draft-image:cc33"));
+        assert!(!file.contains("iVBORw=="));
+        let (loaded, problem) = DraftStore::new(dir.path(), "abc").load();
+        assert_eq!(problem, None);
+        assert_eq!(loaded, saved);
+    }
+
+    #[test]
+    fn image_files_go_once_no_saved_draft_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DraftStore::new(dir.path(), "abc");
+        let mut saved = drafts("Two");
+        saved.get_mut("fake:a").unwrap().images = vec![image("aa11", "QQ=="), image("bb22", "Qg==")];
+        store.save(&saved, false).unwrap();
+        saved.get_mut("fake:a").unwrap().images.remove(0);
+        store.save(&saved, false).unwrap();
+        assert_eq!(image_files(dir.path()), ["bb22"]);
+        // A file left by a crash between the two writes is cleaned up on the next start.
+        fs::write(dir.path().join("drafts-abc.images").join("dd44"), "QQ==").unwrap();
+        let (loaded, _) = DraftStore::new(dir.path(), "abc").load();
+        assert_eq!(loaded, saved);
+        assert_eq!(image_files(dir.path()), ["bb22"]);
+        // An image whose file is gone is left out and reported.
+        fs::remove_file(dir.path().join("drafts-abc.images").join("bb22")).unwrap();
+        let (loaded, problem) = DraftStore::new(dir.path(), "abc").load();
+        assert!(loaded["fake:a"].images.is_empty());
+        assert!(problem.unwrap().contains("1 attached image"));
+        DraftStore::new(dir.path(), "abc").remove().unwrap();
+        assert!(!dir.path().join("drafts-abc.images").exists());
     }
 }

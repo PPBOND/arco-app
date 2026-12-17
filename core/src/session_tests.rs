@@ -2324,6 +2324,24 @@ fn the_new_conversation_form_reads_its_folders_branch_and_changes() {
     let git = session.new_thread.git.as_ref().unwrap();
     assert_eq!(git.branch.as_deref(), Some("dev"));
     assert_eq!(git.files.len(), 2);
+
+    // A, B, then A again: the first answer for A comes last and is stale all the same.
+    session.begin_new_thread("/a");
+    let (first_a, _) = find(&sent(&mut session), "workspace.gitStatus");
+    session.begin_new_thread("/b");
+    sent(&mut session);
+    session.begin_new_thread("/a");
+    let (second_a, _) = find(&sent(&mut session), "workspace.gitStatus");
+    assert!(session.new_thread.git.is_none(), "nothing shown until the answer");
+    reply(&mut session, second_a, Ok(Reply::GitStatus(status("dev", 1))));
+    reply(&mut session, first_a, Ok(Reply::GitStatus(status("main", 9))));
+    let git = session.new_thread.git.as_ref().unwrap();
+    assert_eq!((git.branch.as_deref(), git.files.len()), (Some("dev"), 1));
+    // Opening the form again asks again; a failed answer shows no older state.
+    session.begin_new_thread("/a");
+    let (third_a, _) = find(&sent(&mut session), "workspace.gitStatus");
+    reply(&mut session, third_a, Err(Failure::Disconnected));
+    assert!(session.new_thread.git.is_none());
 }
 
 /// An edit the composer reports before it showed a changed draft lands in the part of the
@@ -2398,4 +2416,82 @@ fn saved_drafts_read_late_join_what_was_typed_since() {
             .iter()
             .any(|notice| notice.text.contains("查看会话"))
     );
+}
+
+/// A message that came back without a sure answer and without some of its pictures says both
+/// in one notice, so the note to check the conversation is never replaced by the other.
+#[test]
+fn the_note_to_check_and_the_lost_pictures_come_in_one_notice() {
+    let mut session = Session::new("device-1");
+    session.import_drafts(BTreeMap::from([(
+        "t".to_owned(),
+        Draft {
+            returning: vec![crate::session::Returning {
+                token: "x1".into(),
+                text: "Look at this".into(),
+                files: Vec::new(),
+                images: Vec::new(),
+                lost: 1,
+            }],
+            ..Default::default()
+        },
+    )]));
+    let notices = session.take_notices();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].text.contains("查看会话"), "{}", notices[0].text);
+    assert!(notices[0].text.contains("图片"), "{}", notices[0].text);
+    assert_eq!(session.draft("t").unwrap().text, "Look at this");
+}
+
+/// An `agents.refresh` answered after the host's newer agent events does not take the agents
+/// back to older limits; without such events its answer is the list.
+#[test]
+fn a_late_refresh_answer_keeps_the_newer_limits_of_an_event() {
+    let at = |id: &str, updated: i64| AgentInfo {
+        rate_limits_updated_at: Some(updated),
+        ..agent(id, AuthState::Ok)
+    };
+    let mut session = ready();
+    let (list, _) = find(&sent(&mut session), "agents.list");
+    reply(
+        &mut session,
+        list,
+        Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
+            agents: vec![at("a", 50)],
+        })),
+    );
+    session.refresh_agents().unwrap();
+    let (refresh, _) = find(&sent(&mut session), "agents.refresh");
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::AgentChanged {
+        agent: at("a", 200),
+    })));
+    reply(
+        &mut session,
+        refresh,
+        Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
+            agents: vec![at("a", 100), at("b", 100)],
+        })),
+    );
+    let updated = |session: &Session, id: &str| {
+        session
+            .agents
+            .iter()
+            .find(|agent| agent.id == id)
+            .and_then(|agent| agent.rate_limits_updated_at)
+    };
+    assert_eq!(updated(&session, "a"), Some(200));
+    assert_eq!(updated(&session, "b"), Some(100), "an agent only the answer knows");
+    assert!(!session.refreshing_agents());
+    // No event meanwhile: the answer is the list.
+    session.refresh_agents().unwrap();
+    let (refresh, _) = find(&sent(&mut session), "agents.refresh");
+    reply(
+        &mut session,
+        refresh,
+        Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
+            agents: vec![at("a", 300)],
+        })),
+    );
+    assert_eq!(session.agents.len(), 1);
+    assert_eq!(updated(&session, "a"), Some(300));
 }

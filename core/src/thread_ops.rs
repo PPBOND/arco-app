@@ -874,20 +874,19 @@ impl Session {
     }
 
     /// Brings the message `token` back into the draft `key`, ahead of what the user typed
-    /// meanwhile. A message comes back once: with its answer, or after a restart.
-    fn bring_back(&mut self, key: &str, token: &str) {
+    /// meanwhile. A message comes back once: with its answer, or after a restart. Returns how
+    /// many of its pictures could not come back, for the caller's notice.
+    fn bring_back(&mut self, key: &str, token: &str) -> usize {
         let Some(draft) = self.drafts.get_mut(key) else {
-            return;
+            return 0;
         };
         let Some(index) = draft.returning.iter().position(|back| back.token == token) else {
-            return;
+            return 0;
         };
         let back = draft.returning.remove(index);
         let lost = put_back(draft, back);
         self.drafts_changed();
-        if lost > 0 {
-            self.notify_lost_images();
-        }
+        lost
     }
 
     /// Forgets the message `token` on its way back into the draft `key`: it stays in the
@@ -909,6 +908,24 @@ impl Session {
                 "Some images could not be put back. Add them again."
             ),
         );
+    }
+
+    /// Tells the user to check the conversation before sending a message that came back without
+    /// a sure answer, in one notice with the pictures that could not come back, so neither
+    /// hides the other.
+    fn notify_check(&mut self, text: &str, lost: usize) {
+        let text = if lost > 0 {
+            format!(
+                "{text}{}",
+                tr!(
+                    "有图片没能放回，请重新添加。",
+                    " Some images could not be put back; add them again."
+                )
+            )
+        } else {
+            text.to_owned()
+        };
+        self.notify(NoticeKind::Info, text);
     }
 
     /// A request that would take a message out of the conversation waits in the outbox. The
@@ -996,16 +1013,13 @@ impl Session {
         if returned == 0 {
             return;
         }
-        self.notify(
-            NoticeKind::Info,
+        self.notify_check(
             tr!(
                 "上次编辑或取回的消息没等到电脑的答复，已放回输入框。发送前请先查看会话。",
                 "A message edited or taken back last time got no answer from the host. It is back in the composer; check the conversation before sending it."
             ),
+            lost,
         );
-        if lost > 0 {
-            self.notify_lost_images();
-        }
     }
 
     /// Settles an edit in the draft of the conversation it was sent from, wherever the user is
@@ -1026,20 +1040,22 @@ impl Session {
         };
         match result {
             Ok(_) => {
-                self.bring_back(thread_id, token);
+                if self.bring_back(thread_id, token) > 0 {
+                    self.notify_lost_images();
+                }
                 // The host announces the change with `app.resync` too; reload either way.
                 if open {
                     self.reopen_thread();
                 }
             }
             Err(failure) if failure.is_uncertain() => {
-                self.bring_back(thread_id, token);
-                self.notify(
-                    NoticeKind::Info,
+                let lost = self.bring_back(thread_id, token);
+                self.notify_check(
                     tr!(
                         "编辑时连接断开了。消息已放回输入框，发送前请先查看会话。",
                         "The connection dropped while editing. The message is back in the composer; check the conversation before sending it."
                     ),
+                    lost,
                 );
             }
             Err(failure) => {
@@ -1570,7 +1586,9 @@ impl Session {
         }
         let failure = match result {
             Ok(_) => {
-                self.bring_back(thread_id, token);
+                if self.bring_back(thread_id, token) > 0 {
+                    self.notify_lost_images();
+                }
                 return;
             }
             Err(failure) => failure,
@@ -1580,13 +1598,13 @@ impl Session {
         }
         let text = match failure.code() {
             _ if failure.is_uncertain() => {
-                self.bring_back(thread_id, token);
-                self.notify(
-                    NoticeKind::Info,
+                let lost = self.bring_back(thread_id, token);
+                self.notify_check(
                     tr!(
                         "无法确认是否已移出队列。消息已放回输入框，发送前请先查看会话。",
                         "Could not confirm that it left the queue. The message is back in the composer; check the conversation before sending it."
                     ),
+                    lost,
                 );
                 return;
             }

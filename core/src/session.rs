@@ -609,6 +609,9 @@ pub struct NewThread {
     pub cwd: Option<String>,
     /// The Git state of `cwd`: its branch and uncommitted changes, when it is a repository.
     pub git: Option<GitStatusResult>,
+    /// The request of the newest Git state asked for: an older answer, even for the same folder
+    /// left and opened again, is stale.
+    git_asked: Option<u64>,
     pub agent_id: Option<String>,
     pub options: Option<AgentOptionsResult>,
     pub loading: bool,
@@ -643,9 +646,11 @@ pub struct Preview {
 
 #[derive(Debug, Clone)]
 enum Pending {
-    Agents(u64),
-    /// `agents.refresh`: the host detects its agents again and reads their limits anew.
-    AgentsRefresh,
+    /// `agents.list` of a home generation, with the agent events seen when it was asked.
+    Agents(u64, u64),
+    /// `agents.refresh`: the host detects its agents again and reads their limits anew. With
+    /// the agent events seen when it was asked.
+    AgentsRefresh(u64),
     Projects(u64),
     Active(u64),
     Recent(u64),
@@ -734,6 +739,9 @@ pub struct Session {
     info: Option<AppInfo>,
     visible: bool,
     pub agents: Vec<AgentInfo>,
+    /// Agent events seen on this connection: an answer to `agents.list` or `agents.refresh`
+    /// made before one of them may hold older readings than the event did.
+    agent_events: u64,
     pub projects: Vec<Project>,
     pub list: ThreadList,
     /// Conversations running or waiting for the user in every project (`threads.active`), the
@@ -772,6 +780,7 @@ impl Session {
             info: None,
             visible: true,
             agents: Vec::new(),
+            agent_events: 0,
             projects: Vec::new(),
             list: ThreadList::default(),
             active: Vec::new(),
@@ -1071,7 +1080,7 @@ impl Session {
             "agents.list",
             &Empty {},
             ReplyKind::Agents,
-            Pending::Agents(self.home_generation),
+            Pending::Agents(self.home_generation, self.agent_events),
         );
         self.request(
             "projects.list",
@@ -1112,39 +1121,69 @@ impl Session {
             "agents.refresh",
             &Empty {},
             ReplyKind::Agents,
-            Pending::AgentsRefresh,
+            Pending::AgentsRefresh(self.agent_events),
         );
         self.touch();
         Ok(())
+    }
+
+    /// Takes the agents an answer lists. When the host reported agents in events while the
+    /// answer was on its way, those reports are as new as the answer or newer: an agent keeps
+    /// what an event said unless the answer read its limits later, and agents only the answer
+    /// knows are added.
+    fn take_agents(&mut self, agents: Vec<AgentInfo>, events: u64) {
+        if events == self.agent_events {
+            self.agents = agents;
+            return;
+        }
+        for agent in agents {
+            match self.agents.iter_mut().find(|known| known.id == agent.id) {
+                Some(known) => {
+                    let later = match (agent.rate_limits_updated_at, known.rate_limits_updated_at) {
+                        (Some(answer), Some(event)) => answer > event,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    if later {
+                        *known = agent;
+                    }
+                }
+                None => self.agents.push(agent),
+            }
+        }
     }
 
     /// An `agents.refresh` waits for its answer.
     pub fn refreshing_agents(&self) -> bool {
         self.pending
             .values()
-            .any(|pending| matches!(pending, Pending::AgentsRefresh))
+            .any(|pending| matches!(pending, Pending::AgentsRefresh(_)))
     }
 
     /// The agents of this connection have not arrived yet.
     pub fn loading_agents(&self) -> bool {
         self.pending
             .values()
-            .any(|pending| matches!(pending, Pending::Agents(_)))
+            .any(|pending| matches!(pending, Pending::Agents(..)))
     }
 
     /// A removal or a restore overtook the lists on their way: each page replaces a whole list,
     /// so one the host made before would drop or bring back the conversation again. Asks for
     /// them anew; the pages on their way then count as stale.
     fn reload_overtaken_lists(&mut self) {
-        let waiting = self.pending.values().any(|pending| {
+        if self.lists_waiting() {
+            self.refresh();
+        }
+    }
+
+    /// A page of the conversation lists waits for its answer.
+    fn lists_waiting(&self) -> bool {
+        self.pending.values().any(|pending| {
             matches!(
                 pending,
                 Pending::Active(_) | Pending::Recent(_) | Pending::Threads { .. }
             )
-        });
-        if waiting {
-            self.refresh();
-        }
+        })
     }
 
     /// A root conversation the lists show: not a linked child, not automated, not archived and
@@ -1267,8 +1306,11 @@ impl Session {
         for summary in summaries {
             // A conversation restored after a removal comes back here. Its removal mark stays
             // until every request sent before the removal is answered: `on_reply` strips those
-            // answers, which could otherwise put an older state over the restored one.
-            restored |= self.workbench.removals.contains_key(&summary.id);
+            // answers, which could otherwise put an older state over the restored one. List
+            // pages asked for after the removal but made before the restore would drop it again,
+            // so a restore asks for the lists anew while any of them waits.
+            restored |= self.workbench.removals.contains_key(&summary.id)
+                | self.workbench.removed_lately.remove(&summary.id);
             self.workbench.upserted(&summary);
             if let Some(thread) = self.thread.as_mut()
                 && thread.id == summary.id
@@ -1640,9 +1682,11 @@ impl Session {
             }
             ServerEvent::AgentsUpdated { agents } => {
                 self.agents = agents;
+                self.agent_events += 1;
                 self.touch();
             }
             ServerEvent::AgentChanged { agent } => {
+                self.agent_events += 1;
                 if let Some(known) = self.agents.iter_mut().find(|known| known.id == agent.id) {
                     *known = agent;
                     self.touch();
@@ -1663,24 +1707,28 @@ impl Session {
             return;
         };
         let result = result.map(|reply| self.workbench.strip_removed(id, reply));
-        // A removal mark matters only while a request sent before it waits for its answer.
+        // A removal mark matters only while a request sent before it waits for its answer, and
+        // a removal waits for its restore only while a list page does.
         let oldest = self.pending.keys().min().copied().unwrap_or(self.next_id);
         self.workbench.prune_removals(oldest);
+        if !self.lists_waiting() {
+            self.workbench.removed_lately.clear();
+        }
         match pending {
-            Pending::Agents(generation) => {
+            Pending::Agents(generation, events) => {
                 if generation != self.home_generation {
                     return;
                 }
                 if let Ok(Reply::Agents(result)) = result {
-                    self.agents = result.agents;
+                    self.take_agents(result.agents, events);
                     if self.new_thread.cwd.is_some() && self.new_thread.agent_id.is_none() {
                         self.pick_default_agent();
                     }
                 }
             }
-            Pending::AgentsRefresh => match result {
+            Pending::AgentsRefresh(events) => match result {
                 Ok(Reply::Agents(result)) => {
-                    self.agents = result.agents;
+                    self.take_agents(result.agents, events);
                     self.notify(
                         NoticeKind::Info,
                         tr!(
@@ -1933,12 +1981,18 @@ impl Session {
                 }
             }
             Pending::NewThreadGit { cwd } => {
-                if self.new_thread.cwd.as_deref() == Some(cwd.as_str())
-                    && let Ok(Reply::GitStatus(status)) = result
+                if self.new_thread.git_asked != Some(id)
+                    || self.new_thread.cwd.as_deref() != Some(cwd.as_str())
                 {
-                    self.new_thread.git = Some(status);
-                    self.touch();
+                    return;
                 }
+                self.new_thread.git_asked = None;
+                // A failed check shows nothing rather than an older state.
+                self.new_thread.git = match result {
+                    Ok(Reply::GitStatus(status)) => Some(status),
+                    _ => None,
+                };
+                self.touch();
             }
             Pending::GitStatus { generation } => {
                 if self.files.generation != generation {
@@ -2892,11 +2946,14 @@ impl Session {
         if self.new_thread.agent_id.is_none() {
             self.pick_default_agent();
         }
-        // The project card shows the folder's branch and its uncommitted changes.
+        // The project card shows the folder's branch and its uncommitted changes, asked for
+        // again each time the form opens; until the answer, it shows none.
         if self.ready().is_ok() {
             let params = WorkspacePathParams {
                 cwd: cwd.to_owned(),
             };
+            self.new_thread.git = None;
+            self.new_thread.git_asked = Some(self.next_id);
             self.request(
                 "workspace.gitStatus",
                 &params,

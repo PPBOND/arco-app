@@ -687,14 +687,19 @@ pub fn apply_outcomes(state: &mut AppState) {
 pub fn failure_in_view(state: &AppState) -> bool {
     state.screen == Screen::Chat
         && state.viewer.is_none()
-        // A sheet, a question or a dialog over the end of the conversation hides it too.
+        // A sheet, a question or a dialog over the end of the conversation hides it too, and so
+        // do the side question panel and the file rewind dialog.
         && state.picker.is_none()
         && state.questions.is_none()
         && state.confirm.is_none()
         && !crate::workbench::has_overlay(state)
-        && state
-            .session()
-            .is_some_and(|session| session.unacknowledged_failure().is_some())
+        && state.session().is_some_and(|session| {
+            session.unacknowledged_failure().is_some()
+                && session
+                    .thread
+                    .as_ref()
+                    .is_none_or(|thread| !thread.ops.side.open && thread.ops.rewind.is_none())
+        })
 }
 
 /// The failure counted as seen: in view, with the end of the conversation, where it is drawn,
@@ -1534,6 +1539,14 @@ mod tests {
         state.picker = Some(Picker::Chat(ChatSheet::Menu));
         assert!(!failure_in_view(&state));
         state.picker = None;
+        // The side question panel and the rewind dialog cover the end of the conversation.
+        session_in(&mut state).open_side();
+        assert_eq!(failure_seen(&state, true), None);
+        session_in(&mut state).close_side();
+        session_in(&mut state).begin_rewind("u2").unwrap();
+        assert_eq!(failure_seen(&state, true), None);
+        session_in(&mut state).close_rewind();
+        session_in(&mut state).take_outbox();
         // Back on the conversation, read higher up, the failure at the end is not seen yet.
         assert!(failure_in_view(&state));
         assert_eq!(failure_seen(&state, false), None);

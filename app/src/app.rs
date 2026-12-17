@@ -2148,16 +2148,28 @@ impl App {
         }
     }
 
-    /// Shows the session's notices as one toast: the last error, or else the last notice.
+    /// Shows the session's notices as one toast: each different one once, the errors first and
+    /// at most three, so a note to check the conversation is not hidden by another notice that
+    /// arrived with it.
     fn show_notices(&mut self, notices: &[Notice]) {
-        if let Some(notice) = notices
+        let error = notices.iter().any(|notice| notice.kind == NoticeKind::Error);
+        let mut texts: Vec<&str> = Vec::new();
+        let ordered = notices
             .iter()
-            .rev()
-            .find(|notice| notice.kind == NoticeKind::Error)
-            .or_else(|| notices.last())
-        {
-            self.state
-                .toast(notice.text.clone(), notice.kind == NoticeKind::Error);
+            .filter(|notice| notice.kind == NoticeKind::Error)
+            .chain(
+                notices
+                    .iter()
+                    .filter(|notice| notice.kind != NoticeKind::Error),
+            );
+        for notice in ordered {
+            if !texts.contains(&notice.text.as_str()) {
+                texts.push(&notice.text);
+            }
+        }
+        texts.truncate(3);
+        if !texts.is_empty() {
+            self.state.toast(texts.join("\n"), error);
         }
     }
 

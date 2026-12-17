@@ -727,7 +727,7 @@ fn usage_hello(session: &Session, agents: &[&AgentInfo], now: i64) -> Row {
     }
     if let Some((agent, limit)) = fullest(agents, now) {
         let used = percent(limit);
-        let window = window_label(&limit.label, agent);
+        let window = window_label(&limit.label, &agent.id, &agent.name);
         let line = match limit.resets_at {
             Some(at) => trf!(
                 "{window} · {}后重置",
@@ -850,18 +850,44 @@ fn thread_rows(state: &AppState, frame: Frame) -> Vec<Row> {
                 let source = source_text(agent, live);
                 agent_card(&mut rows, agent, limits, source, frame);
             }
-            None => rows.push(Row::Note(
-                tr!(
-                    "电脑没有列出这个会话的智能体。",
-                    "The computer does not list this conversation's agent."
-                )
-                .to_owned(),
-            )),
+            None => {
+                let id = thread
+                    .summary
+                    .as_ref()
+                    .map_or("", |summary| summary.agent_id.as_str());
+                unlisted_limits(&mut rows, usage, id, frame);
+            }
         }
     }
     rows.push(Row::AllLimits);
     rows.push(Row::Tail);
     rows
+}
+
+/// The limits of a conversation whose agent the computer does not list: those the conversation
+/// reported, as the tray shows them, or a note when it reported none.
+fn unlisted_limits(rows: &mut Vec<Row>, usage: &ThreadUsage, id: &str, frame: Frame) {
+    let (limits, _) = prompt_input::conversation_limits(Some(usage), None);
+    let unlisted = tr!(
+        "电脑没有列出这个会话的智能体。",
+        "The computer does not list this conversation's agent."
+    );
+    if limits.is_empty() {
+        rows.push(Row::Note(unlisted.to_owned()));
+        return;
+    }
+    rows.push(Row::Head {
+        title: id.to_owned(),
+        detail: String::new(),
+    });
+    for (index, limit) in limits.iter().enumerate() {
+        rows.push(Row::Window(window(limit, id, id, frame, index > 0)));
+    }
+    rows.push(Row::Meta(trf!(
+        "这个会话报告的额度。{unlisted}",
+        "Limits this conversation reported. {unlisted}"
+    )));
+    rows.push(Row::End);
 }
 
 /// "Codex · GPT-5": the agent and the model the conversation uses.
@@ -1048,7 +1074,7 @@ fn agent_card(
         tone,
     });
     for (index, limit) in limits.iter().enumerate() {
-        rows.push(Row::Window(window(limit, agent, frame, index > 0)));
+        rows.push(Row::Window(window(limit, &agent.id, &agent.name, frame, index > 0)));
     }
     rows.push(Row::Meta(if limits.is_empty() {
         tr!("还没有读到额度。", "No rate limit readings yet.").to_owned()
@@ -1058,7 +1084,8 @@ fn agent_card(
     rows.push(Row::End);
 }
 
-fn window(limit: &RateLimit, agent: &AgentInfo, frame: Frame, divider: bool) -> Window {
+/// One limit window of the agent `id` named `name`.
+fn window(limit: &RateLimit, id: &str, name: &str, frame: Frame, divider: bool) -> Window {
     let used = percent(limit);
     let phase = if limit.resets_at.is_some_and(|at| at <= frame.now) {
         Phase::Turned
@@ -1072,7 +1099,7 @@ fn window(limit: &RateLimit, agent: &AgentInfo, frame: Frame, divider: bool) -> 
     let tag = if phase == Phase::Open { 0.0 } else { 90.0 };
     let columns = text::columns(frame.width - 140.0 - tag, 11.0).max(8);
     Window {
-        label: text::one_line(&window_label(&limit.label, agent), columns),
+        label: text::one_line(&window_label(&limit.label, id, name), columns),
         percent: trf!("已用 {used}%", "{used}% used"),
         // Kettu keeps a sliver of the bar for any use at all.
         share: if used == 0 {
@@ -1175,7 +1202,7 @@ fn percent(limit: &RateLimit) -> u32 {
 /// A window as people say it: "five_hour" reads "5 小时", "seven_day_opus" "7 天 · Opus",
 /// "Gemini Models (7d)" "Gemini Models · 7 天", and "codex (5h)" "5 小时" on Codex's own card.
 /// Anything else stays as the agent wrote it.
-fn window_label(label: &str, agent: &AgentInfo) -> String {
+fn window_label(label: &str, id: &str, name: &str) -> String {
     let label = label.trim();
     let (group, inner) = match label
         .strip_suffix(')')
@@ -1187,9 +1214,7 @@ fn window_label(label: &str, agent: &AgentInfo) -> String {
     let Some(span) = span(inner) else {
         return label.to_owned();
     };
-    let own = |group: &str| {
-        group.eq_ignore_ascii_case(&agent.id) || group.eq_ignore_ascii_case(&agent.name)
-    };
+    let own = |group: &str| group.eq_ignore_ascii_case(id) || group.eq_ignore_ascii_case(name);
     match group.filter(|group| !group.is_empty() && !own(group)) {
         Some(group) => format!("{group} · {span}"),
         None => span,
@@ -1608,7 +1633,7 @@ mod tests {
             ("", ""),
         ];
         for (label, expected) in cases {
-            assert_eq!(window_label(label, &codex), expected, "{label}");
+            assert_eq!(window_label(label, &codex.id, &codex.name), expected, "{label}");
         }
     }
 
@@ -1656,7 +1681,8 @@ mod tests {
         let codex = agent("codex", Vec::new());
         let open = window(
             &limit("five_hour", 42.4, Some(NOW + 90 * MINUTE)),
-            &codex,
+            &codex.id,
+            &codex.name,
             frame(),
             false,
         );
@@ -1668,7 +1694,8 @@ mod tests {
         assert_eq!(open.reset, "1 小时 30 分后重置 · 12月16日 周二 17:30");
         let full = window(
             &limit("weekly", 100.0, Some(NOW + DAY)),
-            &codex,
+            &codex.id,
+            &codex.name,
             frame(),
             true,
         );
@@ -1676,29 +1703,30 @@ mod tests {
         assert!(full.divider);
         let turned = window(
             &limit("weekly", 100.0, Some(NOW - 1)),
-            &codex,
+            &codex.id,
+            &codex.name,
             frame(),
             false,
         );
         assert_eq!(turned.phase, Phase::Turned);
-        let tiny = window(&limit("weekly", 0.4, None), &codex, frame(), false);
+        let tiny = window(&limit("weekly", 0.4, None), &codex.id, &codex.name, frame(), false);
         assert!(tiny.share.abs() < 1e-9);
         assert_eq!(tiny.reset, "");
-        let sliver = window(&limit("weekly", 1.0, None), &codex, frame(), false);
+        let sliver = window(&limit("weekly", 1.0, None), &codex.id, &codex.name, frame(), false);
         assert!((sliver.share - 0.02).abs() < 1e-9);
         assert_eq!(Level::of(69), Level::Low);
         assert_eq!(Level::of(70), Level::High);
         assert_eq!(Level::of(90), Level::Full);
         // Beside its tag, a long label is cut on a narrow phone and whole on a wide screen.
         let gemini = limit("Gemini Models (7d)", 100.0, Some(NOW + DAY));
-        let narrow = window(&gemini, &codex, frame(), false);
+        let narrow = window(&gemini, &codex.id, &codex.name, frame(), false);
         assert!(narrow.label.ends_with('…'), "{}", narrow.label);
         let wide = Frame {
             width: 600.0,
             ..frame()
         };
         assert_eq!(
-            window(&gemini, &codex, wide, false).label,
+            window(&gemini, &codex.id, &codex.name, wide, false).label,
             "Gemini Models · 7 天"
         );
     }
@@ -1887,6 +1915,23 @@ mod tests {
         let (limits, live) = prompt_input::conversation_limits(Some(&usage), Some(&external));
         assert!(!live);
         assert!((limits[0].used_percent - 40.0).abs() < f64::EPSILON);
+    }
+
+    /// A conversation whose agent the computer does not list still shows the limits it
+    /// reported, like the tray; without any it says why there are none.
+    #[test]
+    fn an_unlisted_agent_shows_the_limits_its_conversation_reported() {
+        let usage = ThreadUsage {
+            rate_limits: vec![limit("five_hour", 30.0, None)],
+            ..Default::default()
+        };
+        let mut rows = Vec::new();
+        unlisted_limits(&mut rows, &usage, "fake", frame());
+        assert!(matches!(&rows[0], Row::Head { title, .. } if title == "fake"));
+        assert!(matches!(&rows[1], Row::Window(window) if window.percent == "已用 30%"));
+        let mut rows = Vec::new();
+        unlisted_limits(&mut rows, &ThreadUsage::default(), "fake", frame());
+        assert!(matches!(&rows[..], [Row::Note(text)] if text.contains("没有列出")));
     }
 
     #[test]

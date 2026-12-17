@@ -8,6 +8,8 @@
 //! fragments of other glyphs and the app redraws without end. A row therefore never carries more
 //! than [`PART_WEIGHT`].
 
+use unicode_segmentation::UnicodeSegmentation;
+
 /// Limit both glyph count and height. A newline consumes about one phone line,
 /// even if the preceding line has only a few characters.
 pub const PART_WEIGHT: usize = 192;
@@ -370,41 +372,49 @@ fn line_pieces_with_limit(lines: &[&str], joint: &str, limit: usize) -> Vec<Stri
 /// sentence only when a piece is full.
 fn sentences(line: &str, limit: usize) -> Vec<String> {
     const ENDS: &[char] = &['。', '！', '？', '；', '…', '.', '!', '?', ';'];
+    let closing = |grapheme: &str| grapheme.starts_with(no_break_before);
     let mut out: Vec<String> = Vec::new();
     let mut piece = String::new();
     let mut weight = 0;
     // The weight of the piece pushed last.
     let mut last_weight = 0;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        let width = char_cost(ch);
+    // Whole characters as the reader sees them: an accent with its letter, a flag, a keycap or
+    // an emoji with its variation selector are never cut apart.
+    let mut graphemes = line.graphemes(true).peekable();
+    while let Some(grapheme) = graphemes.next() {
+        let width = eighths(grapheme);
         // A space right after a cut stays with the piece before it, where the end of a line
         // hides it, instead of indenting the next piece.
         if piece.is_empty()
-            && ch == ' '
+            && grapheme == " "
             && last_weight + width <= limit
             && let Some(last) = out.last_mut()
         {
-            last.push(ch);
+            last.push(' ');
             last_weight += width;
             continue;
         }
         if weight + width > limit {
-            // A piece starts a row, and no row starts with a closing mark: the character
-            // before the mark goes along into the next piece, which keeps both under the limit.
-            // So does a cut inside a character: a mark joining the one before it.
+            // A piece starts a row, and no row starts with a closing mark: the characters before
+            // the mark go along into the next piece, up to one that can start a row and only as
+            // many as keep both under the limit. A run of closing marks too long for that is
+            // cut where it must be.
             let mut carried = String::new();
-            if no_break_before(ch) || joins_previous(ch) || piece.ends_with('\u{200D}') {
-                // Closing marks before it go along too, up to a character that can start a row.
-                loop {
-                    let more = take_last_character(&mut piece);
-                    if more.is_empty() {
+            if closing(grapheme) {
+                while let Some((at, last)) = piece.grapheme_indices(true).next_back() {
+                    if at == 0 || eighths(&carried) + eighths(last) + width > limit {
                         break;
                     }
-                    carried.insert_str(0, &more);
-                    if !carried.starts_with(no_break_before) {
+                    let last = piece.split_off(at);
+                    carried.insert_str(0, &last);
+                    if !closing(&last) {
                         break;
                     }
+                }
+                // Marks alone would still start the next piece: leave them where they were.
+                if closing(&carried) {
+                    piece.push_str(&carried);
+                    carried.clear();
                 }
             }
             let carried_weight = eighths(&carried);
@@ -413,11 +423,11 @@ fn sentences(line: &str, limit: usize) -> Vec<String> {
             piece = carried;
             weight = carried_weight;
         }
-        piece.push(ch);
+        piece.push_str(grapheme);
         weight += width;
         // Nor is a sentence cut off from a closing mark that follows its end.
-        let closing_next = chars.peek().copied().is_some_and(no_break_before);
-        if ENDS.contains(&ch) && weight * 4 >= limit * 3 && !closing_next {
+        let closing_next = graphemes.peek().is_some_and(|next| closing(next));
+        if grapheme.starts_with(ENDS) && weight * 4 >= limit * 3 && !closing_next {
             last_weight = weight;
             out.push(std::mem::take(&mut piece));
             weight = 0;
@@ -427,33 +437,6 @@ fn sentences(line: &str, limit: usize) -> Vec<String> {
         out.push(piece);
     }
     out
-}
-
-/// A mark that belongs to the character before it: an accent, a variation selector, an emoji's
-/// skin tone or the joiner between the parts of an emoji.
-fn joins_previous(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0300}'..='\u{036F}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}'
-    )
-}
-
-/// Takes the last character off `piece`, with the marks that join it, unless it is all the
-/// piece holds.
-fn take_last_character(piece: &mut String) -> String {
-    let mut start = piece.len();
-    let mut chars = piece.char_indices().rev().peekable();
-    while let Some((index, ch)) = chars.next() {
-        start = index;
-        let joined_to_previous = chars.peek().is_some_and(|&(_, before)| before == '\u{200D}');
-        if !joins_previous(ch) && !joined_to_previous {
-            break;
-        }
-    }
-    if start == 0 {
-        return String::new();
-    }
-    piece.split_off(start)
 }
 
 #[cfg(test)]
@@ -501,6 +484,25 @@ mod tests {
         // The accent stays with its letter.
         let parts = plain_parts(&format!("{}a\u{301}，b", "甲".repeat(191)));
         assert!(parts[1].starts_with("a\u{301}，"), "{:?}", parts[1]);
+    }
+
+    /// Whole characters as the reader sees them are never cut apart: a flag, a keycap, an emoji
+    /// with its variation selector at a sentence's end. A run of closing marks longer than a
+    /// part is cut where it must be, still under the weight.
+    #[test]
+    fn parts_end_between_whole_characters() {
+        let flag = "\u{1F1E8}\u{1F1F3}";
+        let parts = plain_parts(&format!("{}{flag}乙", "甲".repeat(191)));
+        assert!(parts[1].starts_with(flag), "{:?}", parts[1]);
+        let keycap = "1\u{FE0F}\u{20E3}";
+        let parts = plain_parts(&format!("{}x{keycap}乙", "甲".repeat(190)));
+        assert!(parts.iter().any(|part| part.starts_with(keycap)), "{parts:?}");
+        let parts = plain_parts(&format!("{}!\u{FE0F}{}", "甲".repeat(150), "乙".repeat(80)));
+        assert!(parts[0].ends_with("!\u{FE0F}"), "{:?}", parts[0]);
+        let run = format!("甲{}", "，".repeat(192));
+        let parts = plain_parts(&run);
+        assert_eq!(parts.concat(), run);
+        assert!(parts.iter().all(|part| weight(part) <= PART_WEIGHT));
     }
 
     #[test]

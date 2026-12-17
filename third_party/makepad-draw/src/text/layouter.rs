@@ -225,18 +225,30 @@ impl LayoutContext {
     }
 
     fn layout_by_grapheme(&mut self, len: usize) {
+        self.layout_by_segments(len, SegmentKind::Grapheme);
+    }
+
+    fn layout_by_segments(&mut self, len: usize, kind: SegmentKind) {
         let mut fitter = Fitter::new(
             self.span_text(len),
             self.font_family.clone(),
             self.style.font_size_in_lpxs(),
-            SegmentKind::Grapheme,
+            kind,
         );
         while !fitter.is_empty() {
             match fitter.fit(self.remaining_width_in_lpxs().unwrap()) {
                 Some(text) => self.append_text(&text),
                 None => {
                     if self.current_row_is_empty() {
-                        self.layout_directly(fitter.pop_next_len());
+                        let len = fitter.pop_next_len();
+                        let glued = &self.text[self.current_row_end..][..len];
+                        // Closing marks glued to a grapheme that no row holds are broken
+                        // between their graphemes after all, rather than drawn past the edge.
+                        if kind == SegmentKind::Grapheme && glued.graphemes(true).nth(1).is_some() {
+                            self.layout_by_segments(len, SegmentKind::PlainGrapheme);
+                        } else {
+                            self.layout_directly(len);
+                        }
                     } else {
                         self.finish_current_row(false);
                     }
@@ -405,6 +417,7 @@ impl Fitter {
         let lens: Vec<_> = match segment_kind {
             SegmentKind::Word => word_lens(&text),
             SegmentKind::Grapheme => grapheme_lens(&text),
+            SegmentKind::PlainGrapheme => text.graphemes(true).map(|segment| segment.len()).collect(),
         };
         let widths_in_lpxs: Vec<_> = lens
             .iter()
@@ -482,10 +495,13 @@ impl Fitter {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SegmentKind {
     Word,
+    /// Graphemes with closing marks glued to the one before them (see `grapheme_lens`).
     Grapheme,
+    /// Graphemes one by one.
+    PlainGrapheme,
 }
 
 pub trait LayoutParams {

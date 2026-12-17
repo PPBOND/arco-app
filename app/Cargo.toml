@@ -27,6 +27,9 @@ makepad-code-editor = { git = "https://github.com/wyeworks/makepad", rev = "1aa1
 # Same parser and feature set as the pinned Makepad Markdown widget.
 pulldown-cmark = { version = "0.12.2", default-features = false, features = ["simd"] }
 rqrr = { version = "0.11", default-features = false }
+# Long messages are cut into parts between whole characters (extended grapheme clusters); the
+# version Makepad's text stack already uses.
+unicode-segmentation = "1.14"
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

@@ -171,7 +171,12 @@ flowchart LR
   the draft, and nothing is resent. Like a receipt, the message an edit or a take-back returns is
   saved to storage before the request leaves (`returning` in the drafts file); if that write fails
   the request is not sent and the message stays where it is. After a restart that lost the answer,
-  the saved message goes back into its draft once, with a note to check the conversation.
+  the saved message goes back into its draft once, with a note to check the conversation. A
+  drafts file or picture that exists but cannot be read is never taken for an empty set: nothing
+  on disk is written over or cleaned up, and the host's composers take no input and send or take
+  back nothing until a later save reads it in full. A file that is not JSON is kept aside with its
+  pictures under a name of its own. A send or a start takes the draft as the composer showed it: a
+  draft that changed meanwhile, for example when a message came back into it, is shown first.
 - **Model, effort and other options.** The composer shows the model with its reasoning effort,
   and the access mode, found by the category the agent reports (`model`, `thought_level`, `mode`),
   on one row with "+" and the send button; on a narrow row the access mode's label gives way

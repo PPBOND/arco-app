@@ -302,6 +302,10 @@ pub struct NewThreadScreen {
     /// The screen's width the one-line texts were last shortened to.
     #[rust]
     width: f64,
+    /// The draft the composer shows and the text it last showed: an edit reported before the
+    /// composer caught up with a changed draft is made on that text.
+    #[rust]
+    composer: Option<(String, String)>,
     /// The sheet's rows and what each does, built with the form.
     #[rust]
     sheet_rows: Vec<SheetRow>,
@@ -433,7 +437,15 @@ impl Widget for NewThreadScreen {
                 .and_then(AppState::session_mut)
             && let Some(key) = session.new_thread_draft_key()
         {
-            session.set_draft_text(&key, &text);
+            let shown = match self.composer.take() {
+                Some((shown_key, shown)) if shown_key == key => shown,
+                _ => session
+                    .draft(&key)
+                    .map(|draft| draft.text.clone())
+                    .unwrap_or_default(),
+            };
+            session.edit_draft_text(&key, &shown, &text);
+            self.composer = Some((key, text));
             self.redraw(cx);
         }
         let Some(state) = scope.data.get::<AppState>() else {
@@ -788,6 +800,9 @@ impl NewThreadScreen {
         if prompt.text() != draft.text {
             prompt.set_text(cx, &draft.text);
         }
+        self.composer = session
+            .new_thread_draft_key()
+            .map(|key| (key, draft.text.clone()));
         prompt.set_attachments(cx, &draft.files, &draft.images);
         prompt.set_plus_visible(cx, form.cwd.is_some() && !draft.is_locked());
         let fallback = chosen.map(|agent| agent.name.as_str());

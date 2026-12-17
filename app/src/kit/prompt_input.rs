@@ -690,14 +690,52 @@ pub struct PromptInput {
 }
 
 const IMAGE_IDS: [&[LiveId]; IMAGE_SLOTS] = [ids!(img0), ids!(img1), ids!(img2), ids!(img3)];
+
+/// Where the caret goes when the composer's text changes from `old` to `new` other than by
+/// typing: it stays with the text it was in when something went in front of or after that
+/// text, and goes to the end otherwise. Always on a character boundary of `new`.
+fn caret_after_replace(old: &str, new: &str, caret: usize) -> usize {
+    let caret = caret.min(old.len());
+    let moved = if new.ends_with(old) {
+        caret + (new.len() - old.len())
+    } else if new.starts_with(old) {
+        caret
+    } else {
+        new.len()
+    };
+    char_boundary(new, moved)
+}
+
+/// `index` within `text`, moved back to the start of the character it falls in.
+fn char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
 const FILE_IDS: [&[LiveId]; FILE_SLOTS] = [ids!(file0), ids!(file1), ids!(file2)];
 
 impl Widget for PromptInput {
     fn set_text(&mut self, cx: &mut Cx, v: &str) {
         let input = self.text_input(ids!(text_input));
-        if input.text() != v {
-            input.set_text(cx, v);
+        let old = input.text();
+        if old == v {
+            return;
         }
+        // The text input keeps its old byte offsets, which can fall inside a character of the
+        // new text (a Chinese message put back in front of a short draft): place the caret on
+        // a boundary at once, before anything slices the text with it.
+        let caret = caret_after_replace(&old, v, input.cursor().index);
+        input.set_text(cx, v);
+        input.set_cursor(
+            cx,
+            makepad_widgets::makepad_draw::text::selection::Cursor {
+                index: caret,
+                prefer_next_row: false,
+            },
+            false,
+        );
     }
 
     fn text(&self) -> String {
@@ -929,7 +967,7 @@ impl PromptInput {
         let input = self.text_input(ids!(text_input));
         input.set_text(cx, text);
         let cursor = makepad_widgets::makepad_draw::text::selection::Cursor {
-            index: caret.min(text.len()),
+            index: char_boundary(text, caret),
             prefer_next_row: false,
         };
         input.set_cursor(cx, cursor, false);
@@ -1754,6 +1792,22 @@ mod tests {
     use arco_mobile_core::proto::TokenUsage;
 
     use super::*;
+
+    /// Text put in front of a short draft must not leave the caret inside a character: the text
+    /// input slices its text at the caret.
+    #[test]
+    fn the_caret_lands_on_a_character_after_the_text_changes() {
+        let new = "甲\n\nx";
+        assert_eq!(caret_after_replace("x", new, 1), new.len());
+        assert_eq!(caret_after_replace("ab", "甲\n\nab", 1), 6);
+        assert!("甲\n\nab".is_char_boundary(6));
+        // Something added after the text leaves the caret where it was.
+        assert_eq!(caret_after_replace("abc", "abc @src/a.rs ", 2), 2);
+        // Another text altogether: the end.
+        assert_eq!(caret_after_replace("abc", "甲乙", 1), "甲乙".len());
+        assert_eq!(char_boundary("甲乙", 4), 3);
+        assert_eq!(char_boundary("甲乙", 99), 6);
+    }
 
     fn limit(label: &str, used: f64, resets_at: Option<i64>) -> RateLimit {
         RateLimit {

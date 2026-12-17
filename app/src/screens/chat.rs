@@ -376,6 +376,10 @@ pub struct ChatScreen {
     /// Where the `@` word of the suggestions sits in the composer text: its `@` and the caret.
     #[rust]
     mention_span: Option<(usize, usize)>,
+    /// The conversation whose draft the composer shows and the text it last showed: an edit
+    /// reported before the composer caught up with a changed draft is made on that text.
+    #[rust]
+    composer: Option<(String, String)>,
     /// The find bar was open when last filled, so opening it focuses the field once.
     #[rust]
     find_open: bool,
@@ -629,7 +633,15 @@ impl Widget for ChatScreen {
                 if thread.ops.mentions.query != query {
                     intents.push(AppAction::Chat(ChatAction::Mention(query)));
                 }
-                session.set_draft_text(&thread_id, &text);
+                let shown = match self.composer.take() {
+                    Some((key, shown)) if key == thread_id => shown,
+                    _ => session
+                        .draft(&thread_id)
+                        .map(|draft| draft.text.clone())
+                        .unwrap_or_default(),
+                };
+                session.edit_draft_text(&thread_id, &shown, &text);
+                self.composer = Some((thread_id, text));
                 // The send button follows the text.
                 self.redraw(cx);
             }
@@ -993,6 +1005,7 @@ impl ChatScreen {
             session.attach_file(&thread_id, path);
         }
         prompt.set_text_at(cx, &text, caret);
+        self.composer = Some((thread_id, text));
         self.redraw(cx);
         Some(AppAction::Chat(ChatAction::Mention(None)))
     }
@@ -1196,6 +1209,7 @@ impl ChatScreen {
         if prompt.text() != draft.text {
             prompt.set_text(cx, &draft.text);
         }
+        self.composer = Some((thread.id.clone(), draft.text.clone()));
         prompt.set_attachments(cx, &draft.files, &draft.images);
         let cwd_known = summary.and_then(|summary| summary.cwd.as_ref()).is_some();
         let images = state.phone && summary.is_some_and(|s| session.accepts_images(&s.agent_id));

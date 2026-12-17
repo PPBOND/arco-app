@@ -37,6 +37,10 @@ pub struct DraftStore {
     stored: HashSet<String>,
     /// Image files known to have reached storage.
     synced: HashSet<String>,
+    /// Why the saved drafts could not be read, while they could not. Until they are read in
+    /// full nothing on disk is replaced or deleted: a file that is only busy for a moment, or a
+    /// picture that cannot be opened right now, must not be taken for an empty set.
+    held: Option<String>,
 }
 
 impl DraftStore {
@@ -47,6 +51,7 @@ impl DraftStore {
             images: dir.join(format!("drafts-{host_id}.images")),
             stored: HashSet::new(),
             synced: HashSet::new(),
+            held: None,
         }
     }
 
@@ -54,19 +59,33 @@ impl DraftStore {
         &self.path
     }
 
-    /// Reads the saved drafts, with a message when something could not be used. An unreadable
-    /// file is renamed to `*.unreadable` first, so the next save cannot overwrite what is left of
-    /// it. Images whose file is gone are left out, and image files no draft names are deleted.
+    /// The saved drafts could not be read yet, so saving waits (see [`Self::reload`]).
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Reads the saved drafts, with a message when something could not be used. A file that is
+    /// not valid JSON is renamed to `*.unreadable`, its pictures' folder beside it, so the next
+    /// save cannot overwrite what is left of them. Images whose file is gone are left out, and
+    /// image files no draft names are deleted. A file or a picture that exists but cannot be
+    /// read holds the store: nothing is cleaned up and [`Self::save`] refuses until
+    /// [`Self::reload`] reads everything.
     pub fn load(&mut self) -> (BTreeMap<String, Draft>, Option<String>) {
+        self.held = None;
         let (mut drafts, mut problem) = self.read_drafts();
         let mut missing = 0;
+        let mut unreadable = None;
         let mut read = |image: &mut DraftImage| match self.read_image(&image.id) {
-            Some(data) => {
+            Ok(data) => {
                 image.data = data.into();
                 true
             }
-            None => {
-                missing += 1;
+            Err(error) => {
+                if error.kind() == io::ErrorKind::NotFound {
+                    missing += 1;
+                } else {
+                    unreadable.get_or_insert(error.to_string());
+                }
                 false
             }
         };
@@ -84,17 +103,34 @@ impl DraftStore {
                         else {
                             return true;
                         };
-                        let Some(text) = self.read_image(id) else {
-                            missing += 1;
-                            return false;
-                        };
-                        *data = Some(text);
-                        *uri = None;
-                        true
+                        match self.read_image(id) {
+                            Ok(text) => {
+                                *data = Some(text);
+                                *uri = None;
+                                true
+                            }
+                            Err(error) => {
+                                if error.kind() == io::ErrorKind::NotFound {
+                                    missing += 1;
+                                } else {
+                                    unreadable.get_or_insert(error.to_string());
+                                }
+                                false
+                            }
+                        }
                     }
                     _ => true,
                 });
             }
+        }
+        if let Some(error) = unreadable
+            && self.held.is_none()
+        {
+            self.held = Some(error.clone());
+            problem = Some(trf!(
+                "保存的草稿里有图片暂时读不到：{error}。能读到之前，这台手机不会改写保存的草稿。",
+                "Some pictures of the saved drafts cannot be read right now: {error}. This phone changes nothing on disk until it can read them."
+            ));
         }
         if missing > 0 && problem.is_none() {
             problem = Some(trf!(
@@ -102,22 +138,33 @@ impl DraftStore {
                 "{missing} attached image(s) of the saved drafts could not be read and were left out."
             ));
         }
-        self.stored = referenced(&drafts);
-        self.synced.clear();
-        self.delete_unreferenced_files();
+        if self.held.is_none() {
+            self.stored = referenced(&drafts);
+            self.synced.clear();
+            self.delete_unreferenced_files();
+        }
         (drafts, problem)
     }
 
-    fn read_drafts(&self) -> (BTreeMap<String, Draft>, Option<String>) {
+    /// Reads the saved drafts again while the store is held. Returns them, as [`Self::load`]
+    /// does, once everything could be read; saving works again from then on.
+    pub fn reload(&mut self) -> Option<(BTreeMap<String, Draft>, Option<String>)> {
+        self.held.as_ref()?;
+        let loaded = self.load();
+        self.held.is_none().then_some(loaded)
+    }
+
+    fn read_drafts(&mut self) -> (BTreeMap<String, Draft>, Option<String>) {
         let bytes = match fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Default::default(),
             Err(error) => {
+                self.held = Some(error.to_string());
                 return (
                     BTreeMap::new(),
                     Some(trf!(
-                        "无法读取保存的草稿：{error}",
-                        "Could not read the saved drafts: {error}"
+                        "无法读取保存的草稿：{error}。能读到之前，这台手机不会改写它们。",
+                        "Could not read the saved drafts: {error}. This phone changes nothing on disk until it can read them."
                     )),
                 );
             }
@@ -126,33 +173,60 @@ impl DraftStore {
             Ok(drafts) => (drafts, None),
             Err(error) => {
                 let kept = self.path.with_extension("json.unreadable");
-                let problem = match fs::rename(&self.path, &kept) {
+                let problem = match self.keep_aside(&kept) {
                     Ok(()) => trf!(
                         "保存的草稿无法识别（{error}），已另存为 {}。",
                         "The saved drafts were unreadable ({error}) and were kept as {}.",
                         kept.display()
                     ),
-                    Err(rename) => trf!(
-                        "保存的草稿无法识别（{error}）：{rename}",
-                        "The saved drafts were unreadable ({error}): {rename}"
-                    ),
+                    Err(rename) => {
+                        self.held = Some(rename.to_string());
+                        trf!(
+                            "保存的草稿无法识别（{error}），也没能另存：{rename}。这台手机不会改写它们。",
+                            "The saved drafts were unreadable ({error}) and could not be kept aside: {rename}. This phone changes nothing on disk."
+                        )
+                    }
                 };
                 (BTreeMap::new(), Some(problem))
             }
         }
     }
 
-    fn read_image(&self, id: &str) -> Option<String> {
-        if !is_image_id(id) {
-            return None;
+    /// Moves an unreadable drafts file to `kept` and its pictures' folder beside it, so that
+    /// neither the next save nor the clean-up after it touches them.
+    fn keep_aside(&self, kept: &Path) -> io::Result<()> {
+        fs::rename(&self.path, kept)?;
+        let mut folder = self.images.with_extension("images.unreadable");
+        let mut tries = 1;
+        while folder.exists() {
+            tries += 1;
+            folder = self
+                .images
+                .with_extension(format!("images.unreadable-{tries}"));
         }
-        fs::read_to_string(self.images.join(id)).ok()
+        match fs::rename(&self.images, &folder) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn read_image(&self, id: &str) -> io::Result<String> {
+        if !is_image_id(id) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "invalid image id"));
+        }
+        fs::read_to_string(self.images.join(id))
     }
 
     /// Replaces the drafts file with `drafts`, or removes it when there are none. With `durable`
     /// the data, images included, reaches storage before the old file is replaced; receipts of
     /// new submits need that, plain typing does not.
     pub fn save(&mut self, drafts: &BTreeMap<String, Draft>, durable: bool) -> io::Result<()> {
+        if let Some(reason) = &self.held {
+            return Err(io::Error::other(trf!(
+                "保存的草稿还读不到（{reason}）",
+                "the saved drafts cannot be read yet ({reason})"
+            )));
+        }
         for image in drafts.values().flat_map(draft_images) {
             self.keep_image(&image.id, &image.data, durable)?;
         }
@@ -498,5 +572,82 @@ mod tests {
         assert!(problem.unwrap().contains("有 1 张图片"));
         DraftStore::new(dir.path(), "abc").remove().unwrap();
         assert!(!dir.path().join("drafts-abc.images").exists());
+    }
+
+    /// A drafts file that exists but cannot be read for a while is not taken for an empty set:
+    /// its pictures stay, nothing is written over it, and once it reads again the drafts come
+    /// back and saving works.
+    #[test]
+    fn a_drafts_file_that_cannot_be_read_yet_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DraftStore::new(dir.path(), "abc");
+        let mut saved = drafts("Keep me");
+        saved.get_mut("fake:a").unwrap().images = vec![image("aa11", "QQ==")];
+        store.save(&saved, true).unwrap();
+        // A folder in its place makes the read fail with something other than "not found".
+        let aside = dir.path().join("aside.json");
+        fs::rename(store.path(), &aside).unwrap();
+        fs::create_dir(store.path()).unwrap();
+        let mut later = DraftStore::new(dir.path(), "abc");
+        let (loaded, problem) = later.load();
+        assert!(loaded.is_empty());
+        assert!(problem.unwrap().contains("不会改写"));
+        assert!(later.is_held());
+        assert_eq!(image_files(dir.path()), ["aa11"], "the pictures stay");
+        assert!(later.save(&BTreeMap::new(), false).is_err());
+        assert!(later.reload().is_none(), "still unreadable");
+        // Readable again: everything comes back, and saving works.
+        fs::remove_dir(store.path()).unwrap();
+        fs::rename(&aside, store.path()).unwrap();
+        let (loaded, problem) = later.reload().unwrap();
+        assert_eq!((loaded, problem), (saved.clone(), None));
+        assert!(!later.is_held());
+        later.save(&saved, false).unwrap();
+    }
+
+    /// A picture that cannot be opened right now keeps its file and holds the store, instead
+    /// of being dropped from the draft and deleted by the next save.
+    #[test]
+    fn a_picture_that_cannot_be_read_yet_keeps_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DraftStore::new(dir.path(), "abc");
+        let mut saved = drafts("Look");
+        saved.get_mut("fake:a").unwrap().images = vec![image("bb22", "Qg==")];
+        store.save(&saved, false).unwrap();
+        let file = dir.path().join("drafts-abc.images").join("bb22");
+        let aside = dir.path().join("bb22.aside");
+        fs::rename(&file, &aside).unwrap();
+        fs::create_dir(&file).unwrap();
+        let mut later = DraftStore::new(dir.path(), "abc");
+        let (_, problem) = later.load();
+        assert!(later.is_held());
+        assert!(problem.unwrap().contains("暂时读不到"));
+        assert!(later.save(&drafts("Look"), false).is_err());
+        assert!(file.exists(), "nothing was cleaned up");
+        fs::remove_dir(&file).unwrap();
+        fs::rename(&aside, &file).unwrap();
+        let (loaded, _) = later.reload().unwrap();
+        assert_eq!(&*loaded["fake:a"].images[0].data, "Qg==");
+    }
+
+    /// A file that is not valid JSON is kept aside with its pictures' folder, so the next save
+    /// and its clean-up cannot take them.
+    #[test]
+    fn an_unreadable_file_keeps_its_pictures_aside_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DraftStore::new(dir.path(), "abc");
+        let mut saved = drafts("Picture");
+        saved.get_mut("fake:a").unwrap().images = vec![image("cc33", "Qw==")];
+        store.save(&saved, false).unwrap();
+        fs::write(store.path(), b"{ cut off").unwrap();
+        let mut later = DraftStore::new(dir.path(), "abc");
+        let (loaded, problem) = later.load();
+        assert!(loaded.is_empty());
+        assert!(problem.unwrap().contains("另存"));
+        assert!(!later.is_held());
+        let kept = dir.path().join("drafts-abc.images.unreadable");
+        assert_eq!(fs::read_to_string(kept.join("cc33")).unwrap(), "Qw==");
+        later.save(&drafts("New"), false).unwrap();
+        assert!(kept.join("cc33").exists());
     }
 }

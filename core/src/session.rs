@@ -2122,6 +2122,21 @@ impl Session {
         self.drafts_changed();
     }
 
+    /// The user changed the composer of the draft `key` from `shown` to `text`. The draft may
+    /// have changed since the composer last showed it, for example when a message came back
+    /// into it or a command went in front; the edit then applies to the part of the draft it was
+    /// made in, never over the whole draft. An edit that has no place in the draft any more is
+    /// dropped, and the composer shows the draft again when it is drawn next.
+    pub fn edit_draft_text(&mut self, key: &str, shown: &str, text: &str) {
+        let current = self.drafts.get(key).map_or("", |draft| draft.text.as_str());
+        if current == shown {
+            return self.set_draft_text(key, text);
+        }
+        if let Some(rebased) = rebase_edit(current, shown, text) {
+            self.set_draft_text(key, &rebased);
+        }
+    }
+
     /// Attaches a host file by its path inside the project. The `@path` mention goes into the
     /// text, which reaches the agent as typed; the `file` block is only a hint next to it.
     pub fn attach_file(&mut self, key: &str, path: &str) {
@@ -2534,6 +2549,36 @@ impl Session {
     pub fn import_drafts(&mut self, mut drafts: BTreeMap<String, Draft>) {
         self.return_unanswered(&mut drafts);
         self.drafts.extend(drafts);
+        if self.link == Link::Ready {
+            self.recover_attempts();
+        }
+        self.drafts_changed();
+    }
+
+    /// Adds saved drafts that could only be read after this session began, so the user may
+    /// have typed into some of them meanwhile. Nothing is dropped: what was saved goes ahead of
+    /// what was typed since, like a message taken back, a saved receipt still waits for its
+    /// check, and messages saved on their way back return as after a restart.
+    pub fn merge_drafts(&mut self, mut drafts: BTreeMap<String, Draft>) {
+        self.return_unanswered(&mut drafts);
+        let mut dropped = 0;
+        for (key, saved) in drafts {
+            match self.drafts.get_mut(&key) {
+                Some(draft) => dropped += merge_saved(draft, saved),
+                None => {
+                    self.drafts.insert(key, saved);
+                }
+            }
+        }
+        if dropped > 0 {
+            self.notify(
+                NoticeKind::Info,
+                trf!(
+                    "读回的草稿里放不下 {dropped} 张后来添加的图片，请重新添加。",
+                    "{dropped} picture(s) added since did not fit beside the saved drafts. Add them again."
+                ),
+            );
+        }
         if self.link == Link::Ready {
             self.recover_attempts();
         }
@@ -3194,6 +3239,86 @@ fn steer_failure_text(failure: &Failure) -> String {
 }
 
 /// `text` without its last whole-word `mention` and the space attaching put after it.
+/// `current` with the composer's edit from `shown` to `text` made where `shown` sits in it:
+/// `shown` found once in `current`, or nothing shown, when what was typed follows the draft.
+/// `None` when the edit has no single place.
+fn rebase_edit(current: &str, shown: &str, text: &str) -> Option<String> {
+    if shown.is_empty() {
+        if current.trim().is_empty() {
+            return Some(text.to_owned());
+        }
+        if text.is_empty() {
+            return Some(current.to_owned());
+        }
+        let gap = if current.ends_with(char::is_whitespace) {
+            ""
+        } else {
+            "\n\n"
+        };
+        return Some(format!("{current}{gap}{text}"));
+    }
+    let at = current.find(shown)?;
+    if current.rfind(shown) != Some(at) {
+        return None;
+    }
+    Some(format!(
+        "{}{text}{}",
+        &current[..at],
+        &current[at + shown.len()..]
+    ))
+}
+
+/// Puts a saved draft that was read late into the draft typed meanwhile: the saved text first,
+/// then the files and pictures of both, the saved ones first and as many pictures as a draft
+/// holds, and the saved receipt when the typed draft has none. Returns how many of the typed
+/// draft's pictures did not fit.
+fn merge_saved(draft: &mut Draft, saved: Draft) -> usize {
+    let Draft {
+        text,
+        files,
+        inserted,
+        images,
+        attempt,
+        returning,
+    } = saved;
+    if draft.text != text {
+        draft.text = [text.as_str(), draft.text.as_str()]
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+    let union = |first: Vec<String>, then: &mut Vec<String>| {
+        let mut all = first;
+        for item in then.drain(..) {
+            if !all.contains(&item) {
+                all.push(item);
+            }
+        }
+        all
+    };
+    draft.files = union(files, &mut draft.files);
+    draft.inserted = union(inserted, &mut draft.inserted);
+    let mut all = images;
+    let mut dropped = 0;
+    for image in draft.images.drain(..) {
+        if all.iter().any(|kept| kept.id == image.id) {
+            continue;
+        }
+        if all.len() < MAX_IMAGES {
+            all.push(image);
+        } else {
+            dropped += 1;
+        }
+    }
+    draft.images = all;
+    if draft.attempt.is_none() {
+        draft.attempt = attempt;
+    }
+    draft.returning.extend(returning);
+    dropped
+}
+
 fn without_mention(text: &str, mention: &str) -> String {
     let mut search = text.len();
     while let Some(start) = text[..search].rfind(mention) {

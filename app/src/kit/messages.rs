@@ -111,14 +111,43 @@ struct ItemView {
     pictures: Rc<Vec<String>>,
 }
 
-/// Characters whose glyphs the still list rasterizes ahead, per app run at most. At 64 device
-/// pixels per em (third_party/makepad-draw) the 4096² atlas holds about 3,000 CJK glyphs, and
-/// the text drawn on demand needs room too.
+/// Characters whose glyphs the still list rasterizes ahead between two resets of the atlas, at
+/// most. At 64 device pixels per em (third_party/makepad-draw) the 4096² atlas holds about
+/// 3,000 CJK glyphs.
 const WARM_LIMIT: usize = 1_500;
-/// What one still frame may spend rasterizing glyphs ahead.
-const WARM_BUDGET: Duration = Duration::from_millis(6);
-/// Characters laid out together for that.
-const WARM_BATCH: usize = 48;
+/// How much of the atlas height may be filled before rasterizing ahead stops: the text drawn on
+/// demand, bold and code among it, needs the rest, and a full atlas resets.
+const WARM_FILL_LIMIT: f32 = 0.5;
+/// What one still frame may spend rasterizing glyphs ahead. On OpenGL the whole atlas is
+/// uploaded after it as well.
+const WARM_BUDGET: Duration = Duration::from_millis(4);
+/// Characters laid out and rasterized together.
+const WARM_BATCH: usize = 24;
+/// Characters looked at between two looks at the clock.
+const WARM_CHECK: usize = 64;
+/// Lines around the viewport looked at, nearest first.
+const WARM_LINES: usize = 160;
+
+/// What a warming scan belongs to: the conversation, its rows' revision, the line count and the
+/// first visible line.
+type WarmPlace = (Option<(String, String)>, Option<u64>, usize, usize);
+
+/// Rasterizing glyphs ahead while the list is still.
+#[derive(Default)]
+struct Warming {
+    /// Characters whose glyphs were rasterized ahead since the atlas last reset.
+    warmed: HashSet<char>,
+    /// The atlas resets those glyphs came after.
+    resets: u64,
+    /// What `scanned` and `done` belong to.
+    place: Option<WarmPlace>,
+    /// Lines of the warming order already looked at for `place`.
+    scanned: usize,
+    /// Nothing is left to warm for `place`.
+    done: bool,
+    /// The next frame, asked for to go on.
+    frame: NextFrame,
+}
 
 /// The projection belongs to one open conversation. A scroll reads it without touching items.
 #[derive(Default)]
@@ -448,15 +477,9 @@ pub struct Messages {
     #[rust]
     jump_item: Option<String>,
 
-    /// Characters whose glyphs still frames already rasterized ahead.
+    /// Glyphs rasterized ahead while the list is still.
     #[rust]
-    warmed: HashSet<char>,
-    /// The line count and first visible line for which nothing was left to rasterize ahead.
-    #[rust]
-    warm_done: Option<(usize, usize)>,
-    /// The next frame, asked for to look again for glyphs to rasterize ahead.
-    #[rust]
-    warm_frame: NextFrame,
+    warming: Warming,
 
     /// Rows of the last draw, by list index.
     #[rust]
@@ -480,7 +503,8 @@ const PICTURE_SLOTS: [&[LiveId]; 4] = [ids!(img0), ids!(img1), ids!(img2), ids!(
 impl Widget for Messages {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.deref.handle_event(cx, event, scope);
-        if self.sync_jump.is_event(event).is_some() || self.warm_frame.is_event(event).is_some() {
+        if self.sync_jump.is_event(event).is_some() || self.warming.frame.is_event(event).is_some()
+        {
             self.redraw(cx);
         }
         if let Event::Signal = event
@@ -759,14 +783,18 @@ impl Messages {
         // theirs. A frame that moved asks for one more, which finds the list still once the
         // movement ends; each still frame does a share and asks for the next.
         let still = self.last_position == Some((first, scroll));
-        let place = (count, start);
-        if !working && self.warm_done != Some(place) {
-            if !still
-                || warm_glyphs(cx, &self.user_measure, &mut self.warmed, &self.rows, items, start)
-            {
-                self.warm_frame = cx.new_next_frame();
+        let place = (self.drawn_for.clone(), self.rows.revision, count, start);
+        let warming = &mut self.warming;
+        if warming.place.as_ref() != Some(&place) {
+            warming.place = Some(place);
+            warming.scanned = 0;
+            warming.done = false;
+        }
+        if !working && !warming.done {
+            if !still || warm_glyphs(cx, &self.user_measure, warming, &self.rows, items, start) {
+                warming.frame = cx.new_next_frame();
             } else {
-                self.warm_done = Some(place);
+                warming.done = true;
             }
         }
     }
@@ -818,7 +846,7 @@ impl Messages {
                     drawn.pictures =
                         fill_pictures(cx, &row, item, &view.pictures, 4, &mut self.thumbs);
                 } else {
-                    row.view(ids!(images)).set_visible(cx, false);
+                    hide_pictures(cx, &row, 4);
                 }
                 row
             }
@@ -921,7 +949,7 @@ impl Messages {
                     drawn.pictures =
                         fill_pictures(cx, &row, item, &view.pictures, 4, &mut self.thumbs);
                 } else {
-                    row.view(ids!(images)).set_visible(cx, false);
+                    hide_pictures(cx, &row, 4);
                 }
                 row
             }
@@ -969,6 +997,8 @@ impl Messages {
             let view = self.view_of(item);
             let single = view.parts.len() <= 1;
             drawn.pictures = self.fill_step_body(cx, &row, item, &view, 0, single);
+        } else {
+            hide_pictures(cx, &row, 2);
         }
         (row, drawn)
     }
@@ -1020,7 +1050,7 @@ impl Messages {
         if last && !reasoning {
             fill_pictures(cx, row, item, &view.pictures, 2, &mut self.thumbs)
         } else {
-            row.view(ids!(images)).set_visible(cx, false);
+            hide_pictures(cx, row, 2);
             0
         }
     }
@@ -1240,44 +1270,73 @@ fn line_text<'a>(rows: &'a Rows, items: &VecDeque<Item>, line: &Line) -> Option<
     view.parts.get(part).map(String::as_str)
 }
 
-/// Rasterizes the glyphs of characters not seen yet in the lines nearest `start`, until
-/// [`WARM_BUDGET`] is spent. ASCII is left to the frames that draw it: it is a small set. Returns
-/// whether characters are left for another frame.
+/// The grayscale atlas's filled share and reset count.
+fn atlas_state(cx: &Cx2d) -> (f32, u64) {
+    let fonts = cx.fonts.borrow();
+    let rasterizer = fonts.rasterizer().borrow();
+    let atlas = rasterizer.grayscale_atlas();
+    (atlas.filled(), atlas.resets())
+}
+
+/// Rasterizes the glyphs of characters not seen yet in the [`WARM_LINES`] lines nearest
+/// `start`, going on from where the last frame stopped, until [`WARM_BUDGET`] is spent, the
+/// atlas is [`WARM_FILL_LIMIT`] full or [`WARM_LIMIT`] characters are done. ASCII is left to
+/// the frames that draw it: it is a small set. Returns whether to go on in another frame.
 fn warm_glyphs(
     cx: &mut Cx2d,
     draw: &DrawText,
-    warmed: &mut HashSet<char>,
+    warming: &mut Warming,
     rows: &Rows,
     items: &VecDeque<Item>,
     start: usize,
 ) -> bool {
     let started = Instant::now();
+    let (filled, resets) = atlas_state(cx);
+    // A reset dropped the glyphs rasterized before it.
+    if resets != warming.resets {
+        warming.resets = resets;
+        warming.warmed.clear();
+    }
+    let full = |filled: f32, warming: &Warming| {
+        filled >= WARM_FILL_LIMIT || warming.warmed.len() >= WARM_LIMIT
+    };
+    if full(filled, warming) {
+        return false;
+    }
     let dpi = cx.current_dpi_factor() as f32;
+    let lines: Vec<usize> = warm_order(start, rows.lines.len()).take(WARM_LINES).collect();
     let mut batch = String::new();
     let mut batched = 0;
-    for index in warm_order(start, rows.lines.len()) {
-        let Some(text) = line_text(rows, items, &rows.lines[index]) else {
-            continue;
-        };
-        for ch in text.chars() {
-            if warmed.len() >= WARM_LIMIT {
-                rasterize_ahead(cx, draw, &batch, dpi);
-                return false;
-            }
-            if ch.is_ascii() || ch.is_whitespace() || !warmed.insert(ch) {
-                continue;
-            }
-            batch.push(ch);
-            batched += 1;
-            if batched == WARM_BATCH {
-                rasterize_ahead(cx, draw, &batch, dpi);
-                batch.clear();
-                batched = 0;
-                if started.elapsed() >= WARM_BUDGET {
+    let mut looked = 0;
+    while let Some(&index) = lines.get(warming.scanned) {
+        if let Some(text) = line_text(rows, items, &rows.lines[index]) {
+            for ch in text.chars() {
+                looked += 1;
+                // A line stopped in is looked at again from its start next time; what it
+                // already gave is in `warmed` by then.
+                if looked % WARM_CHECK == 0 && started.elapsed() >= WARM_BUDGET {
+                    rasterize_ahead(cx, draw, &batch, dpi);
                     return true;
+                }
+                if ch.is_ascii() || ch.is_whitespace() || !warming.warmed.insert(ch) {
+                    continue;
+                }
+                batch.push(ch);
+                batched += 1;
+                if batched == WARM_BATCH {
+                    rasterize_ahead(cx, draw, &batch, dpi);
+                    batch.clear();
+                    batched = 0;
+                    if full(atlas_state(cx).0, warming) {
+                        return false;
+                    }
+                    if started.elapsed() >= WARM_BUDGET {
+                        return true;
+                    }
                 }
             }
         }
+        warming.scanned += 1;
     }
     rasterize_ahead(cx, draw, &batch, dpi);
     false
@@ -1355,6 +1414,15 @@ fn set_writing(cx: &mut Cx2d, row: &WidgetRef, writing: bool) {
     }
 }
 
+/// Hides the row's pictures and lets go of their textures, which a row reused for another line
+/// would otherwise keep alive.
+fn hide_pictures(cx: &mut Cx, row: &WidgetRef, slots: usize) {
+    for slot in PICTURE_SLOTS.iter().take(slots) {
+        row.view(slot).image(ids!(image)).set_texture(cx, None);
+    }
+    row.view(ids!(images)).set_visible(cx, false);
+}
+
 /// Shows the item's pictures in the row's slots, decoding them in the background, and returns
 /// how many slots it fills. With more pictures than slots, the last slot says how many more
 /// there are; they are paged through full screen.
@@ -1384,6 +1452,8 @@ fn fill_pictures(
         });
         view.set_visible(cx, decoded.is_some());
         let Some(decoded) = decoded else {
+            // A reused row lets go of the picture it showed for another line.
+            view.image(ids!(image)).set_texture(cx, None);
             continue;
         };
         visible += 1;
@@ -1542,6 +1612,11 @@ impl MessagesRef {
             inner.follow_end();
             inner.redraw(cx);
         }
+    }
+
+    /// Whether the last draw showed the end of the conversation, where a failed turn ends.
+    pub fn tail_in_view(&self) -> bool {
+        self.borrow().is_some_and(|inner| inner.at_end)
     }
 }
 

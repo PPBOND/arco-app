@@ -163,6 +163,8 @@ pub enum Refusal {
     Gone,
     /// An image of the queued message could not come back into the composer.
     ImageLost,
+    /// The draft has no room for the pictures of the message an edit would put back.
+    NoImageRoom,
 }
 
 impl std::fmt::Display for Refusal {
@@ -232,6 +234,10 @@ impl std::fmt::Display for Refusal {
             Self::ImageLost => tr!(
                 "这条消息的图片无法放回输入框，它仍留在队列中。",
                 "An image of this message cannot go back to the composer, so it stays queued."
+            ),
+            Self::NoImageRoom => tr!(
+                "输入框放不下这条消息的图片。先移除几张输入框里的图片，再从这里编辑。",
+                "The composer has no room for this message's pictures. Remove some from the composer, then edit from here."
             ),
         })
     }
@@ -1154,8 +1160,9 @@ impl Session {
 
     fn merge_summaries(&mut self, summaries: Vec<ThreadSummary>) {
         for summary in summaries {
-            // `on_reply` strips stale answers, so a summary here means the host lists it again.
-            self.workbench.removals.remove(&summary.id);
+            // A conversation restored after a removal comes back here. Its removal mark stays
+            // until every request sent before the removal is answered: `on_reply` strips those
+            // answers, which could otherwise put an older state over the restored one.
             self.workbench.upserted(&summary);
             if let Some(thread) = self.thread.as_mut()
                 && thread.id == summary.id
@@ -1540,6 +1547,9 @@ impl Session {
             return;
         };
         let result = result.map(|reply| self.workbench.strip_removed(id, reply));
+        // A removal mark matters only while a request sent before it waits for its answer.
+        let oldest = self.pending.keys().min().copied().unwrap_or(self.next_id);
+        self.workbench.prune_removals(oldest);
         match pending {
             Pending::Agents(generation) => {
                 if generation != self.home_generation {

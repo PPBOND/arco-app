@@ -13,6 +13,8 @@ Changes from upstream:
   the UI thread, and filled the 4096² atlas after about 900 of them, when every glyph on screen
   had to be rasterized again. A field of 64 pixels per em still renders body text sharp, because
   it is sampled at a smaller size.
+- `src/text/font_atlas.rs` adds `FontAtlas::filled` and `FontAtlas::resets`, so the app can
+  rasterize glyphs ahead without filling the atlas, and can tell when a reset dropped them.
 - `src/lib.rs` allows warnings and Clippy lints. Cargo shows them for a path dependency, where it
   caps them for the git copy.
 - The copy leaves out `src/text/builtins.rs`, which upstream no longer compiles and which embeds

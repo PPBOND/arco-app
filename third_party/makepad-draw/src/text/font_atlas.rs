@@ -11,6 +11,8 @@ use {
 #[derive(Clone, Debug)]
 pub struct FontAtlas<T> {
     needs_reset: bool,
+    // Arco Mobile: how often the atlas was reset, see `resets`.
+    resets: u64,
     image: Image<T>,
     dirty_rect: Rect<usize>,
     current_point: Point<usize>,
@@ -25,6 +27,7 @@ impl<T> FontAtlas<T> {
     {
         Self {
             needs_reset: false,
+            resets: 0,
             image: Image::new(size),
             dirty_rect: Rect::ZERO,
             current_point: Point::ZERO,
@@ -35,6 +38,17 @@ impl<T> FontAtlas<T> {
 
     pub fn needs_reset(&self) -> bool {
         self.needs_reset
+    }
+
+    /// Arco Mobile: how much of the atlas height glyphs take, from 0 to 1. Glyphs fill it row by
+    /// row, and a glyph that no longer fits resets it, dropping every glyph in it.
+    pub fn filled(&self) -> f32 {
+        (self.current_point.y + self.current_row_height) as f32 / self.size().height as f32
+    }
+
+    /// Arco Mobile: how often the atlas was reset, so a caller can tell its glyphs went.
+    pub fn resets(&self) -> u64 {
+        self.resets
     }
 
     pub fn size(&self) -> Size<usize> {
@@ -91,6 +105,7 @@ impl<T> FontAtlas<T> {
             return false;
         }
         self.needs_reset = false;
+        self.resets += 1;
         self.dirty_rect = Rect::ZERO;
         self.current_point = Point::ZERO;
         self.current_row_height = 0;

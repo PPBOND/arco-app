@@ -1,6 +1,12 @@
 //! The app shell: screens, navigation, pairing, the host connection and persistence.
 
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::mpsc, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::PathBuf,
+    sync::mpsc,
+    time::Instant,
+};
 
 use arco_mobile_core::{
     drafts::DraftStore,
@@ -11,7 +17,7 @@ use arco_mobile_core::{
     proto::{RequestBody, RequestResolution, rpc::AuthSession},
     random,
     relay::{self, RelayPairFailure, RelaySecret},
-    session::{Link, Notice, NoticeKind, Refusal, Session},
+    session::{Draft, Link, Notice, NoticeKind, Refusal, Session},
     tr, trf,
 };
 use makepad_widgets::*;
@@ -302,6 +308,9 @@ struct Runtime {
     labeled: bool,
     /// The host's 401 was acted on for this connection.
     rejection_handled: bool,
+    /// Drafts a disconnect could not write, by host: they hold text an edit or a queued message
+    /// took back from the host, so they wait here for the next connection to that host.
+    unsaved: HashMap<String, BTreeMap<String, Draft>>,
 }
 
 #[derive(Live, LiveHook)]
@@ -450,6 +459,7 @@ impl MatchEvent for App {
             save_reported: false,
             labeled: false,
             rejection_handled: false,
+            unsaved: HashMap::new(),
         });
         if let Some(host_id) = last {
             self.connect(&host_id);
@@ -1360,8 +1370,15 @@ impl App {
         let mut store = DraftStore::new(&runtime.data_dir, &record.id);
         let (drafts, problem) = store.load();
         session.import_drafts(drafts);
-        // The file already holds what was just read.
-        runtime.saved_revision = problem.is_none().then(|| session.drafts_revision());
+        // The file already holds what was just read, unless drafts left over from a failed
+        // write come on top: those are newer, and the next save writes them.
+        let unsaved = runtime.unsaved.remove(&record.id);
+        let leftover = unsaved.is_some();
+        if let Some(unsaved) = unsaved {
+            session.import_drafts(unsaved);
+        }
+        runtime.saved_revision =
+            (problem.is_none() && !leftover).then(|| session.drafts_revision());
         runtime.drafts = Some(store);
         runtime.save_reported = false;
         runtime.connection = Some(connection);
@@ -1384,7 +1401,9 @@ impl App {
             let notices = session.take_notices();
             self.show_notices(&notices);
         }
-        self.save_typed_drafts();
+        if let Err(error) = self.save_drafts(false) {
+            self.keep_unsaved_drafts(error);
+        }
         if let Some(runtime) = self.runtime.as_mut() {
             // Dropping stops the thread without waiting for it.
             runtime.connection = None;
@@ -1450,6 +1469,7 @@ impl App {
             ));
         }
         self.state.reset_to(Screen::Hosts);
+        runtime.unsaved.remove(host_id);
         DraftStore::new(&runtime.data_dir, host_id)
             .remove()
             .map_err(|error| {
@@ -2182,6 +2202,25 @@ impl App {
         runtime.saved_revision = Some(revision);
         runtime.save_reported = false;
         Ok(())
+    }
+
+    /// Keeps the active host's drafts in memory when the write before a disconnect failed, so
+    /// the next connection to that host restores them and writes them again.
+    fn keep_unsaved_drafts(&mut self, error: String) {
+        let (Some(runtime), Some(active)) = (self.runtime.as_mut(), self.state.active.as_ref())
+        else {
+            return;
+        };
+        runtime
+            .unsaved
+            .insert(active.record.id.clone(), active.session.export_drafts());
+        self.state.toast(
+            trf!(
+                "草稿没能写入这台手机：{error}。它们留在内存里，重新连接这台电脑时会再保存；在此之前别关闭应用。",
+                "Drafts could not be written on this phone: {error}. They stay in memory and are saved again when you reconnect to this host; keep the app open until then."
+            ),
+            true,
+        );
     }
 
     /// Saves typing as it happens. A failure is shown once until a write succeeds again.

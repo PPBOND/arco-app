@@ -607,14 +607,22 @@ fn run(session: &mut Session, action: ChatAction) -> Result<(), Refusal> {
 
 pub fn confirm_text(confirm: &ChatConfirm) -> (String, &'static str) {
     match confirm {
-        ChatConfirm::Edit(_) => (
-            tr!(
+        ChatConfirm::Edit(edit) => {
+            let mut text = tr!(
                 "从这条消息开始编辑？这条消息会放回输入框，它和之后的所有轮次会移出会话。电脑上的文件改动不会撤销。",
                 "Edit from this message? It goes back to the composer, and it and every later turn leave the conversation. File changes on the computer stay."
             )
-            .to_owned(),
-            tr!("编辑", "Edit"),
-        ),
+            .to_owned();
+            // A picture the host only links to has no data to put back.
+            if edit.linked_images > 0 {
+                text.push_str(&trf!(
+                    "其中 {} 张图片只有链接，无法放回输入框。",
+                    " {} of its pictures are only links and cannot come back to the composer.",
+                    edit.linked_images
+                ));
+            }
+            (text, tr!("编辑", "Edit"))
+        }
     }
 }
 
@@ -671,6 +679,12 @@ pub fn failure_in_view(state: &AppState) -> bool {
         && state
             .session()
             .is_some_and(|session| session.unacknowledged_failure().is_some())
+}
+
+/// The failed turn counts as seen once it is in view and the end of the conversation, where
+/// it is drawn, was on screen in the last draw.
+pub fn failure_seen(state: &AppState, tail_in_view: bool) -> bool {
+    tail_in_view && failure_in_view(state)
 }
 
 /// Back closes the topmost panel of the chat screen first. `false` when none was open.
@@ -1494,9 +1508,12 @@ mod tests {
         state.screen = Screen::Chat;
         state.viewer = Some(crate::state::ImageKey::Preview);
         assert!(!failure_in_view(&state));
-        // Back on the conversation it is seen, once.
+        // Back on the conversation, read higher up, the failure at the end is not seen yet.
         state.viewer = None;
         assert!(failure_in_view(&state));
+        assert!(!failure_seen(&state, false));
+        // At the end it is seen, once.
+        assert!(failure_seen(&state, true));
         dispatch(&mut state, ChatAction::SeenFailure);
         dispatch(&mut state, ChatAction::SeenFailure);
         let outbox = session_in(&mut state).take_outbox();

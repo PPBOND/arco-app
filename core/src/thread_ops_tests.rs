@@ -1163,6 +1163,70 @@ fn a_queue_entry_taken_back_stays_locked_until_the_queue_drops_it() {
 }
 
 #[test]
+fn an_edit_needs_room_in_the_draft_for_the_message_pictures() {
+    let pictured = |images: usize| {
+        let mut items = history();
+        items[3] = item(
+            "u2",
+            4,
+            "t2",
+            ItemKind::UserMessage {
+                content: with_images("Second", images),
+            },
+        );
+        viewing(items)
+    };
+    // Three in the draft and two coming back do not fit: nothing leaves the conversation.
+    let mut session = pictured(2);
+    for _ in 0..3 {
+        session.attach_image(THREAD, "image/png", b"draft").unwrap();
+    }
+    assert_eq!(session.ask_edit("u2"), Err(Refusal::NoImageRoom));
+    assert!(sent(&mut session).is_empty());
+    // Room made in the draft, both come back.
+    for _ in 0..2 {
+        let first = session.draft(THREAD).unwrap().images[0].id.clone();
+        session.detach_image(THREAD, &first);
+    }
+    edit_now(&mut session, "u2").unwrap();
+    let (id, _) = request(&sent(&mut session), "threads.rollback");
+    reply(&mut session, id, Ok(Reply::Empty));
+    assert_eq!(session.draft(THREAD).unwrap().images.len(), 3);
+    assert!(notices(&mut session).is_empty(), "no picture was lost");
+
+    // A confirmation taken when there was room is checked again on confirming.
+    let mut session = pictured(2);
+    let edit = session.ask_edit("u2").unwrap();
+    for _ in 0..3 {
+        session.attach_image(THREAD, "image/png", b"draft").unwrap();
+    }
+    assert_eq!(session.edit_from(&edit), Err(Refusal::NoImageRoom));
+    assert!(sent(&mut session).is_empty());
+
+    // Pictures the host only links to are counted for the confirmation.
+    let mut items = history();
+    items[3] = item(
+        "u2",
+        4,
+        "t2",
+        ItemKind::UserMessage {
+            content: vec![
+                ContentBlock::Text {
+                    text: "Linked".into(),
+                },
+                ContentBlock::Image {
+                    mime_type: "image/png".into(),
+                    data: None,
+                    uri: Some("https://example.invalid/a.png".into()),
+                },
+            ],
+        },
+    );
+    let session = viewing(items);
+    assert_eq!(session.ask_edit("u2").unwrap().linked_images, 1);
+}
+
+#[test]
 fn messages_taken_back_keep_room_for_their_images() {
     let session_with = |queue: Vec<QueuedMessage>| {
         let mut session = viewing(history());
@@ -1334,6 +1398,22 @@ fn children_page(indexes: std::ops::Range<usize>, next: Option<&str>) -> Result<
         threads: indexes.map(child).collect(),
         next_cursor: next.map(str::to_owned),
     }))
+}
+
+#[test]
+fn a_removed_sub_conversation_leaves_the_loaded_list() {
+    let mut session = viewing(history());
+    session.show_children();
+    let (id, _) = request(&sent(&mut session), "threads.list");
+    reply(&mut session, id, children_page(0..3, Some("page-2")));
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsRemoved {
+        thread_ids: vec!["fake:child1".into()],
+    })));
+    let children = ops(&session).children.as_ref().unwrap();
+    let ids: Vec<_> = children.threads.iter().map(|child| child.id.as_str()).collect();
+    assert_eq!(ids, ["fake:child0", "fake:child2"]);
+    // The next page still follows.
+    assert_eq!(children.next_cursor.as_deref(), Some("page-2"));
 }
 
 #[test]

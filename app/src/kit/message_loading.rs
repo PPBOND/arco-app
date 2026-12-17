@@ -111,6 +111,10 @@ pub struct MessageLoading {
 
     #[rust]
     timer: Timer,
+    /// When `timer` was started. A row the list keeps for reuse gets no events, so its timer
+    /// can have fired unseen; `animate` starts a new one then.
+    #[rust]
+    timer_started: Option<std::time::Instant>,
 
     #[rust]
     current_animated_bar: usize,
@@ -154,6 +158,7 @@ impl MessageLoading {
         };
 
         self.timer = cx.start_timeout(0.33);
+        self.timer_started = Some(std::time::Instant::now());
     }
 }
 
@@ -162,8 +167,15 @@ impl MessageLoadingRef {
         let Some(mut inner) = self.borrow_mut() else {
             return;
         };
-        if inner.timer.is_empty() {
+        // The timers here run for at most 0.33 s; one older than a second fired while the row
+        // waited for reuse, out of reach of events.
+        let stale = inner
+            .timer_started
+            .is_some_and(|started| started.elapsed() > std::time::Duration::from_secs(1));
+        if inner.timer.is_empty() || stale {
+            cx.stop_timer(inner.timer);
             inner.timer = cx.start_timeout(0.2);
+            inner.timer_started = Some(std::time::Instant::now());
         }
     }
 }

@@ -336,6 +336,10 @@ impl Session {
     ) {
         self.workbench.changing.remove(thread_id);
         match result {
+            // Every change but a deletion answers with the conversation. An empty answer is
+            // one `strip_removed` emptied: the conversation was removed after the request left,
+            // so the change has nothing left to report.
+            Ok(Reply::Empty) if change != Change::Delete => {}
             Ok(reply) => {
                 if let Reply::Thread(result) = reply {
                     self.merge_summaries(vec![result.thread]);
@@ -367,10 +371,11 @@ impl Session {
     pub(super) fn forget_threads(&mut self, ids: &[String]) {
         // A mark only matters while an older request waits for its answer.
         let oldest = self.pending.keys().min().copied().unwrap_or(self.next_id);
-        let removals = &mut self.workbench.removals;
-        removals.retain(|_, after| oldest < *after);
+        self.workbench.prune_removals(oldest);
         for id in ids {
-            removals.entry(id.clone()).or_insert(self.next_id);
+            // A later removal of the same conversation moves its mark: answers to requests sent
+            // between the two removals are stale too.
+            self.workbench.removals.insert(id.clone(), self.next_id);
         }
         self.list
             .threads
@@ -381,6 +386,14 @@ impl Session {
         // The open conversation closes without `threads.close`: the host drops the subscription
         // when it announces the removal.
         self.thread.take_if(|thread| ids.contains(&thread.id));
+        // Sub-conversations of the open one already listed go too; the next page still follows.
+        if let Some(children) = self
+            .thread
+            .as_mut()
+            .and_then(|thread| thread.ops.children.as_mut())
+        {
+            children.threads.retain(|child| !ids.contains(&child.id));
+        }
         self.touch();
     }
 

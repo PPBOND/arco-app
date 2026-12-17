@@ -200,6 +200,8 @@ pub struct EditFrom {
     pub thread_id: String,
     pub item_id: String,
     pub last_seen: String,
+    /// Pictures of the message the host only links to: they cannot come back into the draft.
+    pub linked_images: usize,
 }
 
 /// What the composer's `@` menu offers: the agent's own entries (`agents.mentions`) and project
@@ -712,12 +714,19 @@ impl Session {
         if !opens {
             return Err(Refusal::Unsupported);
         }
-        if self
-            .drafts
-            .get(&thread.id)
-            .is_some_and(super::Draft::is_locked)
-        {
+        let draft = self.drafts.get(&thread.id);
+        if draft.is_some_and(super::Draft::is_locked) {
             return Err(Refusal::Busy);
+        }
+        // The message's pictures come back into the draft. Refuse before the host takes the
+        // message out of the conversation when the draft has no room for all of them.
+        if let ItemKind::UserMessage { content } = &item.kind {
+            let room = MAX_IMAGES
+                .saturating_sub(draft.map_or(0, |draft| draft.images.len()))
+                .saturating_sub(self.returning_images(&thread.id));
+            if inline_images(content) > room {
+                return Err(Refusal::NoImageRoom);
+            }
         }
         Ok((thread, item))
     }
@@ -726,16 +735,24 @@ impl Session {
     /// screen now. [`Self::edit_from`] sends that message's ID, so the host refuses the edit if
     /// a newer message arrives before the user confirms.
     pub fn ask_edit(&self, item_id: &str) -> Result<EditFrom, Refusal> {
-        let (thread, _) = self.edit_start(item_id)?;
+        let (thread, item) = self.edit_start(item_id)?;
         let latest = thread
             .timeline
             .as_ref()
             .and_then(latest_user_message)
             .ok_or(Refusal::Gone)?;
+        let linked_images = match &item.kind {
+            ItemKind::UserMessage { content } => content
+                .iter()
+                .filter(|block| matches!(block, ContentBlock::Image { data: None, .. }))
+                .count(),
+            _ => 0,
+        };
         Ok(EditFrom {
             thread_id: thread.id.clone(),
             item_id: item_id.to_owned(),
             last_seen: latest.id.clone(),
+            linked_images,
         })
     }
 

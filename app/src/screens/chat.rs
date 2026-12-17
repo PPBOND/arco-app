@@ -583,11 +583,13 @@ impl Widget for ChatScreen {
         if std::mem::take(&mut self.focus_find) {
             self.text_input(ids!(find.query)).set_key_focus(cx);
         }
-        // The failed turn is on screen now; the host stops flagging it once told.
+        // The failed turn is on screen now; the host stops flagging it once told. It ends the
+        // conversation, so the end must be in view: a user reading higher up has not seen it.
+        let tail = self.messages(ids!(messages)).tail_in_view();
         if scope
             .data
             .get::<AppState>()
-            .is_some_and(chat_actions::failure_in_view)
+            .is_some_and(|state| chat_actions::failure_seen(state, tail))
         {
             let action = AppAction::Chat(ChatAction::SeenFailure);
             cx.widget_action(self.widget_uid(), &scope.path, action);

@@ -447,6 +447,52 @@ fn answers_from_before_a_removal_do_not_bring_the_conversation_back() {
         threads: vec![summary("t", "/w")],
     })));
     assert!(session.recent.iter().any(|t| t.id == "t"));
+    // The mark goes once no request from before the removal still waits.
+    for (id, _, _) in sent(&mut session) {
+        reply(&mut session, id, Err(Failure::Disconnected));
+    }
+    session.take_outbox();
+    let waiting: Vec<u64> = session.pending.keys().copied().collect();
+    for id in waiting {
+        reply(&mut session, id, Err(Failure::Disconnected));
+    }
+    assert!(session.workbench.removals.is_empty());
+}
+
+#[test]
+fn a_conversation_restored_after_a_removal_keeps_its_present_state() {
+    let mut session = ready();
+    session.recent = vec![summary("t", "/w")];
+    // An archiving leaves; the computer removes the conversation and restores it renamed.
+    session.archive_thread("t", true).unwrap();
+    let (archive, _) = only(&mut session, "threads.update");
+    removed_on_host(&mut session, "t");
+    let mut restored = summary("t", "/w");
+    restored.title = "Restored".into();
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
+        threads: vec![restored],
+    })));
+    session.take_notices();
+    // The archiving's answer, older than the removal, changes nothing and says nothing.
+    let mut archived = summary("t", "/w");
+    archived.title = "Old".into();
+    archived.archived = true;
+    reply(
+        &mut session,
+        archive,
+        Ok(Reply::Thread(ThreadResult { thread: archived })),
+    );
+    let listed = session.find_summary("t").unwrap();
+    assert_eq!(listed.title, "Restored");
+    assert!(!listed.archived);
+    assert!(session.take_notices().is_empty());
+    assert!(session.workbench.changing.is_empty(), "the archiving settled");
+    // The mark goes once the last request from before the removal is answered.
+    assert!(!session.workbench.removals.is_empty(), "the home's first requests still wait");
+    let waiting: Vec<u64> = session.pending.keys().copied().collect();
+    for id in waiting {
+        reply(&mut session, id, Err(Failure::Disconnected));
+    }
     assert!(session.workbench.removals.is_empty());
 }
 

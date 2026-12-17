@@ -105,6 +105,12 @@ pub struct Workbench {
 }
 
 impl Workbench {
+    /// Forgets removal marks no request still waiting was sent before: `oldest` is the ID of
+    /// the oldest request still waiting, or the next ID when none is.
+    pub(crate) fn prune_removals(&mut self, oldest: u64) {
+        self.removals.retain(|_, after| oldest < *after);
+    }
+
     /// Takes the conversations removed after request `id` was sent out of its answer, so a list
     /// or summary the host made before a removal cannot bring one back. A summary of such a
     /// conversation answers as empty.

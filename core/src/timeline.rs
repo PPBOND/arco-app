@@ -10,7 +10,10 @@
 //! for example) is kept aside until the page holding it arrives, so the cursor never jumps over
 //! history the phone has not read.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use arco_proto::{InteractionRequest, Item, ItemKind, ThreadEvent};
 
@@ -23,6 +26,25 @@ pub enum Applied {
     Stale,
     /// At least one event before this one is missing. Reopen the thread.
     Gap,
+}
+
+// A reopened snapshot may have the same server sequence but different loaded pages.
+fn next_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Change {
+    Item(usize),
+    Prepend(usize),
+}
+
+/// Changes since a previous draw, indexed in the current item list.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub updated: Vec<usize>,
+    pub prepended: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -41,8 +63,9 @@ pub struct Timeline {
     /// The `seq` of the snapshot whose ordinals older pages are read against.
     snapshot_seq: u64,
     has_more: bool,
-    /// Bumped on every change, so a screen can skip rebuilding when nothing moved.
+    /// A local cursor for loaded content, independent of the protocol sequence.
     revision: u64,
+    recent: VecDeque<(u64, Change)>,
 }
 
 impl Timeline {
@@ -58,7 +81,8 @@ impl Timeline {
             seq,
             snapshot_seq: seq,
             has_more,
-            revision: 1,
+            revision: 0,
+            recent: VecDeque::new(),
         };
         timeline.reindex();
         timeline
@@ -86,6 +110,35 @@ impl Timeline {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// A new snapshot, reordered items or a reader too far behind needs a fresh layout.
+    pub fn changes_since(&self, revision: u64) -> Option<Changes> {
+        let mut changes = Changes::default();
+        if revision == self.revision {
+            return Some(changes);
+        }
+        for &(previous, change) in self.recent.iter().rev() {
+            match change {
+                Change::Item(index) => changes.updated.push(index + changes.prepended),
+                Change::Prepend(count) => changes.prepended += count,
+            }
+            if previous == revision {
+                changes.updated.sort_unstable();
+                changes.updated.dedup();
+                return Some(changes);
+            }
+        }
+        None
+    }
+
+    fn record(&mut self, change: Change) {
+        // Bound memory even if the screen stays closed throughout a long stream.
+        if self.recent.len() == 256 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((self.revision, change));
+        self.revision = next_revision();
     }
 
     /// The ordinal to read older history before. Updates to older items never move it.
@@ -124,7 +177,6 @@ impl Timeline {
             | ThreadEvent::Usage { .. }
             | ThreadEvent::Queue { .. } => {}
         }
-        self.revision += 1;
         Applied::Changed
     }
 
@@ -140,7 +192,7 @@ impl Timeline {
         Applied::Changed
     }
 
-    fn index_of(&self, id: &str) -> Option<usize> {
+    pub fn index_of(&self, id: &str) -> Option<usize> {
         self.positions
             .get(id)
             .map(|&position| (position - self.base) as usize)
@@ -157,6 +209,7 @@ impl Timeline {
         if let Some(index) = self.index_of(&item.id) {
             if self.items[index].ordinal == item.ordinal {
                 self.items[index] = item;
+                self.record(Change::Item(index));
                 return;
             }
             self.items.remove(index);
@@ -173,11 +226,15 @@ impl Timeline {
             self.positions
                 .insert(item.id.clone(), self.base + index as i64);
             self.items.push_back(item);
+            self.record(Change::Item(index));
         } else {
             self.items.insert(index, item);
             self.reindex();
         }
-        if self.cursor.is_none_or(|cursor| self.items[0].ordinal < cursor) {
+        if self
+            .cursor
+            .is_none_or(|cursor| self.items[0].ordinal < cursor)
+        {
             self.cursor = Some(self.items[0].ordinal);
         }
     }
@@ -185,7 +242,8 @@ impl Timeline {
     /// Appends streamed text where `docs/API.md` puts it: the text of an agent message or
     /// reasoning item, or the output of a tool call.
     fn append_text(&mut self, item_id: &str, delta: &str) {
-        let item = match self.index_of(item_id) {
+        let index = self.index_of(item_id);
+        let item = match index {
             Some(index) => &mut self.items[index],
             None => match self.detached.get_mut(item_id) {
                 Some(item) => item,
@@ -199,7 +257,10 @@ impl Timeline {
             ItemKind::ToolCall(call) => {
                 call.append_output(delta);
             }
-            _ => {}
+            _ => return,
+        }
+        if let Some(index) = index {
+            self.record(Change::Item(index));
         }
     }
 
@@ -238,11 +299,13 @@ impl Timeline {
             self.positions.insert(item.id.clone(), self.base);
             self.items.push_front(item);
         }
-        self.revision += 1;
+        self.record(Change::Prepend(added));
         added
     }
 
     fn reindex(&mut self) {
+        self.recent.clear();
+        self.revision = next_revision();
         self.base = 0;
         self.positions.clear();
         self.positions.extend(
@@ -303,6 +366,52 @@ pub(crate) mod tests {
         assert_eq!(timeline.apply(13, &delta("!")), Applied::Gap);
         assert_eq!(timeline.seq(), 11);
         assert_eq!(text_of(&timeline, "a"), "Hello world");
+    }
+
+    #[test]
+    fn changed_items_follow_pages_and_coalesce_between_draws() {
+        let mut timeline = Timeline::from_snapshot(vec![message("b", 2, "")], 0, true);
+        let before = timeline.revision();
+        timeline.apply(1, &ThreadEvent::Queue { messages: vec![] });
+        assert_eq!(timeline.seq(), 1);
+        assert_eq!(timeline.revision(), before);
+        let delta = ThreadEvent::TextDelta {
+            item_id: "b".into(),
+            delta: "x".into(),
+        };
+        timeline.apply(2, &delta);
+        timeline.prepend(vec![message("a", 1, "")], false);
+        timeline.apply(3, &delta);
+        timeline.apply(
+            4,
+            &ThreadEvent::ItemAdded {
+                item: message("d", 4, ""),
+            },
+        );
+        assert_eq!(
+            timeline.changes_since(before),
+            Some(Changes {
+                updated: vec![1, 2],
+                prepended: 1
+            })
+        );
+        let page = timeline.revision();
+        timeline.apply(
+            5,
+            &ThreadEvent::ItemAdded {
+                item: message("c", 3, ""),
+            },
+        );
+        assert_eq!(timeline.changes_since(page), None);
+        let reordered = timeline.revision();
+        for seq in 6..=262 {
+            timeline.apply(seq, &delta);
+        }
+        assert_eq!(timeline.changes_since(reordered), None);
+        assert_eq!(
+            timeline.changes_since(timeline.revision()),
+            Some(Changes::default())
+        );
     }
 
     #[test]

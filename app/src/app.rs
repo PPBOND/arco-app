@@ -21,7 +21,7 @@ use crate::{
     kit::messages::MessagesWidgetRefExt,
     platform::{self, CameraAccess, Lifecycle, Picked},
     scan::Scanner,
-    screens::sheet,
+    screens::{sheet, viewer::ImageViewerWidgetRefExt},
     state::{Active, AppAction, AppState, Confirm, PairForm, Picker, QuestionsDraft, Screen},
     style,
 };
@@ -64,6 +64,7 @@ live_design! {
     use crate::screens::new_thread::*;
     use crate::screens::files::*;
     use crate::screens::scan::*;
+    use crate::screens::viewer::*;
 
     App = {{App}} {
         ui: <Root> {
@@ -83,30 +84,50 @@ live_design! {
                         flow: Down
                         // Like Kettu: a round back button, the title and its context centred, and
                         // at most one action on the right.
+                        // Kettu's top bar: a glass back button, the title and its context
+                        // centred on two lines, and one glass button or action on the right.
                         header = <View> {
                             width: Fill, height: Fit
-                            padding: {left: 12, right: 12, top: 10, bottom: 8}
-                            spacing: 8
-                            align: {y: 0.5}
-                            back = <IconButton> {
-                                draw_icon: { svg_file: dep("crate://self/resources/icons/back.svg") }
-                            }
+                            flow: Down
                             <View> {
-                                width: Fill, height: Fit
-                                flow: Down, spacing: 2
-                                title = <TitleText> {
-                                    width: Fill
-                                    align: {x: 0.5}
-                                    draw_text: { wrap: Ellipsis }
+                                width: Fill, height: 54
+                                padding: {left: 8, right: 8}
+                                spacing: 4
+                                align: {y: 0.5}
+                                back = <GlassButton> {
+                                    draw_icon: { svg_file: dep("crate://self/resources/icons/back.svg") }
                                 }
-                                subtitle = <MutedText> {
-                                    width: Fill
-                                    align: {x: 0.5}
-                                    draw_text: { wrap: Ellipsis, text_style: { font_size: 9.0 } }
+                                <View> {
+                                    width: Fill, height: Fit
+                                    flow: Down, spacing: 1
+                                    padding: {left: 6, right: 6}
+                                    title = <Label> {
+                                        width: Fill
+                                        padding: 0
+                                        align: {x: 0.5}
+                                        flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 11.6 } }
+                                    }
+                                    subtitle = <Label> {
+                                        width: Fill
+                                        padding: 0
+                                        align: {x: 0.5}
+                                        flow: Right, draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 8.6 } }
+                                    }
                                 }
+                                action = <ChipButton> {}
+                                files = <GlassButton> {
+                                    visible: false
+                                    icon_walk: { width: 17, height: 17 }
+                                    draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg") }
+                                }
+                                balance = <View> { width: 42, height: 42 }
                             }
-                            action = <ChipButton> {}
-                            balance = <View> { width: 40, height: 40 }
+                            rule = <View> {
+                                visible: false
+                                width: Fill, height: 1
+                                show_bg: true
+                                draw_bg: { color: #0000000F }
+                            }
                         }
                         screens = <View> {
                             width: Fill, height: Fill
@@ -131,11 +152,11 @@ live_design! {
                             width: Fill, height: Fit
                             padding: {left: 16, right: 16, top: 13, bottom: 13}
                             cursor: Hand
-                            draw_bg: { color: #1C1C1AEE, border_radius: 7.0 }
+                            draw_bg: { color: #x1F1F1FEE, border_radius: 7.0 }
                             text = <Label> {
                                 width: Fill
                                 padding: 0
-                                draw_text: { wrap: Word, color: #FFFFFF, text_style: <THEME_FONT_REGULAR> { font_size: 10.0, line_spacing: 1.35 } }
+                                draw_text: { color: #FFFFFF, text_style: <THEME_FONT_REGULAR> { font_size: 10.0, line_spacing: 1.35 } }
                             }
                         }
                     }
@@ -146,7 +167,7 @@ live_design! {
                         <View> {
                             width: Fill, height: Fill
                             show_bg: true
-                            draw_bg: { color: #1C1C1A66 }
+                            draw_bg: { color: #x1F1F1F66 }
                         }
                         <View> {
                             width: Fill, height: Fill
@@ -165,6 +186,7 @@ live_design! {
                             }
                         }
                     }
+                    viewer = <ImageViewer> {}
                 }
             }
         }
@@ -247,6 +269,10 @@ pub struct App {
     scan_texture: Option<Texture>,
     #[rust]
     last_net_redraw: Option<Instant>,
+    #[rust]
+    drawn_context: Option<arco_mobile_core::session::ActionContext>,
+    #[rust]
+    pressed_context: Option<arco_mobile_core::session::ActionContext>,
 }
 
 impl LiveRegister for App {
@@ -261,6 +287,15 @@ impl LiveRegister for App {
 
 impl AppMain for App {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        let modal = self.state.confirm.is_some();
+        if matches!(event, Event::Draw(_)) {
+            self.drawn_context = self.state.session().map(|s| s.action_context());
+        }
+        if matches!(event, Event::MouseDown(_) | Event::KeyDown(_))
+            || matches!(event,Event::TouchUpdate(update) if update.touches.iter().any(|t| matches!(t.state,makepad_platform::event::TouchState::Start)))
+        {
+            self.pressed_context = self.drawn_context.clone();
+        }
         self.match_event(cx, event);
         match event {
             Event::WindowGeomChange(_) => self.apply_safe_area(cx),
@@ -272,6 +307,22 @@ impl AppMain for App {
             _ => {}
         }
         let mut scope = Scope::with_data(&mut self.state);
+        if modal
+            && (event.requires_visibility()
+                || matches!(
+                    event,
+                    Event::MouseUp(_)
+                        | Event::KeyDown(_)
+                        | Event::KeyUp(_)
+                        | Event::TextInput(_)
+                        | Event::Actions(_)
+                ))
+        {
+            self.ui
+                .view(ids!(dialog))
+                .handle_event(cx, event, &mut scope);
+            return;
+        }
         self.ui.handle_event(cx, event, &mut scope);
         // The composers change drafts inside the screens; save every change as it happens.
         if matches!(event, Event::Actions(_)) {
@@ -336,7 +387,11 @@ impl MatchEvent for App {
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
-        let active_id = self.state.active.as_ref().map(|active| active.record.id.clone());
+        let active_id = self
+            .state
+            .active
+            .as_ref()
+            .map(|active| active.record.id.clone());
         let mut events = Vec::new();
         let mut paired = Vec::new();
         let mut relay_codes = Vec::new();
@@ -370,11 +425,35 @@ impl MatchEvent for App {
                 } => relay_paired.push((host_id, generation, result)),
             }
         }
+        let incoming = !events.is_empty()
+            || !paired.is_empty()
+            || !relay_codes.is_empty()
+            || !relay_paired.is_empty();
         if !events.is_empty()
             && let Some(active) = self.state.active.as_mut()
         {
             // One batch: a long backlog reloads the thread instead of replaying every delta.
+            let previous = active.session.action_context();
             active.session.on_net_batch(events);
+            if previous != active.session.action_context() {
+                if matches!(
+                    self.state.confirm,
+                    Some(Confirm::Stop { .. } | Confirm::DangerOption { .. })
+                ) {
+                    self.state.confirm = None;
+                    self.state.toast(
+                        tr!(
+                            "会话状态已变化，请重新确认。",
+                            "The conversation changed. Please confirm again."
+                        ),
+                        false,
+                    );
+                }
+                self.state.questions = None;
+                if matches!(self.state.picker, Some(Picker::Request { .. })) {
+                    self.state.picker = None;
+                }
+            }
         }
         for (origin, device_name, generation, result) in paired {
             self.on_paired(cx, origin, device_name, generation, result);
@@ -388,12 +467,25 @@ impl MatchEvent for App {
         for (host_id, generation, result) in relay_paired {
             self.on_relay_paired(cx, &host_id, generation, result);
         }
-        self.collect_platform(cx);
+        if !self.collect_platform(cx) && !incoming {
+            return;
+        }
         self.settle(cx);
         self.redraw_soon(cx);
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if self.state.confirm.is_some() {
+            if self.ui.button(ids!(dialog.cancel)).clicked(actions) {
+                self.dispatch(cx, AppAction::Cancelled);
+            } else if self.ui.button(ids!(dialog.confirm)).clicked(actions) {
+                self.dispatch(cx, AppAction::Confirmed);
+            } else {
+                return;
+            }
+            self.refresh(cx);
+            return;
+        }
         let mut intents = Vec::new();
         for action in actions {
             if let Some(action) = action.as_widget_action() {
@@ -409,11 +501,8 @@ impl MatchEvent for App {
         if self.ui.button(ids!(header.action)).clicked(actions) {
             intents.push(AppAction::Disconnect);
         }
-        if self.ui.button(ids!(dialog.cancel)).clicked(actions) {
-            intents.push(AppAction::Cancelled);
-        }
-        if self.ui.button(ids!(dialog.confirm)).clicked(actions) {
-            intents.push(AppAction::Confirmed);
+        if self.ui.button(ids!(header.files)).clicked(actions) {
+            intents.push(AppAction::OpenFiles);
         }
         if self.ui.view(ids!(toast.card)).finger_up(actions).is_some() {
             intents.push(AppAction::DismissToast);
@@ -422,6 +511,33 @@ impl MatchEvent for App {
             return;
         }
         for intent in intents {
+            if self.state.confirm.is_some() {
+                break;
+            }
+            if matches!(
+                intent,
+                AppAction::Stop
+                    | AppAction::Respond { .. }
+                    | AppAction::OpenQuestions(_)
+                    | AppAction::SubmitQuestions
+                    | AppAction::DismissQuestions
+                    | AppAction::PickOption { .. }
+                    | AppAction::OpenPicker(Picker::Request { .. })
+                    | AppAction::CancelQueued(_)
+                    | AppAction::SteerQueued(_)
+                    | AppAction::Send(_)
+                    | AppAction::StartThread
+            ) && self.pressed_context != self.state.session().map(|s| s.action_context())
+            {
+                self.state.toast(
+                    tr!(
+                        "会话已更新，请重新操作。",
+                        "The conversation changed. Try again."
+                    ),
+                    false,
+                );
+                break;
+            }
             self.dispatch(cx, intent);
         }
         self.refresh(cx);
@@ -484,7 +600,10 @@ impl MatchEvent for App {
     }
 
     fn handle_back_pressed(&mut self, cx: &mut Cx) -> bool {
-        let handled = if self.state.confirm.is_some()
+        let handled = if self.state.viewer.is_some() {
+            self.dispatch(cx, AppAction::CloseViewer);
+            true
+        } else if self.state.confirm.is_some()
             || self.state.picker.is_some()
             || self.state.questions.is_some()
         {
@@ -564,7 +683,7 @@ impl App {
                 if let Some(session) = self.state.session_mut() {
                     session.open_thread(&thread_id);
                 }
-                self.state.expanded.clear();
+                self.state.expanded = Default::default();
                 self.state.show(Screen::Chat);
             }
             AppAction::NewThread => {
@@ -577,34 +696,67 @@ impl App {
                     self.state.show(Screen::NewThread);
                 }
             }
+            AppAction::NewThreadIn(project) => {
+                if let Some(session) = self.state.session_mut() {
+                    session.begin_new_thread(&project);
+                    self.state.show(Screen::NewThread);
+                }
+            }
+            AppAction::ToggleProject(project) => {
+                if !self.state.collapsed.remove(&project) {
+                    self.state.collapsed.insert(project);
+                }
+            }
             AppAction::MoreThreads => {
                 if let Some(session) = self.state.session_mut() {
                     session.more_threads();
                 }
             }
             AppAction::OpenFiles => {
-                let project = self
-                    .state
-                    .session()
-                    .and_then(|session| session.list.project.clone());
+                // The files of the conversation on screen, or of the project page.
+                let project = self.state.session().and_then(|session| {
+                    let thread_cwd = session
+                        .thread
+                        .as_ref()
+                        .and_then(|thread| thread.summary.as_ref())
+                        .and_then(|summary| summary.cwd.clone());
+                    match self.state.screen {
+                        Screen::Chat => thread_cwd,
+                        _ => session.list.project.clone(),
+                    }
+                });
                 if let (Some(project), Some(session)) = (project, self.state.session_mut()) {
                     session.browse(&project, "");
                     self.state.attach_to = None;
                     self.state.show(Screen::Files);
                 }
             }
-            AppAction::Send => {
-                let result = self.state.session_mut().map(|session| session.send());
+            AppAction::Send(mode) => {
+                if self.state.picker == Some(Picker::SendMode) {
+                    self.state.picker = None;
+                }
+                let result = self
+                    .state
+                    .session_mut()
+                    .map(|session| session.send_as(mode));
                 self.report(result);
                 self.ui.messages(ids!(messages)).follow_end(cx);
             }
+            AppAction::SteerQueued(queue_id) => {
+                let result = self
+                    .state
+                    .session_mut()
+                    .map(|session| session.steer_queued(&queue_id));
+                self.report(result);
+            }
             AppAction::Stop => {
-                let queued = self
+                if let Some(thread) = self
                     .state
                     .session()
                     .and_then(|session| session.thread.as_ref())
-                    .map_or(0, |thread| thread.queue.len());
-                if queued > 0 {
+                    .filter(|thread| thread.confirm_stop())
+                {
+                    let queued = thread.queue.len();
                     self.state.confirm = Some(Confirm::Stop { queued });
                 } else {
                     let result = self.state.session_mut().map(|session| session.interrupt());
@@ -624,8 +776,9 @@ impl App {
                 }
             }
             AppAction::ToggleItem(item_id) => {
-                if !self.state.expanded.remove(&item_id) {
-                    self.state.expanded.insert(item_id);
+                let expanded = std::rc::Rc::make_mut(&mut self.state.expanded);
+                if !expanded.remove(&item_id) {
+                    expanded.insert(item_id);
                 }
             }
             AppAction::CopyText(text) => {
@@ -674,7 +827,14 @@ impl App {
                 option_id,
                 value,
             } => {
-                self.state.picker = None;
+                // The model sheet stays open while the effort moves, like Kettu's menu; any
+                // other choice closes it.
+                let effort = arco_mobile_core::options::roles(self.state.options(new_thread))
+                    .effort
+                    .is_some_and(|effort| effort.id == option_id);
+                if !(effort && matches!(self.state.picker, Some(Picker::Model { .. }))) {
+                    self.state.picker = None;
+                }
                 self.apply_option(new_thread, &option_id, &value, false);
             }
             AppAction::ClosePicker => self.state.picker = None,
@@ -698,8 +858,12 @@ impl App {
                     .map(|session| session.start_thread());
                 self.report(result);
             }
-            AppAction::AttachFile => self.begin_attach(),
+            AppAction::AttachFile => {
+                self.state.picker = None;
+                self.begin_attach();
+            }
             AppAction::AttachImage => {
+                self.state.picker = None;
                 if let Some(key) = self.draft_key() {
                     self.state.image_for = Some(key);
                     platform::pick_image();
@@ -714,6 +878,17 @@ impl App {
                         session.detach_file(&key, &path);
                     }
                 }
+            }
+            AppAction::DetachImage(image_id) => {
+                let key = self.draft_key();
+                if let (Some(key), Some(session)) = (key, self.state.session_mut()) {
+                    session.detach_image(&key, &image_id);
+                }
+            }
+            AppAction::ViewImage(key) => self.state.viewer = Some(key),
+            AppAction::CloseViewer => {
+                self.state.viewer = None;
+                self.ui.image_viewer(ids!(viewer)).release(cx);
             }
             AppAction::CheckDelivery => {
                 if let Some(key) = self.draft_key() {
@@ -761,6 +936,9 @@ impl App {
     }
 
     fn back(&mut self, cx: &mut Cx) {
+        if self.state.viewer.take().is_some() {
+            self.ui.image_viewer(ids!(viewer)).release(cx);
+        }
         let leaving = self.state.screen;
         if !self.state.go_back() {
             return;
@@ -1037,7 +1215,7 @@ impl App {
         runtime.labeled = false;
         runtime.rejection_handled = false;
         self.state.active = Some(Active { record, session });
-        self.state.expanded.clear();
+        self.state.expanded = Default::default();
         self.state.reset_to(Screen::Hosts);
         self.state.show(Screen::Projects);
         if let Some(problem) = problem {
@@ -1055,6 +1233,7 @@ impl App {
             runtime.saved_revision = None;
         }
         self.state.active = None;
+        self.state.confirm = None;
         self.state.picker = None;
         self.state.questions = None;
         self.state.attach_to = None;
@@ -1217,8 +1396,7 @@ impl App {
         generation: u64,
         result: Result<AuthSession, PairFailure>,
     ) {
-        let current =
-            generation == self.state.pair_generation && self.state.screen == Screen::Pair;
+        let current = generation == self.state.pair_generation && self.state.screen == Screen::Pair;
         if current {
             self.state.pair.busy = false;
         }
@@ -1382,8 +1560,7 @@ impl App {
         generation: u64,
         result: Result<String, RelayPairFailure>,
     ) {
-        let current =
-            generation == self.state.pair_generation && self.state.screen == Screen::Pair;
+        let current = generation == self.state.pair_generation && self.state.screen == Screen::Pair;
         if current {
             self.state.pair.busy = false;
             self.state.pair.relaying = false;
@@ -1416,7 +1593,9 @@ impl App {
                 return;
             }
         };
-        let saved = runtime.book.update(host_id, |host| host.device_id = device_id);
+        let saved = runtime
+            .book
+            .update(host_id, |host| host.device_id = device_id);
         self.state.hosts = runtime.book.hosts().to_vec();
         if let Err(error) = saved {
             self.state.toast(
@@ -1493,11 +1672,14 @@ impl App {
     }
 
     /// Results the camera, the image picker and iOS lifecycle notifications left behind.
-    fn collect_platform(&mut self, cx: &mut Cx) {
+    fn collect_platform(&mut self, cx: &mut Cx) -> bool {
+        let mut changed = false;
         if let Some(preview) = self.scanner.take_preview() {
+            changed = true;
             self.show_preview(cx, preview);
         }
         if let Some(link) = self.scanner.take_found() {
+            changed = true;
             self.end_scan(cx);
             self.state.pair.set_link(link);
             if self.state.screen == Screen::Scan {
@@ -1512,13 +1694,15 @@ impl App {
             );
         }
         if let Some(picked) = platform::take_picked() {
+            changed = true;
             self.on_picked(picked);
         }
         match platform::take_lifecycle() {
             Some(Lifecycle::Background) => self.handle_background(cx),
             Some(Lifecycle::Foreground) => self.handle_foreground(cx),
-            None => {}
+            None => return changed,
         }
+        true
     }
 
     fn show_preview(&mut self, cx: &mut Cx, preview: crate::scan::Preview) {
@@ -1553,7 +1737,9 @@ impl App {
         match picked {
             Picked::Image { mime_type, bytes } => {
                 let result = match (key, self.state.session_mut()) {
-                    (Some(key), Some(session)) => Some(session.attach_image(&key, mime_type, &bytes)),
+                    (Some(key), Some(session)) => {
+                        Some(session.attach_image(&key, mime_type, &bytes))
+                    }
                     _ => None,
                 };
                 self.report(result);
@@ -1600,10 +1786,7 @@ impl App {
     /// leaves only once its receipt is on storage: if that write fails it is taken back and its
     /// text stays in the composer, because after a crash nothing could tell whether it arrived.
     fn commit(&mut self) {
-        let submitting = self
-            .state
-            .session()
-            .is_some_and(Session::has_new_submits);
+        let submitting = self.state.session().is_some_and(Session::has_new_submits);
         if let Err(error) = self.save_drafts(submitting) {
             if submitting {
                 if let Some(session) = self.state.session_mut() {
@@ -1746,7 +1929,7 @@ impl App {
         if on_form && session.new_thread_draft_key().as_deref() == Some(started.key.as_str()) {
             session.open_started(&started);
             self.state.screen = Screen::Chat;
-            self.state.expanded.clear();
+            self.state.expanded = Default::default();
         } else {
             session.release_started(&started);
             self.state.toast(
@@ -1763,7 +1946,11 @@ impl App {
     /// Closes sheets for a request that was answered elsewhere. Waits while a reload is on its
     /// way, when the timeline on screen may be behind.
     fn close_settled_sheets(&mut self) {
-        let Some(thread) = self.state.session().and_then(|session| session.thread.as_ref()) else {
+        let Some(thread) = self
+            .state
+            .session()
+            .and_then(|session| session.thread.as_ref())
+        else {
             return;
         };
         if thread.timeline.is_none() || thread.is_syncing() {
@@ -1849,6 +2036,10 @@ impl App {
             self.ui.widget(id).set_visible(cx, candidate == screen);
         }
         let (title, subtitle) = self.titles();
+        let width = self.ui.view(ids!(header)).area().rect(cx).size.x;
+        let available = if width > 0. { width - 140. } else { 180. };
+        let title = crate::text::one_line(&title, crate::text::columns(available, 12.));
+        let subtitle = crate::text::one_line(&subtitle, crate::text::columns(available, 10.));
         // The home screen draws its own top bar.
         self.ui
             .view(ids!(header))
@@ -1864,10 +2055,28 @@ impl App {
         let button = self.ui.button(ids!(header.action));
         button.set_visible(cx, action);
         style::set_button(cx, &button, tr!("断开", "Disconnect"));
+        // Like Kettu's panel button: a conversation or project opens its files from the right.
+        let files = match screen {
+            Screen::Chat => self
+                .state
+                .session()
+                .and_then(|session| session.thread.as_ref())
+                .and_then(|thread| thread.summary.as_ref())
+                .is_some_and(|summary| summary.cwd.is_some()),
+            Screen::Threads => self
+                .state
+                .session()
+                .is_some_and(|session| session.list.project.is_some()),
+            _ => false,
+        };
+        self.ui.button(ids!(header.files)).set_visible(cx, files);
         // Keeps the title centred when the right side has no action.
         self.ui
             .view(ids!(header.balance))
-            .set_visible(cx, back && !action);
+            .set_visible(cx, back && !action && !files);
+        self.ui
+            .view(ids!(header.rule))
+            .set_visible(cx, screen == Screen::Chat);
 
         let toast = self.state.toast.clone();
         self.ui.view(ids!(toast)).set_visible(cx, toast.is_some());
@@ -1880,6 +2089,9 @@ impl App {
             }
         }
 
+        self.ui
+            .widget(ids!(viewer))
+            .set_visible(cx, self.state.viewer.is_some());
         let confirm = self.state.confirm.as_ref().map(confirm_text);
         self.ui
             .view(ids!(dialog))
@@ -1887,7 +2099,11 @@ impl App {
         if let Some((text, action)) = confirm {
             style::set_label(cx, &self.ui.label(ids!(dialog.text)), &text);
             style::set_button(cx, &self.ui.button(ids!(dialog.confirm)), action);
-            style::set_button(cx, &self.ui.button(ids!(dialog.cancel)), tr!("取消", "Cancel"));
+            style::set_button(
+                cx,
+                &self.ui.button(ids!(dialog.cancel)),
+                tr!("取消", "Cancel"),
+            );
         }
     }
 
@@ -1917,16 +2133,8 @@ impl App {
         match self.state.screen {
             Screen::Hosts => ("Arco".to_owned(), String::new()),
             Screen::Pair => (tr!("添加电脑", "Add a computer").to_owned(), String::new()),
-            Screen::Projects => {
-                // The status row under the header tells the connection; the header names the way.
-                let route = self
-                    .state
-                    .active
-                    .as_ref()
-                    .map(|active| crate::screens::hosts::route_text(&active.record))
-                    .unwrap_or_default();
-                (host, route)
-            }
+            // Like Kettu's home, the page greets with the computer's name itself.
+            Screen::Projects => (String::new(), String::new()),
             Screen::Threads => {
                 let project = session
                     .and_then(|session| session.list.project.as_deref())
@@ -1949,9 +2157,10 @@ impl App {
                     .filter(|title| !title.is_empty())
                     .unwrap_or(tr!("会话", "Conversation"))
                     .to_owned();
+                // Kettu's subtitle: the project, then the computer.
                 let context = summary.map_or_else(String::new, |summary| {
                     let project = summary.cwd.as_deref().map(project_name);
-                    [Some(host.as_str()), project, Some(summary.agent_id.as_str())]
+                    [project, Some(host.as_str())]
                         .into_iter()
                         .flatten()
                         .filter(|part| !part.is_empty())
@@ -2003,7 +2212,10 @@ impl App {
                 let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
                 (name, tr!("只读预览", "Read-only").to_owned())
             }
-            Screen::Scan => (tr!("扫描二维码", "Scan the QR code").to_owned(), String::new()),
+            Screen::Scan => (
+                tr!("扫描二维码", "Scan the QR code").to_owned(),
+                String::new(),
+            ),
         }
     }
 }
@@ -2101,6 +2313,10 @@ fn confirm_text(confirm: &Confirm) -> (String, &'static str) {
             )
             .to_owned(),
             tr!("再次发送", "Send again"),
+        ),
+        Confirm::Stop {queued:0} => (
+            tr!("刚发送的补充消息可能还在排队，停止会清空未送达的消息。仍要停止吗？","A follow-up may still be queued. Stopping may discard it. Stop anyway?").to_owned(),
+            tr!("停止","Stop"),
         ),
         Confirm::Stop { queued } => (
             trf!(

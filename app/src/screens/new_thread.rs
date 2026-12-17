@@ -1,6 +1,8 @@
-//! Starting a conversation: project, agent, options the agent reports, and the first message.
+//! Starting a conversation: the project, the agent, and the first message in a composer that
+//! carries the agent's model, reasoning effort and access mode, as in a running conversation.
 
 use arco_mobile_core::{
+    options,
     proto::AuthState,
     session::{Delivery, Draft},
     tr, trf,
@@ -9,8 +11,11 @@ use makepad_widgets::*;
 
 use crate::{
     kit::prompt_input::{PromptInputWidgetExt, Task},
-    screens::{chat::option_chips, sheet},
-    state::{AppAction, AppState, Picker},
+    screens::{
+        chat::{fill_capsules, fill_tray_footer},
+        sheet::{self, SheetHit},
+    },
+    state::{AppAction, AppState, ImageKey, Picker},
     style::{self, set_label},
 };
 
@@ -20,7 +25,33 @@ live_design! {
     use link::widgets::*;
     use crate::style::*;
     use crate::kit::prompt_input::*;
-    use crate::screens::chat::Sheet;
+    use crate::screens::sheet::Sheet;
+
+    // An agent to choose: outlined, or tinted blue once chosen.
+    AgentChip = <Button> {
+        width: Fit, height: 36
+        padding: {left: 14, right: 14, top: 0, bottom: 0}
+        margin: 0
+        align: {x: 0.5, y: 0.5}
+        draw_text: {
+            color: (ARCO_TEXT)
+            color_hover: (ARCO_TEXT)
+            color_down: (ARCO_TEXT)
+            color_focus: (ARCO_TEXT)
+            color_disabled: (ARCO_FAINT)
+            text_style: <THEME_FONT_REGULAR> { font_size: 10.0 }
+        }
+        draw_bg: {
+            instance chosen: 0.0
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, (self.rect_size.y - 2.0) * 0.25);
+                sdf.fill_keep(mix(mix(#FFFFFF, #F0F0F1, self.down), #E8F0FC, self.chosen));
+                sdf.stroke(mix(#E2E2E4, #x0060E2, self.chosen), 1.0);
+                return sdf.result;
+            }
+        }
+    }
 
     pub NewThreadScreen = {{NewThreadScreen}} {
         width: Fill, height: Fill
@@ -30,61 +61,65 @@ live_design! {
             flow: Down
             <ScrollYView> {
                 width: Fill, height: Fill
-                flow: Down, spacing: 12
-                padding: 16
-                <Card> {
-                    project_title = <StrongText> {}
-                    project = <MutedText> { width: Fill }
-                }
-                <Card> {
-                    agent_title = <StrongText> {}
-                    agents = <View> {
-                        width: Fill, height: Fit
-                        flow: RightWrap, spacing: 6
-                        a0 = <ChipButton> {}
-                        a1 = <ChipButton> {}
-                        a2 = <ChipButton> {}
-                        a3 = <ChipButton> {}
-                        a4 = <ChipButton> {}
-                        a5 = <ChipButton> {}
+                flow: Down, spacing: 8
+                padding: {left: 18, right: 18, top: 10, bottom: 16}
+                <View> {
+                    width: Fill, height: Fit
+                    flow: Right, spacing: 12
+                    align: {y: 0.5}
+                    <IconBadge> {
+                        width: 44, height: 44
+                        draw_bg: { color: (ARCO_ACCENT_SOFT) }
+                        icon = {
+                            icon_walk: { width: 20, height: 20 }
+                            draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: (ARCO_ACCENT) }
+                        }
                     }
-                    agent_note_box = <View> {
+                    <View> {
                         width: Fill, height: Fit
-                        agent_note = <MutedText> { width: Fill }
+                        flow: Down, spacing: 3
+                        project = <TitleText> { width: Fill, flow: Right }
+                        path = <MutedText> { width: Fill, flow: Right, draw_text: { text_style: { font_size: 9.0 } } }
                     }
                 }
-                <Card> {
-                    options_title = <StrongText> {}
-                    options = <View> {
-                        width: Fill, height: Fit
-                        flow: RightWrap, spacing: 6
-                        o0 = <ChipButton> {}
-                        o1 = <ChipButton> {}
-                        o2 = <ChipButton> {}
-                        o3 = <ChipButton> {}
-                    }
-                    options_note_box = <View> {
-                        width: Fill, height: Fit
-                        options_note = <MutedText> { width: Fill }
-                    }
-                    prepare = <QuietButton> {}
+                agent_title = <ArcoText> {
+                    margin: {top: 14}
+                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.5 } }
                 }
-                delivery = <MutedText> { width: Fill }
+                agents = <View> {
+                    width: Fill, height: Fit
+                    flow: RightWrap, spacing: 8
+                    a0 = <AgentChip> {}
+                    a1 = <AgentChip> {}
+                    a2 = <AgentChip> {}
+                    a3 = <AgentChip> {}
+                    a4 = <AgentChip> {}
+                    a5 = <AgentChip> {}
+                }
+                agent_note_box = <View> {
+                    width: Fill, height: Fit
+                    agent_note = <MutedText> { width: Fill }
+                }
+                options_note_box = <View> {
+                    width: Fill, height: Fit
+                    margin: {top: 6}
+                    options_note = <MutedText> { width: Fill }
+                }
+                prepare = <QuietButton> {}
+                delivery = <MutedText> { width: Fill, margin: {top: 6} }
                 send_new = <QuietButton> { visible: false }
             }
-            <View> {
-                width: Fill, height: Fit
-                padding: {left: 12, right: 12, top: 6, bottom: 12}
-                prompt = <PromptInput> {}
-            }
+            composer = <ComposerTray> {}
         }
         picker = <Sheet> {
-            holder = { panel = { buttons = { primary = { visible: false } } } }
+            holder = { panel = { buttons = { visible: false } } }
         }
     }
 }
 
 const AGENT_SLOTS: usize = 6;
+const AGENT_IDS: [&[LiveId]; AGENT_SLOTS] =
+    [ids!(a0), ids!(a1), ids!(a2), ids!(a3), ids!(a4), ids!(a5)];
 
 #[derive(Live, LiveHook, Widget)]
 pub struct NewThreadScreen {
@@ -92,7 +127,7 @@ pub struct NewThreadScreen {
     view: View,
     /// What each sheet row did when it was last drawn.
     #[rust]
-    sheet_actions: Vec<AppAction>,
+    sheet_hits: Vec<SheetHit>,
 }
 
 /// One agent chip: the agent it chooses, or the sheet with every agent.
@@ -159,19 +194,36 @@ impl Widget for NewThreadScreen {
         if prompt.submitted(actions) {
             intents.push(AppAction::StartThread);
         }
-        if prompt.attach_pressed(actions) {
-            intents.push(AppAction::AttachFile);
+        if prompt.plus_pressed(actions) {
+            intents.push(AppAction::OpenPicker(Picker::Attach { new_thread: true }));
         }
-        if prompt.image_pressed(actions) {
-            intents.push(AppAction::AttachImage);
+        if prompt.model_pressed(actions) {
+            intents.push(AppAction::OpenPicker(Picker::Model { new_thread: true }));
         }
-        if prompt.clear_files_pressed(actions) {
-            intents.push(AppAction::DetachFile(String::new()));
+        if prompt.mode_pressed(actions)
+            && let Some(mode) = options::roles(state.options(true)).mode
+        {
+            intents.push(AppAction::OpenPicker(Picker::Values {
+                new_thread: true,
+                option_id: mode.id.clone(),
+            }));
+        }
+        if let Some(path) = prompt.removed_file(actions) {
+            intents.push(AppAction::DetachFile(path));
+        }
+        if let Some(image_id) = prompt.removed_image(actions) {
+            intents.push(AppAction::DetachImage(image_id));
+        }
+        if let Some(image_id) = prompt.opened_image(actions)
+            && let Some(key) = state
+                .session()
+                .and_then(|session| session.new_thread_draft_key())
+        {
+            intents.push(AppAction::ViewImage(ImageKey::Draft { key, image_id }));
         }
         let agents = agent_chips(state);
-        let slots = [ids!(a0), ids!(a1), ids!(a2), ids!(a3), ids!(a4), ids!(a5)];
-        for (index, id) in slots.iter().enumerate() {
-            if self.button(*id).clicked(actions) {
+        for (index, id) in AGENT_IDS.iter().enumerate() {
+            if self.button(id).clicked(actions) {
                 match agents.get(index) {
                     Some(AgentChip::Agent(agent)) => {
                         intents.push(AppAction::ChooseAgent(agent.clone()));
@@ -181,32 +233,18 @@ impl Widget for NewThreadScreen {
                 }
             }
         }
-        let chips = option_chips(state.options(true), true);
-        for (index, id) in [ids!(o0), ids!(o1), ids!(o2), ids!(o3)].iter().enumerate() {
-            if self.button(*id).clicked(actions)
-                && let Some((_, picker)) = chips.get(index)
-            {
-                intents.push(AppAction::OpenPicker(picker.clone()));
-            }
-        }
         if self.button(ids!(prepare)).clicked(actions) {
             intents.push(AppAction::PrepareOptions);
         }
         if self.button(ids!(send_new)).clicked(actions) {
             intents.push(AppAction::CheckDelivery);
         }
-        if self.button(ids!(picker.secondary)).clicked(actions)
-            || self.view(ids!(picker.scrim)).finger_up(actions).is_some()
-        {
+        if self.view(ids!(picker.scrim)).finger_up(actions).is_some() {
             intents.push(AppAction::ClosePicker);
         }
         if state.picker.as_ref().is_some_and(Picker::on_new_thread) {
             let list = self.portal_list(ids!(picker.list));
-            for (row, _) in super::tapped_rows(&list, actions) {
-                if let Some(action) = self.sheet_actions.get(row) {
-                    intents.push(action.clone());
-                }
-            }
+            intents.extend(sheet::tapped_hits(&list, actions, &self.sheet_hits));
         }
         for intent in intents {
             cx.widget_action(uid, &scope.path, intent);
@@ -223,7 +261,7 @@ impl Widget for NewThreadScreen {
                 && let Some(state) = scope.data.get::<AppState>()
             {
                 let (_, rows) = sheet::picker_rows(state);
-                self.sheet_actions = sheet::draw_rows(cx, &widget, &rows);
+                self.sheet_hits = sheet::draw_rows(cx, &widget, &rows);
             }
         }
         DrawStep::done()
@@ -236,9 +274,22 @@ impl NewThreadScreen {
             return;
         };
         let form = &session.new_thread;
-        set_label(cx, &self.label(ids!(project_title)), tr!("项目", "Project"));
-        set_label(cx, &self.label(ids!(agent_title)), tr!("智能体", "Agent"));
-        set_label(cx, &self.label(ids!(options_title)), tr!("选项", "Options"));
+        let cwd = form.cwd.as_deref().unwrap_or_default();
+        set_label(
+            cx,
+            &self.label(ids!(project)),
+            if cwd.is_empty() {
+                tr!("请先选择项目", "Choose a project first")
+            } else {
+                crate::app::project_name(cwd)
+            },
+        );
+        set_label(cx, &self.label(ids!(path)), &super::tail(cwd, 44));
+        set_label(
+            cx,
+            &self.label(ids!(agent_title)),
+            tr!("由哪个智能体开始", "Start with"),
+        );
         style::set_button(
             cx,
             &self.button(ids!(prepare)),
@@ -249,36 +300,30 @@ impl NewThreadScreen {
             &self.button(ids!(send_new)),
             tr!("作为新会话开始", "Start as a new conversation"),
         );
-        set_label(
-            cx,
-            &self.label(ids!(project)),
-            form.cwd
-                .as_deref()
-                .unwrap_or(tr!("请先选择项目", "Choose a project first")),
-        );
 
         let agents = agent_chips(state);
-        let slots = [ids!(a0), ids!(a1), ids!(a2), ids!(a3), ids!(a4), ids!(a5)];
-        for (index, id) in slots.iter().enumerate() {
-            let button = self.button(*id);
-            let label = match agents.get(index) {
+        for (index, id) in AGENT_IDS.iter().enumerate() {
+            let button = self.button(id);
+            let (label, chosen) = match agents.get(index) {
                 Some(AgentChip::Agent(id)) => session
                     .agents
                     .iter()
                     .find(|agent| &agent.id == id)
-                    .map(|agent| {
+                    .map_or((None, false), |agent| {
                         let chosen = form.agent_id.as_deref() == Some(agent.id.as_str());
-                        let mark = if chosen { "✓ " } else { "" };
-                        format!("{mark}{}", agent.name)
+                        (Some(agent.name.clone()), chosen)
                     }),
-                Some(AgentChip::All(count)) => {
-                    Some(trf!("全部智能体（{count}）", "All agents ({count})"))
-                }
-                None => None,
+                Some(AgentChip::All(count)) => (
+                    Some(trf!("全部智能体（{count}）", "All agents ({count})")),
+                    false,
+                ),
+                None => (None, false),
             };
             button.set_visible(cx, label.is_some());
             if let Some(label) = label {
-                button.set_text(cx, &label);
+                style::set_button(cx, &button, &label);
+                let chosen = if chosen { 1.0 } else { 0.0 };
+                button.apply_over(cx, live! { draw_bg: { chosen: (chosen) } });
             }
         }
         let chosen = form
@@ -300,38 +345,29 @@ impl NewThreadScreen {
                 .clone()
                 .unwrap_or_else(|| agent.auth.account.clone().unwrap_or_default()),
         };
-        self.view(ids!(agent_note_box)).set_visible(cx, !note.is_empty());
+        self.view(ids!(agent_note_box))
+            .set_visible(cx, !note.is_empty());
         set_label(cx, &self.label(ids!(agent_note)), &note);
 
         let options = state.options(true);
-        let chips = option_chips(options, true);
-        for (index, id) in [ids!(o0), ids!(o1), ids!(o2), ids!(o3)].iter().enumerate() {
-            let button = self.button(*id);
-            match chips.get(index) {
-                Some((label, _)) => {
-                    button.set_visible(cx, true);
-                    button.set_text(cx, label);
-                }
-                None => button.set_visible(cx, false),
-            }
-        }
         let needs_session = form
             .options
             .as_ref()
             .is_some_and(|options| options.needs_session);
         let options_note = if form.loading {
-            tr!("正在加载选项…", "Loading options…")
+            tr!("正在加载模型和选项…", "Loading the model and options…")
         } else if needs_session {
             tr!(
-                "这个智能体要在会话中才报告选项。可以直接用默认设置开始，或先加载选项。",
-                "The agent reports its options from a session. Start with its defaults or load them."
+                "这个智能体要在会话中才报告模型和选项。可以直接用默认设置开始，或先加载。",
+                "The agent reports its model and options from a session. Start with its defaults or load them."
             )
         } else if options.is_empty() && form.agent_id.is_some() {
             tr!("使用智能体的默认设置。", "The agent's defaults apply.")
         } else {
             ""
         };
-        self.view(ids!(options_note_box)).set_visible(cx, !options_note.is_empty());
+        self.view(ids!(options_note_box))
+            .set_visible(cx, !options_note.is_empty());
         set_label(cx, &self.label(ids!(options_note)), options_note);
         self.button(ids!(prepare))
             .set_visible(cx, needs_session && !form.loading);
@@ -356,30 +392,48 @@ impl NewThreadScreen {
             .set_visible(cx, delivery == Some(Delivery::Unknown));
 
         let prompt = self.prompt_input(ids!(prompt));
-        let typed = !draft.text.trim().is_empty()
-            || !draft.files.is_empty()
-            || !draft.images.is_empty();
+        let typed =
+            !draft.text.trim().is_empty() || !draft.files.is_empty() || !draft.images.is_empty();
         let usable = chosen.is_some_and(|agent| agent.auth.state != AuthState::Required);
-        let enabled = state.is_ready() && typed && usable && !draft.is_locked();
+        let enabled = state.is_ready()
+            && typed
+            && usable
+            && !draft.is_locked()
+            && (!form.loading || form.selected.is_empty());
         prompt.configure(cx, Task::Send, enabled, draft.is_locked());
+        prompt.set_stop(cx, false, false);
+        prompt.set_placeholder(cx, tr!("描述你要智能体做的事", "Tell the agent what to do"));
         if prompt.text() != draft.text {
             prompt.set_text(cx, &draft.text);
         }
-        prompt.set_files(cx, &draft.files, draft.images.len());
-        prompt.set_attach_visible(cx, form.cwd.is_some());
-        let images = form
-            .agent_id
-            .as_deref()
-            .is_some_and(|agent| session.accepts_images(agent));
-        prompt.set_image_visible(cx, state.phone && images && form.cwd.is_some());
+        prompt.set_attachments(cx, &draft.files, &draft.images);
+        prompt.set_plus_visible(cx, form.cwd.is_some() && !draft.is_locked());
+        let fallback = chosen.map(|agent| agent.name.as_str());
+        fill_capsules(
+            cx,
+            &prompt,
+            options,
+            fallback.filter(|_| !form.loading),
+            None,
+        );
+        let host = state
+            .active
+            .as_ref()
+            .map_or("", |active| active.record.label.as_str());
+        let project = form.cwd.as_deref().map(crate::app::project_name);
+        fill_tray_footer(cx, &self.view, host, project, None);
         style::set_enabled(cx, &self.button(ids!(prepare)), state.is_ready());
 
-        let picker = state.picker.as_ref().filter(|picker| picker.on_new_thread());
-        self.view(ids!(picker)).set_visible(cx, picker.is_some());
+        let picker = state
+            .picker
+            .as_ref()
+            .filter(|picker| picker.on_new_thread());
+        let sheet_view = self.view(ids!(picker));
+        sheet_view.set_visible(cx, picker.is_some());
         if picker.is_some() {
-            let (title, _) = sheet::picker_rows(state);
+            let (title, rows) = sheet::picker_rows(state);
             set_label(cx, &self.label(ids!(picker.title)), &title);
-            style::set_button(cx, &self.button(ids!(picker.secondary)), tr!("关闭", "Close"));
+            sheet::fit_list(cx, &sheet_view, &rows);
         }
     }
 }

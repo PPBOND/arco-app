@@ -2,38 +2,237 @@
 // LICENSES/Apache-2.0.txt and NOTICE.
 //
 // Adapted from Moly Kit v0.2.4 `widgets/messages.rs`. Changes for Arco: rows come from the open
-// Arco timeline (read in place through `Scope`, never copied); the filler and end-of-chat marker
-// trick is replaced by PortalList's `auto_tail`; older pages load at the top with the viewport
-// kept on the same item; line actions become Arco app actions bound to the item each row showed
-// when it was drawn; request buttons take Kettu's emphasis and the relay's answer state. The
-// jump-to-bottom button and the code copy handling are kept.
+// Arco timeline (read in place through `Scope`, never copied) and are grouped like Kettu's
+// conversation, with runs of reasoning and tool steps folded into one expandable work line; the
+// last row marks the end of a reply even when the reply fills several screens; long messages and
+// outputs are drawn as several rows, so no row lays out more text than the glyph atlas holds;
+// the grouping and each item's text are worked out once per change, not once per frame; the
+// line in view stays in place when the lines change; pictures decode in the background and open
+// full screen; agent Markdown is reshaped for the Markdown view; line actions become Arco app
+// actions bound to the item each row showed when it was drawn; request buttons take Kettu's
+// emphasis and the relay's answer state. The jump-to-bottom button and the code copy handling
+// are kept.
 
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    rc::Rc,
+};
 
 use arco_mobile_core::{
-    proto::{InteractionRequest, ItemKind, RequestBody, RequestResolution, ThreadStatus},
+    media,
+    proto::{
+        InteractionRequest, Item, ItemKind, NoticeLevel, RequestBody, RequestResolution,
+        StopReason, ThreadStatus,
+    },
     session::{Answerable, OpenThread, Session},
+    timeline::Timeline,
     tr, trf,
 };
 use makepad_code_editor::code_view::CodeViewWidgetRefExt;
 use makepad_widgets::*;
 
 use crate::{
+    images::{self, Cache as ImageCache},
     kit::{chat_line::ChatLineAction, message_loading::MessageLoadingWidgetRefExt},
-    render,
-    state::{AppAction, AppState, Picker},
+    render::{self, Anchor, Line, StepIcon, Tone},
+    state::{AppAction, AppState, ImageKey, Picker},
+    text,
 };
 
 /// Choice buttons a request line has room for. With more choices the last one opens them all.
 const REQUEST_BUTTONS: usize = 4;
+/// The largest a picture in a message is shown, in layout units.
+const PICTURE_SIDE: f64 = 200.0;
+/// Pictures side by side are smaller.
+const PICTURE_SIDE_MANY: f64 = 104.0;
+/// A request's detail is shown up to this; the rest stays on the host.
+const REQUEST_DETAIL_LIMIT: usize = 512;
+
+/// Keep the first visible row at the top even after several input events were
+/// coalesced. Unknown heights are resolved by PortalList on this draw.
+fn normalize_scroll(
+    mut row: usize,
+    mut offset: f64,
+    count: usize,
+    heights: &BTreeMap<usize, f64>,
+) -> (usize, f64) {
+    if row > count || !offset.is_finite() {
+        return (count, 0.0);
+    }
+    while row > 0 && offset > 0.0 {
+        let Some(h) = heights.get(&(row - 1)) else {
+            break;
+        };
+        row -= 1;
+        offset -= h;
+    }
+    while row < count && offset < 0.0 {
+        let Some(h) = heights.get(&row) else {
+            break;
+        };
+        if offset + *h > 0.0 {
+            break;
+        }
+        row += 1;
+        offset += h;
+    }
+    if row == 0 {
+        offset = offset.min(0.0);
+    }
+    if row == count {
+        offset = offset.max(0.0);
+    }
+    (row, offset)
+}
 
 /// What one row showed when it was last drawn. A tap acts on that, never on whatever sits at the
 /// same position after an older page or a new snapshot moved the rows.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct DrawnRow {
+    visible: bool,
     item_id: String,
+    /// What a tap on the row's header expands: an item ID, or a work line's key.
+    toggle: Option<String>,
     /// The action of each choice button of a pending request, in button order.
     choices: Vec<AppAction>,
+    /// Pictures the row shows.
+    pictures: usize,
+}
+
+/// What the rows of one item draw, worked out again only when the item changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ItemView {
+    joins_work: bool,
+    /// The parts of a message's text, or of an expanded step's output.
+    parts: Rc<Vec<String>>,
+    /// The files a user message names.
+    files: Rc<str>,
+    /// A cache key per picture the item carries, in order.
+    pictures: Rc<Vec<String>>,
+}
+
+/// The projection belongs to one open conversation. A scroll reads it without touching items.
+#[derive(Default)]
+struct Rows {
+    revision: Option<u64>,
+    expanded: Rc<HashSet<String>>,
+    working: bool,
+    lines: Vec<Line>,
+    anchors: Vec<Option<Anchor>>,
+    views: HashMap<String, ItemView>,
+}
+
+impl Rows {
+    fn locate(&self, timeline: &Timeline, anchor: &Anchor) -> Option<usize> {
+        let index = timeline.index_of(&anchor.item_id)?;
+        let start = render::row_start(&self.lines, index);
+        let end = render::row_start(&self.lines, index + 1);
+        render::find(&self.lines[start..end], timeline.items(), anchor).map(|at| start + at)
+    }
+
+    fn current(&self, timeline: &Timeline, expanded: &Rc<HashSet<String>>, working: bool) -> bool {
+        self.revision == Some(timeline.revision())
+            && Rc::ptr_eq(&self.expanded, expanded)
+            && self.working == working
+    }
+
+    /// Return the first row whose widget or measured height may be stale.
+    fn sync(
+        &mut self,
+        timeline: &Timeline,
+        expanded: &Rc<HashSet<String>>,
+        working: bool,
+        scope: &str,
+    ) -> usize {
+        let items = timeline.items();
+        let changes = self.revision.and_then(|rev| timeline.changes_since(rev));
+        let mut updated;
+        let rebuild;
+        if let Some(changes) = changes {
+            updated = changes.updated;
+            updated.extend(0..changes.prepended);
+            rebuild = changes.prepended > 0
+                || timeline.has_more() != matches!(self.lines.first(), Some(Line::Older));
+            if !Rc::ptr_eq(&self.expanded, expanded) {
+                for id in self.expanded.symmetric_difference(expanded) {
+                    updated.extend(timeline.index_of(id));
+                    if let Some(first) = id.strip_prefix("work:") {
+                        updated.extend(timeline.index_of(first));
+                    }
+                }
+            }
+            updated.sort_unstable();
+            updated.dedup();
+        } else {
+            self.views.clear();
+            updated = (0..items.len()).collect();
+            rebuild = true;
+        }
+
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for index in updated {
+            let item = &items[index];
+            let view = derive(item, expanded.contains(&item.id), scope);
+            let joins = view.joins_work;
+            let old = self.views.insert(item.id.clone(), view);
+            if rebuild || ranges.last().is_some_and(|r| r.contains(&index)) {
+                continue;
+            }
+            let range = if joins || old.is_some_and(|v| v.joins_work) {
+                render::affected(items, index)
+            } else {
+                index..index + 1
+            };
+            if let Some(last) = ranges.last_mut().filter(|r| r.end >= range.start) {
+                last.end = range.end.max(last.end);
+            } else {
+                ranges.push(range);
+            }
+        }
+        self.revision = Some(timeline.revision());
+        self.expanded = expanded.clone();
+        self.working = working;
+        let parts = |i: usize| self.views[&items[i].id].parts.len().max(1);
+        if rebuild {
+            self.lines = render::lines(items, timeline.has_more(), working, expanded, parts, parts);
+            self.anchors = (0..self.lines.len())
+                .map(|at| render::anchor(&self.lines, items, at))
+                .collect();
+            return 0;
+        }
+
+        let mut first = usize::MAX;
+        for range in ranges.into_iter().rev() {
+            let start = render::row_start(&self.lines, range.start);
+            let end = render::row_start(&self.lines, range.end);
+            let mut rows = Vec::new();
+            render::append_lines(&mut rows, items, range, expanded, parts, parts);
+            let anchors = (0..rows.len()).map(|i| render::anchor(&rows, items, i));
+            self.anchors.splice(start..end, anchors);
+            self.lines.splice(start..end, rows);
+            first = start;
+        }
+        let busy = working && !items.back().is_some_and(render::is_live);
+        if busy != matches!(self.lines.last(), Some(Line::Working)) {
+            if busy {
+                self.lines.push(Line::Working);
+                self.anchors.push(None);
+            } else {
+                self.lines.pop();
+                self.anchors.pop();
+            }
+            first = first.min(self.lines.len() - usize::from(busy));
+        }
+        // The paging and activity rows borrow the anchor of the adjacent content.
+        if timeline.has_more() {
+            self.anchors[0] = render::anchor(&self.lines, items, 0);
+        }
+        if busy {
+            let last = self.lines.len() - 1;
+            self.anchors[last] = render::anchor(&self.lines, items, last);
+        }
+        first
+    }
 }
 
 live_design! {
@@ -48,18 +247,37 @@ live_design! {
         width: Fill, height: Fill
         flow: Overlay,
 
+        user_measure: { text_style: <UserBubbleFont> {} }
+        icon_thought: dep("crate://self/resources/icons/spark.svg"),
+        icon_command: dep("crate://self/resources/icons/terminal.svg"),
+        icon_file: dep("crate://self/resources/icons/file.svg"),
+        icon_edit: dep("crate://self/resources/icons/edit.svg"),
+        icon_tool: dep("crate://self/resources/icons/tool.svg"),
+        icon_closed: dep("crate://self/resources/icons/next.svg"),
+        icon_open: dep("crate://self/resources/icons/down.svg"),
+        icon_done: dep("crate://self/resources/icons/check.svg"),
+        icon_stopped: dep("crate://self/resources/icons/stop.svg"),
+
         list = <PortalList> {
             width: Fill, height: Fill
-            auto_tail: true
+            auto_tail: false,
+            // A texture-backed row must never inherit another message's measured
+            // height or texture when both are laid out at the same position.
+            reuse_items: false,
+            max_pull_down: 0.0,
+            Tail = <View> { width: Fill, height: 4 }
             capture_overload: true
             scroll_bar: {
                 bar_size: 0.0,
             }
             OlderLine = <OlderLine> {}
             UserLine = <UserLine> {}
+            UserPart = <UserPart> {}
             AgentLine = <AgentLine> {}
-            ReasoningLine = <ReasoningLine> {}
-            ToolLine = <ToolLine> {}
+            AgentPart = <AgentPart> {}
+            WorkLine = <WorkLine> {}
+            StepLine = <StepLine> {}
+            StepPart = <StepPart> {}
             PlanLine = <PlanLine> {}
             RequestLine = <RequestLine> {}
             NoticeLine = <NoticeLine> {}
@@ -109,17 +327,29 @@ pub struct Messages {
     #[deref]
     deref: View,
 
-    /// Rows above the first item: 1 while older history can load.
-    #[rust]
-    top_rows: usize,
+    #[live]
+    user_measure: DrawText,
+    #[live]
+    icon_thought: LiveValue,
+    #[live]
+    icon_command: LiveValue,
+    #[live]
+    icon_file: LiveValue,
+    #[live]
+    icon_edit: LiveValue,
+    #[live]
+    icon_tool: LiveValue,
+    #[live]
+    icon_closed: LiveValue,
+    #[live]
+    icon_open: LiveValue,
+    #[live]
+    icon_done: LiveValue,
+    #[live]
+    icon_stopped: LiveValue,
 
-    /// Items an older page added that the next draw must scroll past.
     #[rust]
-    anchor: usize,
-
-    /// The thread and snapshot last drawn, to start a new snapshot at its end.
-    #[rust]
-    shown: Option<(String, u64)>,
+    rows: Rows,
 
     /// The top was visible while older history exists.
     #[rust]
@@ -127,6 +357,14 @@ pub struct Messages {
 
     #[rust]
     at_end: bool,
+    #[rust]
+    sync_jump: NextFrame,
+    #[rust]
+    last_position: Option<(usize, f64)>,
+    #[rust]
+    heights: BTreeMap<usize, f64>,
+    #[rust]
+    measured_width: f64,
 
     /// Jump to the newest line on the next draw and keep following it.
     #[rust]
@@ -135,26 +373,39 @@ pub struct Messages {
     /// Rows of the last draw, by list index.
     #[rust]
     drawn: HashMap<usize, DrawnRow>,
+    #[rust]
+    drawn_revision: u64,
 
     /// The host and thread the last draw showed.
     #[rust]
     drawn_for: Option<(String, String)>,
+
+    /// Thumbnails of the open thread's pictures.
+    #[rust]
+    thumbs: ImageCache,
 }
+
+const PICTURE_SLOTS: [&[LiveId]; 4] = [ids!(img0), ids!(img1), ids!(img2), ids!(img3)];
 
 impl Widget for Messages {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.deref.handle_event(cx, event, scope);
-        let uid = self.widget_uid();
-        if std::mem::take(&mut self.want_older) {
-            cx.widget_action(uid, &scope.path, AppAction::LoadOlder);
+        if self.sync_jump.is_event(event).is_some() {
+            self.redraw(cx);
         }
+        if let Event::Signal = event
+            && self.thumbs.poll(cx)
+        {
+            self.redraw(cx);
+        }
+        let uid = self.widget_uid();
+
         let Event::Actions(actions) = event else {
             return;
         };
         let list = self.portal_list(ids!(list));
         if self.button(ids!(jump_to_bottom)).clicked(actions) {
-            list.set_tail_range(true);
-            list.smooth_scroll_to_end(cx, 100.0, None);
+            self.follow_end();
             self.redraw(cx);
         }
         // A Markdown message can hold several code blocks; copy the one whose button fired.
@@ -193,9 +444,24 @@ impl Widget for Messages {
                 && let Some(state) = scope.data.get::<AppState>()
             {
                 self.draw_list(cx, widget.as_portal_list(), state);
-                // The button is drawn after the list, so this frame already shows the result.
-                self.button(ids!(jump_to_bottom))
-                    .set_visible(cx, !self.at_end);
+            }
+        }
+        if std::mem::take(&mut self.want_older) {
+            cx.widget_action(self.widget_uid(), &scope.path, AppAction::LoadOlder);
+        }
+        // PortalList only finalizes alignment after the last visible row.
+        if self.drawn_for.is_some() {
+            self.last_position = Some((list.first_id(), list.scroll_position()));
+            let end = self.rows.lines.len();
+            let at_end = end == 0
+                || list.is_at_end()
+                || list
+                    .position_of_item(cx, end)
+                    .is_some_and(|top| top + 4.0 <= list.area().rect(cx).size.y + 1.0);
+            if self.at_end != at_end {
+                self.at_end = at_end;
+                self.button(ids!(jump_to_bottom)).set_visible(cx, !at_end);
+                self.sync_jump = cx.new_next_frame();
             }
         }
         DrawStep::done()
@@ -203,197 +469,459 @@ impl Widget for Messages {
 }
 
 impl Messages {
-    /// Keeps the first visible item in place after an older page was added above it.
-    pub fn anchor_prepended(&mut self, added: usize) {
-        self.anchor += added;
-    }
-
     /// Shows the newest line and follows new output, for example after the user sends.
     pub fn follow_end(&mut self) {
         self.follow = true;
     }
 
     fn draw_list(&mut self, cx: &mut Cx2d, list_ref: PortalListRef, state: &AppState) {
-        self.drawn.clear();
-        self.drawn_for = None;
-        let Some(active) = state.active.as_ref() else {
+        let Some((active, thread, timeline)) = state.active.as_ref().and_then(|active| {
+            let thread = active.session.thread.as_ref()?;
+            Some((active, thread, thread.timeline.as_ref()?))
+        }) else {
+            self.drawn_for = None;
+            self.drawn.clear();
             return;
         };
-        let Some(thread) = active.session.thread.as_ref() else {
-            return;
-        };
-        let Some(timeline) = thread.timeline.as_ref() else {
-            return;
-        };
-        self.drawn_for = Some((active.record.id.clone(), thread.id.clone()));
+        let same_thread = self
+            .drawn_for
+            .as_ref()
+            .is_some_and(|(host, id)| *host == active.record.id && *id == thread.id);
+        if !same_thread {
+            self.drawn_for = Some((active.record.id.clone(), thread.id.clone()));
+            self.rows = Rows::default();
+            self.thumbs.clear();
+        }
         let items = timeline.items();
-        let top_rows = usize::from(timeline.has_more());
+        let first = list_ref.first_id();
+        let scroll = list_ref.scroll_position();
         let working = thread
             .summary
             .as_ref()
-            .is_some_and(|summary| summary.status == ThreadStatus::Running);
-        let streaming = items.back().is_some_and(|item| {
-            matches!(
-                &item.kind,
-                ItemKind::AgentMessage {
-                    streaming: true,
-                    ..
-                } | ItemKind::Reasoning {
-                    streaming: true,
-                    ..
-                }
+            .is_some_and(|s| s.status == ThreadStatus::Running);
+        let (looked_at, dirty) = if self.rows.current(timeline, &state.expanded, working) {
+            (None, usize::MAX)
+        } else {
+            let anchor = self.rows.anchors.get(first).cloned().flatten();
+            let scope = format!("{}/{}", active.record.id, thread.id);
+            (
+                anchor,
+                self.rows.sync(timeline, &state.expanded, working, &scope),
             )
-        });
-        let bottom_rows = usize::from(working && !streaming);
-        let count = top_rows + items.len() + bottom_rows;
-
-        let snapshot = (thread.id.clone(), timeline.snapshot_seq());
-        if self.shown.as_ref() != Some(&snapshot) {
-            let first_open = self.shown.as_ref().map(|(id, _)| id) != Some(&thread.id);
-            self.shown = Some(snapshot);
-            if first_open {
-                self.anchor = 0;
-                list_ref.set_first_id_and_scroll(count.saturating_sub(1), 0.0);
-            }
+        };
+        let count = self.rows.lines.len();
+        let width = cx.turtle().inner_rect().size.x;
+        let resized = (width - self.measured_width).abs() > 0.5;
+        if resized || dirty == 0 {
+            self.heights.clear();
+            self.measured_width = width;
+        } else if dirty != usize::MAX {
+            self.heights.split_off(&dirty);
         }
-        if std::mem::take(&mut self.follow) {
-            list_ref.set_tail_range(true);
-            list_ref.set_first_id_and_scroll(count.saturating_sub(1), 0.0);
-            self.anchor = 0;
+        let jump = std::mem::take(&mut self.follow);
+        // A cached pass, decoded image or keyboard can change row height even
+        // when no timeline event arrived. Keep the end pinned until the user moves.
+        let pinned = self.at_end && self.last_position == Some((first, scroll));
+        list_ref.set_tail_range(false);
+        if !same_thread || jump || pinned {
+            // A small terminal row lets the list lay out even a screen-high reply from below.
+            list_ref.set_first_id_and_scroll(count, 0.0);
+        } else {
+            let line = if first >= dirty && self.rows.anchors.get(first) != Some(&looked_at) {
+                looked_at
+                    .and_then(|a| self.rows.locate(timeline, &a))
+                    .unwrap_or(first)
+            } else {
+                first
+            };
+            let (line, offset) = normalize_scroll(line, scroll, count, &self.heights);
+            list_ref.set_first_id_and_scroll(line, offset);
         }
-        if self.anchor > 0 {
-            // The rows above the old first item grew by the page, and the "older" row may be gone.
-            let first =
-                (list_ref.first_id() + self.anchor + top_rows).saturating_sub(self.top_rows);
-            let scroll = list_ref.scroll_position();
-            list_ref.set_first_id_and_scroll(first, scroll);
-            self.anchor = 0;
-        }
-        self.top_rows = top_rows;
+        let start = list_ref.first_id();
+        let offset = list_ref.scroll_position();
         let mut list = list_ref.borrow_mut().unwrap();
-        list.set_item_range(cx, 0, count);
+        list.set_item_range(cx, 0, count + 1);
+        let mut reached_tail = false;
+        let same_session_state = self.drawn_revision == active.session.revision();
+        self.drawn_revision = active.session.revision();
 
-        let mut last_drawn = false;
         while let Some(index) = list.next_visible_item(cx) {
-            if index >= count {
+            // PortalList asks for a predecessor even when the first row already
+            // covers the top edge. Skip shaping a whole off-screen Markdown block.
+            // At the tail it needs those heights to align the bottom, so retain them.
+            if index < start && offset <= 0.0 && !reached_tail {
                 continue;
             }
-            last_drawn |= index + 1 == count;
-            if index < top_rows {
-                let row = list.item(cx, index, live_id!(OlderLine));
-                let text = if thread.loading_older {
-                    tr!("正在加载更早的消息…", "Loading earlier messages…")
-                } else {
-                    tr!("向上滑动查看更早的消息", "Scroll up for earlier messages")
-                };
-                row.label(ids!(text)).set_text(cx, text);
-                row.draw_all(cx, &mut Scope::empty());
-                if !thread.loading_older && !thread.loading {
-                    self.want_older = true;
-                }
+            if index == count {
+                reached_tail = true;
+                list.item(cx, index, live_id!(Tail))
+                    .draw_all(cx, &mut Scope::empty());
                 continue;
             }
-            let Some(item) = items.get(index - top_rows) else {
-                let row = list.item(cx, index, live_id!(LoadingLine));
-                row.message_loading(ids!(loading)).animate(cx);
-                row.draw_all(cx, &mut Scope::empty());
+            if index > count {
                 continue;
-            };
-            let expanded = state.expanded.contains(&item.id);
-            let mut choices = Vec::new();
-            let row = match &item.kind {
-                ItemKind::UserMessage { content } => {
-                    let row = list.item(cx, index, live_id!(UserLine));
-                    let (text, files) = render::user_content(content);
-                    row.label(ids!(markdown)).set_text(cx, &text);
-                    row.view(ids!(files_box)).set_visible(cx, !files.is_empty());
-                    row.label(ids!(files)).set_text(cx, &files);
-                    row
-                }
-                ItemKind::AgentMessage { text, streaming } => {
-                    let row = list.item(cx, index, live_id!(AgentLine));
-                    let meta = if *streaming {
-                        tr!("正在输入…", "writing…")
-                    } else {
-                        ""
-                    };
-                    row.view(ids!(meta_box)).set_visible(cx, *streaming);
-                    row.label(ids!(meta)).set_text(cx, meta);
-                    row.label(ids!(markdown)).set_text(cx, text);
-                    row
-                }
-                ItemKind::Reasoning { text, streaming } => {
-                    let row = list.item(cx, index, live_id!(ReasoningLine));
-                    let summary = if *streaming {
-                        tr!("思考中…", "Thinking…")
-                    } else {
-                        tr!("思考过程", "Thought")
-                    };
-                    row.label(ids!(summary)).set_text(cx, summary);
-                    row.label(ids!(chevron)).set_text(cx, toggle_text(expanded));
-                    row.view(ids!(body)).set_visible(cx, expanded);
-                    if expanded {
+            }
+
+            // PortalList must still visit the widget to retain it and position it this frame.
+            let row = if !resized
+                && index < dirty
+                && let Some(previous) = self.drawn.get_mut(&index)
+                && previous.pictures == 0
+                && let Some((template, _)) = list.get_item(index)
+                && (template != live_id!(RequestLine) || same_session_state)
+            {
+                previous.visible = true;
+                list.item(cx, index, template)
+            } else {
+                let (row, mut drawn) = match self.rows.lines[index] {
+                    Line::Older => {
+                        let row = list.item(cx, index, live_id!(OlderLine));
+                        let text = if thread.loading_older {
+                            tr!("正在加载更早的消息…", "Loading earlier messages…")
+                        } else {
+                            tr!("向上滑动查看更早的消息", "Scroll up for earlier messages")
+                        };
                         row.label(ids!(text)).set_text(cx, text);
+                        row.draw_all(cx, &mut Scope::empty());
+                        if !thread.loading_older && !thread.loading {
+                            self.want_older = true;
+                        }
+                        continue;
                     }
-                    row
-                }
-                ItemKind::ToolCall(call) => {
-                    let row = list.item(cx, index, live_id!(ToolLine));
-                    row.label(ids!(summary))
-                        .set_text(cx, &render::tool_summary(call));
-                    row.label(ids!(chevron)).set_text(cx, toggle_text(expanded));
-                    row.view(ids!(body)).set_visible(cx, expanded);
-                    if expanded {
-                        row.label(ids!(text))
-                            .set_text(cx, &render::tool_details(call));
+                    Line::Working => {
+                        let row = list.item(cx, index, live_id!(LoadingLine));
+                        row.message_loading(ids!(loading)).animate(cx);
+                        row.draw_all(cx, &mut Scope::empty());
+                        continue;
                     }
-                    row
-                }
-                ItemKind::Plan { entries } => {
-                    let row = list.item(cx, index, live_id!(PlanLine));
-                    row.label(ids!(text))
-                        .set_text(cx, &render::plan_text(entries));
-                    row
-                }
-                ItemKind::Request(request) => {
-                    let row = list.item(cx, index, live_id!(RequestLine));
-                    choices = self.fill_request(cx, &row, &active.session, thread, request);
-                    row
-                }
-                ItemKind::Notice { level, text, .. } => {
-                    let row = list.item(cx, index, live_id!(NoticeLine));
-                    let (r, g, b) = render::notice_color(*level);
-                    let color = vec4(r, g, b, 1.0);
-                    row.label(ids!(text))
-                        .apply_over(cx, live! { draw_text: { color: (color) } });
-                    row.label(ids!(text)).set_text(cx, text);
-                    row
-                }
-                ItemKind::TurnEnd {
-                    stop_reason,
-                    usage,
-                    duration_ms,
-                } => {
-                    let row = list.item(cx, index, live_id!(TurnLine));
-                    let tokens = usage
-                        .as_ref()
-                        .and_then(|usage| Some((usage.input?, usage.output?)));
-                    row.label(ids!(text))
-                        .set_text(cx, &render::turn_end(*stop_reason, *duration_ms, tokens));
-                    row
-                }
+                    Line::Item(at) => {
+                        self.draw_item(cx, &mut list, index, &items[at], &active.session, thread)
+                    }
+                    Line::Part {
+                        index: at,
+                        part,
+                        last,
+                    } => self.draw_part(cx, &mut list, index, &items[at], part, last),
+                    Line::Work { first, end } => {
+                        let row = list.item(cx, index, live_id!(WorkLine));
+                        let key = render::work_key(&items[first]);
+                        let open = state.expanded.contains(&key);
+                        let summary = render::work_summary(items.range(first..end));
+                        let columns = text::columns(width - 110.0, 10.0);
+                        row.label(ids!(summary))
+                            .set_text(cx, &text::one_line(&summary.text, columns));
+                        let tone = if summary.failed {
+                            Tone::Danger
+                        } else if summary.live {
+                            Tone::Active
+                        } else {
+                            Tone::Muted
+                        };
+                        self.set_icon(cx, &row, summary.icon, tone);
+                        self.set_chevron(cx, &row, open);
+                        row.view(ids!(live)).set_visible(cx, summary.live);
+                        let drawn = DrawnRow {
+                            item_id: items[first].id.clone(),
+                            toggle: Some(key),
+                            ..Default::default()
+                        };
+                        (row, drawn)
+                    }
+                    Line::Step { index: at, grouped } => {
+                        self.draw_step(cx, &mut list, index, &items[at], state, grouped, width)
+                    }
+                    Line::StepPart {
+                        index: at,
+                        part,
+                        grouped,
+                    } => self.draw_step_part(cx, &mut list, index, &items[at], part, grouped),
+                };
+                drawn.visible = true;
+                self.drawn.insert(index, drawn);
+                row
             };
-            self.drawn.insert(
-                index,
-                DrawnRow {
-                    item_id: item.id.clone(),
-                    choices,
-                },
-            );
             row.draw_all(cx, &mut Scope::empty());
+            let height = row.area().rect(cx).size.y;
+            if height.is_finite() && height > 0.0 {
+                self.heights.insert(index, height);
+            }
         }
-        // Like Moly Kit's end-of-chat marker: the last row was laid out, so the end is in view.
-        self.at_end = last_drawn || count == 0;
+        self.drawn.retain(|_, row| std::mem::take(&mut row.visible));
+    }
+
+    fn view_of(&self, item: &Item) -> ItemView {
+        self.rows.views.get(&item.id).cloned().unwrap_or_default()
+    }
+
+    fn draw_item(
+        &mut self,
+        cx: &mut Cx2d,
+        list: &mut PortalList,
+        index: usize,
+        item: &Item,
+        session: &Session,
+        thread: &OpenThread,
+    ) -> (WidgetRef, DrawnRow) {
+        let mut drawn = DrawnRow {
+            item_id: item.id.clone(),
+            ..Default::default()
+        };
+        let row = match &item.kind {
+            ItemKind::UserMessage { .. } => {
+                let view = self.view_of(item);
+                let row = list.item(cx, index, live_id!(UserLine));
+                let count = view.parts.len();
+                fill_user_part(
+                    &self.user_measure,
+                    cx,
+                    &row,
+                    view.parts.first().map_or("", String::as_str),
+                    0,
+                    count,
+                );
+                let files = count <= 1 && !view.files.is_empty();
+                row.view(ids!(files_box)).set_visible(cx, files);
+                row.label(ids!(files)).set_text(cx, &view.files);
+                drawn.pictures = fill_pictures(cx, &row, item, &view.pictures, 4, &mut self.thumbs);
+                row
+            }
+            ItemKind::AgentMessage { streaming, .. } => {
+                let view = self.view_of(item);
+                let row = list.item(cx, index, live_id!(AgentLine));
+                let single = view.parts.len() <= 1;
+                set_writing(cx, &row, single && *streaming);
+                row.widget(ids!(markdown))
+                    .set_text(cx, view.parts.first().map_or("", String::as_str));
+                if single {
+                    drawn.pictures =
+                        fill_pictures(cx, &row, item, &view.pictures, 4, &mut self.thumbs);
+                } else {
+                    row.view(ids!(images)).set_visible(cx, false);
+                }
+                row
+            }
+            ItemKind::Plan { entries } => {
+                let row = list.item(cx, index, live_id!(PlanLine));
+                row.label(ids!(title)).set_text(cx, tr!("计划", "Plan"));
+                row.label(ids!(progress))
+                    .set_text(cx, &render::plan_progress(entries));
+                row.label(ids!(text))
+                    .set_text(cx, &render::truncate(render::plan_text(entries), 640));
+                row
+            }
+            ItemKind::Request(request) => {
+                let row = list.item(cx, index, live_id!(RequestLine));
+                drawn.choices = self.fill_request(cx, &row, session, thread, request);
+                row
+            }
+            ItemKind::Notice { level, text, .. } => {
+                let row = list.item(cx, index, live_id!(NoticeLine));
+                let (fill, ink) = match level {
+                    NoticeLevel::Info => (rgb(0xF1F2F4), rgb(0x48525F)),
+                    NoticeLevel::Warning => (rgb(0xF9F4E6), rgb(0x936600)),
+                    NoticeLevel::Error => (rgb(0xFAF3F2), rgb(0xAC3B2D)),
+                };
+                row.view(ids!(box))
+                    .apply_over(cx, live! { draw_bg: { color: (fill) } });
+                row.label(ids!(text))
+                    .apply_over(cx, live! { draw_text: { color: (ink) } });
+                row.label(ids!(text)).set_text(
+                    cx,
+                    &render::truncate(text.trim().to_owned(), REQUEST_DETAIL_LIMIT),
+                );
+                row
+            }
+            ItemKind::TurnEnd {
+                stop_reason,
+                usage,
+                duration_ms,
+            } => {
+                let row = list.item(cx, index, live_id!(TurnLine));
+                let tokens = usage
+                    .as_ref()
+                    .and_then(|usage| Some((usage.input?, usage.output?)));
+                row.label(ids!(text))
+                    .set_text(cx, &render::turn_end(*stop_reason, *duration_ms, tokens));
+                let (icon, color) = match stop_reason {
+                    StopReason::EndTurn => (self.icon_done.clone(), rgb(0x22A06B)),
+                    StopReason::Cancelled => (self.icon_stopped.clone(), rgb(0x9A9A9A)),
+                    _ => (self.icon_stopped.clone(), rgb(0xDC3F3A)),
+                };
+                row.widget(ids!(icon)).apply_over(
+                    cx,
+                    live! { draw_icon: { svg_file: (icon), color: (color) } },
+                );
+                row
+            }
+            // Steps are drawn as step lines; nothing else reaches here.
+            ItemKind::Reasoning { .. } | ItemKind::ToolCall(_) => {
+                list.item(cx, index, live_id!(Empty))
+            }
+        };
+        (row, drawn)
+    }
+
+    /// A later part of a long user message or agent reply.
+    fn draw_part(
+        &mut self,
+        cx: &mut Cx2d,
+        list: &mut PortalList,
+        index: usize,
+        item: &Item,
+        part: usize,
+        last: bool,
+    ) -> (WidgetRef, DrawnRow) {
+        let view = self.view_of(item);
+        let text = view.parts.get(part).map_or("", String::as_str);
+        let mut drawn = DrawnRow {
+            item_id: item.id.clone(),
+            ..Default::default()
+        };
+        let row = match &item.kind {
+            ItemKind::UserMessage { .. } => {
+                let row = list.item(cx, index, live_id!(UserPart));
+                fill_user_part(&self.user_measure, cx, &row, text, part, view.parts.len());
+                row.view(ids!(files_box))
+                    .set_visible(cx, last && !view.files.is_empty());
+                row.label(ids!(files)).set_text(cx, &view.files);
+                row
+            }
+            ItemKind::AgentMessage { streaming, .. } => {
+                let row = list.item(cx, index, live_id!(AgentPart));
+                set_writing(cx, &row, last && *streaming);
+                row.widget(ids!(markdown)).set_text(cx, text);
+                if last {
+                    drawn.pictures =
+                        fill_pictures(cx, &row, item, &view.pictures, 4, &mut self.thumbs);
+                } else {
+                    row.view(ids!(images)).set_visible(cx, false);
+                }
+                row
+            }
+            _ => list.item(cx, index, live_id!(Empty)),
+        };
+        (row, drawn)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_step(
+        &mut self,
+        cx: &mut Cx2d,
+        list: &mut PortalList,
+        index: usize,
+        item: &Item,
+        state: &AppState,
+        grouped: bool,
+        width: f64,
+    ) -> (WidgetRef, DrawnRow) {
+        let row = list.item(cx, index, live_id!(StepLine));
+        let open = state.expanded.contains(&item.id);
+        let (title, status) = render::step_line(item);
+        let indent = if grouped { 30.0 } else { 12.0 };
+        let columns = text::columns(width - indent - 110.0, 10.0);
+        row.label(ids!(title))
+            .set_text(cx, &text::one_line(&title, columns));
+        row.view(ids!(state_box)).set_visible(cx, status.is_some());
+        let tone = status.map_or(Tone::Muted, |(_, tone)| tone);
+        if let Some((text, tone)) = status {
+            let color = tone_color(tone);
+            let label = row.label(ids!(state));
+            label.set_text(cx, text);
+            label.apply_over(cx, live! { draw_text: { color: (color) } });
+        }
+        self.set_icon(cx, &row, render::step_icon(item), tone);
+        self.set_chevron(cx, &row, open);
+        row.apply_over(cx, live! { padding: { left: (indent) } });
+        row.view(ids!(body)).set_visible(cx, open);
+        let mut drawn = DrawnRow {
+            item_id: item.id.clone(),
+            toggle: Some(item.id.clone()),
+            ..Default::default()
+        };
+        if open {
+            let view = self.view_of(item);
+            let single = view.parts.len() <= 1;
+            drawn.pictures = self.fill_step_body(cx, &row, item, &view, 0, single);
+        }
+        (row, drawn)
+    }
+
+    /// A later part of an expanded step's output.
+    fn draw_step_part(
+        &mut self,
+        cx: &mut Cx2d,
+        list: &mut PortalList,
+        index: usize,
+        item: &Item,
+        part: usize,
+        grouped: bool,
+    ) -> (WidgetRef, DrawnRow) {
+        let row = list.item(cx, index, live_id!(StepPart));
+        let indent = if grouped { 56.0 } else { 38.0 };
+        row.apply_over(cx, live! { padding: { left: (indent) } });
+        let view = self.view_of(item);
+        let last = part + 1 >= view.parts.len();
+        let pictures = self.fill_step_body(cx, &row, item, &view, part, last);
+        let drawn = DrawnRow {
+            item_id: item.id.clone(),
+            pictures,
+            ..Default::default()
+        };
+        (row, drawn)
+    }
+
+    /// One part of a step's output: reasoning as muted Markdown, a tool's output as code, and
+    /// under the last part the tool's pictures. Returns how many pictures it shows.
+    fn fill_step_body(
+        &mut self,
+        cx: &mut Cx2d,
+        row: &WidgetRef,
+        item: &Item,
+        view: &ItemView,
+        part: usize,
+        last: bool,
+    ) -> usize {
+        let text = view.parts.get(part).map_or("", String::as_str);
+        let reasoning = matches!(item.kind, ItemKind::Reasoning { .. });
+        row.view(ids!(code)).set_visible(cx, !reasoning);
+        row.view(ids!(thought)).set_visible(cx, reasoning);
+        if reasoning {
+            row.widget(ids!(thought.text)).set_text(cx, text);
+        } else {
+            row.label(ids!(code.text)).set_text(cx, text);
+        }
+        if last && !reasoning {
+            fill_pictures(cx, row, item, &view.pictures, 2, &mut self.thumbs)
+        } else {
+            row.view(ids!(images)).set_visible(cx, false);
+            0
+        }
+    }
+
+    fn set_icon(&self, cx: &mut Cx, row: &WidgetRef, icon: StepIcon, tone: Tone) {
+        let svg = match icon {
+            StepIcon::Thought => self.icon_thought.clone(),
+            StepIcon::Command => self.icon_command.clone(),
+            StepIcon::File => self.icon_file.clone(),
+            StepIcon::Edit => self.icon_edit.clone(),
+            StepIcon::Tool => self.icon_tool.clone(),
+        };
+        let color = match tone {
+            Tone::Muted => rgb(0x6E6E6E),
+            tone => tone_color(tone),
+        };
+        row.widget(ids!(icon))
+            .apply_over(cx, live! { draw_icon: { svg_file: (svg), color: (color) } });
+    }
+
+    fn set_chevron(&self, cx: &mut Cx, row: &WidgetRef, open: bool) {
+        let svg = if open {
+            self.icon_open.clone()
+        } else {
+            self.icon_closed.clone()
+        };
+        row.widget(ids!(chevron))
+            .apply_over(cx, live! { draw_icon: { svg_file: (svg) } });
     }
 
     /// Fills a request line and returns what each of its choice buttons does.
@@ -405,12 +933,13 @@ impl Messages {
         thread: &OpenThread,
         request: &InteractionRequest,
     ) -> Vec<AppAction> {
-        row.label(ids!(title)).set_text(cx, &request.title);
+        row.label(ids!(title))
+            .set_text(cx, &text::one_line(&request.title, 160));
         let detail = request.detail.as_deref().unwrap_or_default();
         row.view(ids!(detail)).set_visible(cx, !detail.is_empty());
         row.label(ids!(detail.text)).set_text(
             cx,
-            &render::truncate(detail.to_owned(), render::DETAIL_LIMIT),
+            &render::truncate(detail.to_owned(), REQUEST_DETAIL_LIMIT),
         );
         let pending = request.resolution.is_none();
         let busy = thread.responding.contains(&request.request_id);
@@ -436,9 +965,9 @@ impl Messages {
                     // Kettu's order of emphasis: the first allowing choice is soft blue, other
                     // allowing choices are outlined, declining choices are outlined in red.
                     let (base, line, text) = match (*reject, first_allow) {
-                        (true, _) => (rgb(0xFFFFFF), rgb(0xE3E1DA), rgb(0xD14343)),
-                        (false, true) => (rgb(0xE8EEFD), vec4(0.0, 0.0, 0.0, 0.0), rgb(0x3366E6)),
-                        (false, false) => (rgb(0xFFFFFF), rgb(0xE3E1DA), rgb(0x1C1C1A)),
+                        (true, _) => (rgb(0xFFFFFF), rgb(0xE2E2E4), rgb(0xDC3F3A)),
+                        (false, true) => (rgb(0xE8F0FC), vec4(0.0, 0.0, 0.0, 0.0), rgb(0x0060E2)),
+                        (false, false) => (rgb(0xFFFFFF), rgb(0xE2E2E4), rgb(0x1F1F1F)),
                     };
                     if !*reject {
                         first_allow = false;
@@ -489,8 +1018,10 @@ impl Messages {
                 .to_owned(),
             },
         };
-        row.view(ids!(status_box)).set_visible(cx, !status.is_empty());
-        row.label(ids!(status)).set_text(cx, &status);
+        row.view(ids!(status_box))
+            .set_visible(cx, !status.is_empty());
+        row.label(ids!(status))
+            .set_text(cx, &text::one_line(&status, 200));
         let name = if pending {
             tr!("等待你处理", "Waiting for you")
         } else {
@@ -498,9 +1029,9 @@ impl Messages {
         };
         row.label(ids!(name)).set_text(cx, name);
         let (badge, label) = if pending {
-            (rgb(0xF2661B), rgb(0xF2661B))
+            (rgb(0xF2581B), rgb(0xF2581B))
         } else {
-            (rgb(0xAFADA6), rgb(0x85837C))
+            (rgb(0x9A9A9A), rgb(0x6E6E6E))
         };
         row.view(ids!(badge))
             .apply_over(cx, live! { draw_bg: { color: (badge) } });
@@ -522,8 +1053,14 @@ impl Messages {
         let item = thread.timeline.as_ref()?.item(&drawn.item_id)?;
         match line {
             ChatLineAction::Copy => render::copy_text(item).map(AppAction::CopyText),
-            ChatLineAction::Toggle => Some(AppAction::ToggleItem(item.id.clone())),
+            ChatLineAction::Toggle => drawn.toggle.clone().map(AppAction::ToggleItem),
             ChatLineAction::Option(position) => drawn.choices.get(position).cloned(),
+            ChatLineAction::Image(position) if position < drawn.pictures => {
+                Some(AppAction::ViewImage(ImageKey::Item {
+                    item_id: item.id.clone(),
+                    index: position,
+                }))
+            }
             ChatLineAction::Answer => match &item.kind {
                 ItemKind::Request(request) => {
                     Some(AppAction::OpenQuestions(request.request_id.clone()))
@@ -537,8 +1074,171 @@ impl Messages {
                 }),
                 _ => None,
             },
-            ChatLineAction::None => None,
+            ChatLineAction::Image(_) | ChatLineAction::None => None,
         }
+    }
+}
+
+/// The row reserves 72 and 16 on the sides, the bubble another 14 on each side.
+/// A Fit label has no line-breaking constraint. Only use it when it fits unwrapped.
+fn fits_user_row(row_width: f64, text_width: f64) -> bool {
+    text_width.ceil() + 72.0 + 16.0 + 2.0 * 14.0 <= row_width
+}
+
+/// One part of the user's text in the bubble: square where it meets the parts before and after.
+fn fill_user_part(
+    measure: &DrawText,
+    cx: &mut Cx2d,
+    row: &WidgetRef,
+    text: &str,
+    part: usize,
+    count: usize,
+) {
+    let outer = row.view(ids!(bubble_box));
+    outer.set_visible(cx, !text.is_empty());
+    let label = row.label(ids!(markdown));
+    crate::style::set_label(cx, &label, text);
+    let first = part == 0;
+    let last = part + 1 >= count;
+    let top: f32 = if first { 10.0 } else { 0.0 };
+    let bottom: f32 = if last { 10.0 } else { 0.0 };
+    // A zero radius in Makepad's box_y gives zero coverage throughout that
+    // half of the bubble. Keep the joins square to within one layout pixel.
+    let radius = vec2(top.max(0.5), bottom.max(0.5));
+    let (top, bottom) = (f64::from(top), f64::from(bottom));
+    let bubble = row.view(ids!(bubble));
+    bubble.apply_over(
+        cx,
+        live! {
+            padding: { top: (top), bottom: (bottom) }
+            draw_bg: { border_radius: (radius) }
+        },
+    );
+    // Fit around a Fill child has no intrinsic width. Makepad measures that
+    // combination at zero and wraps each character onto its own invisible line.
+    let available = cx.turtle().inner_rect().size.x;
+    let full = count > 1
+        || !fits_user_row(
+            available,
+            measure
+                .layout(cx, 0.0, 0.0, None, false, Align::default(), text)
+                .size_in_lpxs
+                .width as f64,
+        );
+    if full {
+        outer.apply_over(cx, live! { width: Fill });
+        bubble.apply_over(cx, live! { width: Fill });
+        label.apply_over(cx, live! { width: Fill });
+    } else {
+        outer.apply_over(cx, live! { width: Fit });
+        bubble.apply_over(cx, live! { width: Fit });
+        label.apply_over(cx, live! { width: Fit });
+    }
+}
+
+fn set_writing(cx: &mut Cx2d, row: &WidgetRef, writing: bool) {
+    row.view(ids!(meta_box)).set_visible(cx, writing);
+    if writing {
+        crate::style::set_label(cx, &row.label(ids!(meta)), tr!("正在输入…", "writing…"));
+    }
+}
+
+/// Shows the item's pictures in the row's slots, decoding them in the background, and returns
+/// how many slots it fills. With more pictures than slots, the last slot says how many more
+/// there are; they are paged through full screen.
+fn fill_pictures(
+    cx: &mut Cx2d,
+    row: &WidgetRef,
+    item: &Item,
+    keys: &[String],
+    slots: usize,
+    thumbs: &mut ImageCache,
+) -> usize {
+    let shown = keys.len().min(slots);
+    let side = if shown > 1 {
+        PICTURE_SIDE_MANY
+    } else {
+        PICTURE_SIDE
+    };
+    let mut visible = 0;
+    for (position, slot) in PICTURE_SLOTS.iter().take(slots).enumerate() {
+        let view = row.view(slot);
+        let decoded = keys.get(position).and_then(|key| {
+            thumbs.get(key, images::THUMB_SIDE, || {
+                media::item_images(item)
+                    .get(position)
+                    .map(|image| image.data.to_owned())
+            })
+        });
+        view.set_visible(cx, decoded.is_some());
+        let Some(decoded) = decoded else {
+            continue;
+        };
+        visible += 1;
+        let (width, height) = images::fit(decoded.width, decoded.height, side, side);
+        let picture = view.image(ids!(image));
+        picture.set_texture(cx, Some(decoded.texture));
+        picture.apply_over(cx, live! { width: (width), height: (height) });
+        let more = keys.len().saturating_sub(slots);
+        let badge = position + 1 == slots && more > 0;
+        view.view(ids!(more)).set_visible(cx, badge);
+        if badge {
+            view.label(ids!(count)).set_text(cx, &format!("+{more}"));
+        }
+    }
+    row.view(ids!(images)).set_visible(cx, visible > 0);
+    shown
+}
+
+/// What an item's rows draw: its text in parts, the files it names and keys of its pictures.
+fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
+    if !open
+        && matches!(
+            item.kind,
+            ItemKind::Reasoning { .. } | ItemKind::ToolCall(_)
+        )
+    {
+        return ItemView {
+            joins_work: true,
+            ..Default::default()
+        };
+    }
+    let pictures: Vec<String> = media::item_images(item)
+        .iter()
+        .enumerate()
+        .map(|(position, image)| {
+            images::content_key(&format!("{scope}/{}/{position}", item.id), image.data)
+        })
+        .collect();
+    let (parts, files) = match &item.kind {
+        ItemKind::UserMessage { content } => {
+            let (body, files) = render::user_content(content);
+            let parts = if body.is_empty() {
+                Vec::new()
+            } else {
+                text::plain_parts(&body)
+            };
+            (parts, files)
+        }
+        ItemKind::AgentMessage { text, .. } => (
+            text::markdown_parts(&render::agent_markdown(text)),
+            String::new(),
+        ),
+        ItemKind::Reasoning { text, .. } if open => (
+            text::markdown_parts(&render::agent_markdown(text)),
+            String::new(),
+        ),
+        ItemKind::ToolCall(call) if open => (
+            text::plain_parts(&render::tool_details(call)),
+            String::new(),
+        ),
+        _ => (Vec::new(), String::new()),
+    };
+    ItemView {
+        joins_work: render::joins_work(item),
+        parts: Rc::new(parts),
+        files: files.into(),
+        pictures: Rc::new(pictures),
     }
 }
 
@@ -580,12 +1280,11 @@ fn request_buttons(request: &InteractionRequest) -> Vec<(String, bool, AppAction
     buttons
 }
 
-/// What tapping a collapsed or expanded row header does.
-fn toggle_text(expanded: bool) -> &'static str {
-    if expanded {
-        tr!("收起", "Hide")
-    } else {
-        tr!("展开", "Show")
+fn tone_color(tone: Tone) -> Vec4 {
+    match tone {
+        Tone::Muted => rgb(0x6E6E6E),
+        Tone::Active => rgb(0x0060E2),
+        Tone::Danger => rgb(0xDC3F3A),
     }
 }
 
@@ -603,19 +1302,112 @@ impl MessagesRef {
             inner.redraw(cx);
         }
     }
-
-    /// See [`Messages::anchor_prepended`].
-    pub fn anchor_prepended(&self, added: usize) {
-        if let Some(mut inner) = self.borrow_mut() {
-            inner.anchor_prepended(added);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arco_mobile_core::proto::{PermissionOption, PermissionOptionKind};
+    use arco_mobile_core::proto::{
+        ContentBlock, PermissionOption, PermissionOptionKind, ThreadEvent,
+    };
+
+    #[test]
+    fn incremental_rows_match_rebuilding_across_group_and_page_boundaries() {
+        let make = |ordinal: u64, step: bool, body: &str| {
+            let text = body.to_owned();
+            let mut it = item(if step {
+                ItemKind::Reasoning {
+                    text,
+                    streaming: false,
+                }
+            } else {
+                ItemKind::AgentMessage {
+                    text,
+                    streaming: false,
+                }
+            });
+            it.id = ordinal.to_string();
+            it.ordinal = ordinal;
+            it
+        };
+        let mut timeline = Timeline::from_snapshot(
+            vec![
+                make(1, false, "history"),
+                make(2, true, "think"),
+                make(3, false, ""),
+                make(4, true, "check"),
+                make(5, false, "reply"),
+            ],
+            0,
+            true,
+        );
+        let mut open = Rc::new(HashSet::new());
+        let mut rows = Rows::default();
+        let check = |rows: &mut Rows, timeline: &Timeline, open: &Rc<HashSet<String>>, working| {
+            let first = rows.sync(timeline, open, working, "h/t");
+            let mut fresh = Rows::default();
+            fresh.sync(timeline, open, working, "h/t");
+            assert_eq!(rows.lines, fresh.lines);
+            assert_eq!(rows.anchors, fresh.anchors);
+            assert_eq!(rows.views, fresh.views);
+            assert!(rows.current(timeline, open, working));
+            first
+        };
+        check(&mut rows, &timeline, &open, true);
+        let history = rows.views["1"].parts.clone();
+        Rc::make_mut(&mut open).extend(["work:2".into(), "2".into()]);
+        assert_eq!(check(&mut rows, &timeline, &open, true), 2);
+        timeline.apply(
+            1,
+            &ThreadEvent::ItemUpdated {
+                item: make(3, false, "visible"),
+            },
+        );
+        timeline.apply(
+            2,
+            &ThreadEvent::TextDelta {
+                item_id: "5".into(),
+                delta: "long ".repeat(500),
+            },
+        );
+        check(&mut rows, &timeline, &open, false);
+        timeline.apply(
+            3,
+            &ThreadEvent::ItemUpdated {
+                item: make(3, false, ""),
+            },
+        );
+        check(&mut rows, &timeline, &open, true);
+        timeline.apply(
+            4,
+            &ThreadEvent::ItemAdded {
+                item: make(6, false, "next"),
+            },
+        );
+        assert_eq!(
+            check(&mut rows, &timeline, &open, true),
+            rows.lines.len() - 2
+        );
+        let anchor = rows.anchors[1].clone().unwrap();
+        timeline.prepend(vec![make(0, false, "older")], true);
+        check(&mut rows, &timeline, &open, false);
+        assert_eq!(rows.locate(&timeline, &anchor), Some(2));
+        assert!(Rc::ptr_eq(&history, &rows.views["1"].parts));
+        let reopened = Timeline::from_snapshot(vec![make(1, false, "new")], 0, false);
+        check(&mut rows, &reopened, &open, false);
+        assert_eq!(rows.views["1"].parts.concat(), "new");
+    }
+
+    #[test]
+    fn coalesced_scroll_keeps_a_visible_row_in_both_directions() {
+        let heights = BTreeMap::from([(0, 32.), (1, 300.), (2, 18.), (3, 40.)]);
+        assert_eq!(normalize_scroll(0, -350., 4, &heights), (3, 0.));
+        assert_eq!(normalize_scroll(3, 48., 4, &heights), (1, -270.));
+        assert_eq!(normalize_scroll(3, 600., 4, &heights), (0, 0.));
+        assert_eq!(normalize_scroll(1, -500., 4, &heights), (4, 0.));
+        assert_eq!(normalize_scroll(30, -17., 4, &heights), (4, 0.));
+        assert_eq!(normalize_scroll(0, 60., 0, &heights), (0, 0.));
+    }
 
     fn request(choices: usize) -> InteractionRequest {
         InteractionRequest {
@@ -644,14 +1436,99 @@ mod tests {
     fn request_buttons_carry_their_request_and_reach_every_choice() {
         let two = request_buttons(&request(2));
         assert_eq!(two.len(), 2);
-        assert!(matches!(&two[1].2, AppAction::Respond { request_id, resolution: RequestResolution::Selected { option_id } }
-            if request_id == "req" && option_id == "o1"));
+        assert!(
+            matches!(&two[1].2, AppAction::Respond { request_id, resolution: RequestResolution::Selected { option_id } }
+            if request_id == "req" && option_id == "o1")
+        );
         assert!(two[1].1, "the last choice declines");
         // Five choices: three buttons and one that opens all five, so the fifth (here the
         // rejection) is never out of reach.
         let five = request_buttons(&request(5));
         assert_eq!(five.len(), REQUEST_BUTTONS);
         assert_eq!(five[3].0, "全部选项（5）");
-        assert!(matches!(&five[3].2, AppAction::OpenPicker(Picker::Request { request_id }) if request_id == "req"));
+        assert!(
+            matches!(&five[3].2, AppAction::OpenPicker(Picker::Request { request_id }) if request_id == "req")
+        );
+    }
+
+    fn item(kind: ItemKind) -> Item {
+        Item {
+            id: "i".into(),
+            ordinal: 0,
+            ts: None,
+            turn_id: None,
+            kind,
+        }
+    }
+
+    #[test]
+    fn user_bubble_wraps_before_the_first_character_leaves_the_screen() {
+        assert!(fits_user_row(320., 32.));
+        assert!(fits_user_row(320., 204.));
+        assert!(!fits_user_row(320., 204.1));
+        assert!(!fits_user_row(320., 430.53));
+        assert!(fits_user_row(600., 430.53));
+    }
+
+    #[test]
+    fn split_user_messages_keep_the_first_middle_and_last_parts() {
+        let body = "请核对项目里的设置，检查代码与设计是否一致。".repeat(21);
+        let user = item(ItemKind::UserMessage {
+            content: vec![ContentBlock::Text { text: body.clone() }],
+        });
+        let view = derive(&user, false, "h/t");
+        assert!(view.parts.len() >= 3);
+        assert_eq!(view.parts.concat(), body);
+        let items = std::collections::VecDeque::from([user]);
+        let lines = render::lines(
+            &items,
+            false,
+            false,
+            &HashSet::new(),
+            |_| view.parts.len(),
+            |_| 1,
+        );
+        assert_eq!(lines.len(), view.parts.len());
+        for (index, line) in lines.into_iter().enumerate() {
+            assert!(!view.parts[index].is_empty());
+            if index == 0 {
+                assert!(matches!(line, Line::Item(0)));
+            } else {
+                assert!(
+                    matches!(line,Line::Part{index:0,part,last} if part==index && last==(index+1==view.parts.len()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_reply_is_drawn_in_parts_and_its_view_follows_changes() {
+        let long: String = (0..2000)
+            .map(|at| char::from_u32(0x4E00 + at).unwrap())
+            .collect();
+        let reply = item(ItemKind::AgentMessage {
+            text: long.clone(),
+            streaming: true,
+        });
+        let view = derive(&reply, false, "h/t");
+        assert!(view.parts.len() >= 6, "{} parts", view.parts.len());
+        assert!(
+            view.parts
+                .iter()
+                .all(|part| text::weight(part) <= text::PART_WEIGHT)
+        );
+        let mut timeline = Timeline::from_snapshot(vec![reply], 0, false);
+        let mut rows = Rows::default();
+        let expanded = Rc::default();
+        rows.sync(&timeline, &expanded, true, "h/t");
+        timeline.apply(
+            1,
+            &ThreadEvent::TextDelta {
+                item_id: "i".into(),
+                delta: "。".into(),
+            },
+        );
+        assert_eq!(rows.sync(&timeline, &expanded, true, "h/t"), 0);
+        assert_eq!(rows.views["i"].parts.concat(), format!("{long}。"));
     }
 }

@@ -57,7 +57,7 @@ live_design! {
                         width: Fill, height: Fit
                         flow: Down, spacing: 2
                         invite_title = <StrongText> { draw_text: { color: (ARCO_PRIMARY_DOWN) } }
-                        invite_address = <MutedText> { width: Fill, draw_text: { wrap: Ellipsis } }
+                        invite_address = <MutedText> { width: Fill, flow: Right }
                     }
                     clear = <ChipButton> {}
                 }
@@ -194,7 +194,11 @@ impl Widget for PairScreen {
 impl PairScreen {
     fn fill(&mut self, cx: &mut Cx2d, state: &AppState) {
         let form = &state.pair;
-        set_label(cx, &self.label(ids!(intro.title)), tr!("连接一台电脑", "Connect a computer"));
+        set_label(
+            cx,
+            &self.label(ids!(intro.title)),
+            tr!("连接一台电脑", "Connect a computer"),
+        );
         set_label(
             cx,
             &self.label(ids!(intro.body)),
@@ -215,15 +219,26 @@ impl PairScreen {
         style::set_placeholder(
             cx,
             &link,
-            tr!("长按粘贴 ARCO1. 邀请或链接", "Paste the ARCO1. invitation or link"),
+            tr!(
+                "长按粘贴 ARCO1. 邀请或链接",
+                "Paste the ARCO1. invitation or link"
+            ),
         );
         if link.text() != form.link {
             link.set_text(cx, &form.link);
         }
         self.set_field(cx, ids!(code), &form.code);
         self.set_field(cx, ids!(device_name), &form.device_name);
-        set_label(cx, &self.label(ids!(code_title)), tr!("配对码", "Pairing code"));
-        style::set_placeholder(cx, &self.text_input(ids!(code)), tr!("8 位字符", "8 characters"));
+        set_label(
+            cx,
+            &self.label(ids!(code_title)),
+            tr!("配对码", "Pairing code"),
+        );
+        style::set_placeholder(
+            cx,
+            &self.text_input(ids!(code)),
+            tr!("8 位字符", "8 characters"),
+        );
         set_label(
             cx,
             &self.label(ids!(name_title)),
@@ -271,11 +286,20 @@ impl PairScreen {
             destination.as_deref().unwrap_or_default(),
         );
         set_label(cx, &self.label(ids!(problem)), &problem);
-        self.view(ids!(problem_box)).set_visible(cx, !problem.is_empty());
+        self.view(ids!(problem_box))
+            .set_visible(cx, !problem.is_empty());
         self.view(ids!(link_box)).set_visible(cx, address.is_none());
         self.view(ids!(invite)).set_visible(cx, address.is_some());
-        set_label(cx, &self.label(ids!(invite_title)), tr!("已识别中继邀请", "Relay invitation recognized"));
-        set_label(cx, &self.label(ids!(invite_address)), address.as_deref().unwrap_or_default());
+        set_label(
+            cx,
+            &self.label(ids!(invite_title)),
+            tr!("已识别中继邀请", "Relay invitation recognized"),
+        );
+        set_label(
+            cx,
+            &self.label(ids!(invite_address)),
+            address.as_deref().unwrap_or_default(),
+        );
         style::set_button(cx, &self.button(ids!(invite.clear)), tr!("清除", "Clear"));
         self.view(ids!(insecure)).set_visible(cx, insecure);
         set_label(
@@ -306,7 +330,10 @@ impl PairScreen {
                 ),
             ),
             None => (
-                tr!("正在经中继连接电脑…", "Reaching the computer through the relay…"),
+                tr!(
+                    "正在经中继连接电脑…",
+                    "Reaching the computer through the relay…"
+                ),
                 "···· ···· ···· ···· ····",
                 tr!(
                     "连接建立后，这里会显示要核对的代码。",
@@ -320,7 +347,8 @@ impl PairScreen {
 
         let error = form.error.as_deref().unwrap_or_default();
         set_label(cx, &self.label(ids!(error)), error);
-        self.view(ids!(error_box)).set_visible(cx, !error.is_empty());
+        self.view(ids!(error_box))
+            .set_visible(cx, !error.is_empty());
         let submit = self.button(ids!(submit));
         submit.set_visible(cx, !waiting);
         style::set_button(cx, &submit, tr!("开始配对", "Pair"));

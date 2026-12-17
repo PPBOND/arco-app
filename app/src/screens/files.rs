@@ -5,7 +5,8 @@ use arco_mobile_core::{proto::rpc::FilePreviewContent, tr, trf};
 use makepad_widgets::*;
 
 use crate::{
-    state::{AppAction, AppState},
+    images::Cache as ImageCache,
+    state::{AppAction, AppState, ImageKey},
     style,
 };
 
@@ -24,7 +25,7 @@ live_design! {
             icon_walk: { width: 20, height: 20 }
             draw_icon: { svg_file: dep("crate://self/resources/icons/file.svg"), color: (ARCO_FAINT) }
         }
-        name = <ArcoText> { width: Fill, draw_text: { wrap: Ellipsis } }
+        name = <ArcoText> { width: Fill, flow: Right }
         tag = <SmallText> { draw_text: { color: (ARCO_ACCENT) } }
     }
 
@@ -43,7 +44,7 @@ live_design! {
                 up = <ChipButton> {
                     draw_icon: { svg_file: dep("crate://self/resources/icons/back.svg") }
                 }
-                path = <StrongText> { width: Fill, draw_text: { wrap: Ellipsis } }
+                path = <StrongText> { width: Fill, flow: Right }
             }
             error = <ErrorText> { width: Fill }
         }
@@ -71,7 +72,7 @@ live_design! {
         text = <Label> {
             width: Fill
             padding: 0
-            draw_text: { wrap: Word, text_style: <THEME_FONT_CODE> { font_size: 9.0 }, color: #101828 }
+            draw_text: { text_style: <ARCO_FONT_CODE> { font_size: 9.0 }, color: #101828 }
         }
     }
 
@@ -85,9 +86,22 @@ live_design! {
             path = <StrongText> { width: Fill }
             note = <MutedText> { width: Fill }
         }
-        lines = <PortalList> {
+        // An image file: the picture as wide as the screen, scrolling when it is tall; a tap
+        // opens it full screen.
+        picture_box = <ScrollYView> {
+            visible: false
             width: Fill, height: Fill
-            Line = <LineRow> {}
+            flow: Down
+            padding: {left: 16, right: 16, top: 6, bottom: 16}
+            cursor: Hand
+            picture = <RoundImage> { width: Fill, height: 100, fit: Horizontal, draw_bg: { radius: 4.0 } }
+        }
+        text_box = <View> {
+            width: Fill, height: Fill
+            lines = <PortalList> {
+                width: Fill, height: Fill
+                Line = <LineRow> {}
+            }
         }
     }
 }
@@ -165,8 +179,11 @@ impl Widget for FilesScreen {
         let attaching = state.attach_to.is_some();
         for (index, _) in super::tapped_rows(&list, actions) {
             match rows.get(index) {
-                Some(Row::Change { path, .. }) => intents.push(if attaching {
+                Some(Row::Change { path, status }) => intents.push(if attaching {
                     AppAction::PickFile((*path).to_owned())
+                } else if is_picture(path) && *status != "deleted" {
+                    // A picture's diff only says "binary"; show the picture instead.
+                    AppAction::PreviewFile((*path).to_owned())
                 } else {
                     AppAction::PreviewDiff((*path).to_owned())
                 }),
@@ -285,6 +302,14 @@ impl Widget for FilesScreen {
     }
 }
 
+/// A raster picture the host previews as an image.
+fn is_picture(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}
+
 /// A Git change status as the host reports it, in the interface language when it is a known one.
 fn change_label(status: &str) -> &str {
     match status {
@@ -316,11 +341,33 @@ pub struct PreviewScreen {
     view: View,
     #[rust]
     lines: Lines,
+    /// The picture of an image file, decoded once per preview.
+    #[rust]
+    pictures: ImageCache,
+    #[rust]
+    picture_key: Option<String>,
 }
 
 impl Widget for PreviewScreen {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
+        if let Event::Signal = event
+            && self.pictures.poll(cx)
+        {
+            self.redraw(cx);
+        }
+        if let Event::Actions(actions) = event
+            && self
+                .view(ids!(picture_box))
+                .finger_up(actions)
+                .is_some_and(|up| up.was_tap())
+        {
+            cx.widget_action(
+                self.widget_uid(),
+                &scope.path,
+                AppAction::ViewImage(ImageKey::Preview),
+            );
+        }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
@@ -374,13 +421,20 @@ impl PreviewScreen {
         };
         self.label(ids!(path)).set_text(cx, &preview.path);
         let (note, text, diff) = if preview.loading {
-            (tr!("正在加载…", "Loading…").to_owned(), String::new(), false)
+            (
+                tr!("正在加载…", "Loading…").to_owned(),
+                String::new(),
+                false,
+            )
         } else if let Some(error) = &preview.error {
             (error.clone(), String::new(), false)
         } else if let Some(diff) = &preview.diff {
             let note = match (diff.binary, diff.truncated) {
                 (true, _) => tr!("二进制文件，没有文本差异。", "Binary file; no text diff."),
-                (false, true) => tr!("未提交的改动（已截断）。", "Uncommitted changes (shortened)."),
+                (false, true) => tr!(
+                    "未提交的改动（已截断）。",
+                    "Uncommitted changes (shortened)."
+                ),
                 (false, false) => tr!("未提交的改动。", "Uncommitted changes."),
             }
             .to_owned();
@@ -408,8 +462,8 @@ impl PreviewScreen {
                 }
                 FilePreviewContent::Image { mime_type, .. } => (
                     trf!(
-                        "{mime_type} 图片，{} 字节。暂不支持预览图片。",
-                        "{mime_type} image, {} bytes. Image preview is not available yet.",
+                        "{mime_type} 图片，{} 字节。点按图片可全屏查看。",
+                        "{mime_type} image, {} bytes. Tap it to see it full screen.",
                         file.size_bytes
                     ),
                     String::new(),
@@ -423,6 +477,58 @@ impl PreviewScreen {
             (String::new(), String::new(), false)
         };
         self.label(ids!(note)).set_text(cx, &note);
+        let picture = state
+            .session()
+            .and_then(crate::screens::viewer::preview_image);
+        // The key names the computer, the project, the file and its content, so a picture of
+        // another file or another computer never shows in its place.
+        let host = state
+            .active
+            .as_ref()
+            .map_or("", |active| active.record.id.as_str());
+        let cwd = state
+            .session()
+            .and_then(|session| session.files.cwd.as_deref())
+            .unwrap_or_default();
+        let key = picture.map(|image| {
+            crate::images::content_key(
+                &format!("preview/{host}/{cwd}/{}", preview.path),
+                image.data,
+            )
+        });
+        let decoded = match (&key, picture) {
+            (Some(key), Some(image)) => {
+                // Only the picture on screen stays decoded: a full-size texture is large.
+                if self.picture_key.as_ref() != Some(key) {
+                    self.pictures.clear();
+                    self.picture_key = Some(key.clone());
+                }
+                self.pictures.get(key, crate::images::FULL_SIDE, || {
+                    Some(image.data.to_owned())
+                })
+            }
+            _ => None,
+        };
+        let decoding = key.as_ref().is_some_and(|key| self.pictures.pending(key));
+        self.view(ids!(picture_box))
+            .set_visible(cx, decoded.is_some());
+        self.view(ids!(text_box)).set_visible(cx, decoded.is_none());
+        if let Some(decoded) = decoded {
+            self.view
+                .image(ids!(picture))
+                .set_texture(cx, Some(decoded.texture));
+        } else if decoding {
+            self.label(ids!(note))
+                .set_text(cx, tr!("正在显示图片…", "Opening the picture…"));
+        } else if picture.is_some() && !preview.loading {
+            self.label(ids!(note)).set_text(
+                cx,
+                tr!(
+                    "这种图片格式无法在手机上显示。",
+                    "This picture format cannot be shown on the phone."
+                ),
+            );
+        }
         let key = (preview.path.clone(), text.len(), diff);
         if self.lines.key.as_ref() != Some(&key) {
             let mut ranges = Vec::new();

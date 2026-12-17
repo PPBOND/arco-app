@@ -45,6 +45,7 @@ dependencies = [
  "arco-mobile-core",
  "futures-util",
  "jni 0.21.1",
+ "libc",
  "makepad-android-state",
  "makepad-code-editor",
  "makepad-widgets",
@@ -85,7 +86,7 @@ dependencies = [
 [[package]]
 name = "arco-proto"
 version = "1.1.5"
-source = "git+https://github.com/PPBOND/arco.git?rev=3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04#3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04"
+source = "git+https://github.com/PPBOND/arco.git?rev=5df388cf89532a16b670ea40ed0cdb982570fe9a#5df388cf89532a16b670ea40ed0cdb982570fe9a"
 dependencies = [
  "serde",
  "serde_json",
@@ -95,7 +96,7 @@ dependencies = [
 [[package]]
 name = "arco-relay-channel"
 version = "1.1.5"
-source = "git+https://github.com/PPBOND/arco.git?rev=3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04#3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04"
+source = "git+https://github.com/PPBOND/arco.git?rev=5df388cf89532a16b670ea40ed0cdb982570fe9a#5df388cf89532a16b670ea40ed0cdb982570fe9a"
 dependencies = [
  "anyhow",
  "arco-relay-wire",
@@ -109,7 +110,7 @@ dependencies = [
 [[package]]
 name = "arco-relay-client"
 version = "1.1.5"
-source = "git+https://github.com/PPBOND/arco.git?rev=3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04#3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04"
+source = "git+https://github.com/PPBOND/arco.git?rev=5df388cf89532a16b670ea40ed0cdb982570fe9a#5df388cf89532a16b670ea40ed0cdb982570fe9a"
 dependencies = [
  "anyhow",
  "arco-relay-channel",
@@ -127,7 +128,7 @@ dependencies = [
 [[package]]
 name = "arco-relay-wire"
 version = "1.1.5"
-source = "git+https://github.com/PPBOND/arco-relay.git?rev=468a16d5bdf787969e59d190e865eac00c4df544#468a16d5bdf787969e59d190e865eac00c4df544"
+source = "git+https://github.com/PPBOND/arco-relay.git?rev=b9dd7e498270a5bd88f905ef2ff2b9f5d34d115e#b9dd7e498270a5bd88f905ef2ff2b9f5d34d115e"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

@@ -3,7 +3,9 @@
 //
 // Adapted from Moly Kit v0.2.4 `widgets/message_markdown.rs`. Changes for Arco: math rendering
 // removed (no math widget dependency), Arco text colors, the copy icon path, and a variant for
-// muted text such as reasoning.
+// muted text such as reasoning. The type follows Kettu's phone conversation: headings a step
+// above the text (`render::agent_markdown` folds deeper levels into `##`), even paragraph
+// spacing, warm inline code and light code blocks with a slim copy bar.
 
 use makepad_widgets::*;
 
@@ -11,38 +13,43 @@ live_design! {
     use link::theme::*;
     use link::widgets::*;
     use link::moly_kit_theme::*;
+    use crate::style::*;
 
     use makepad_code_editor::code_view::CodeView;
 
-    MD_LINE_SPACING = 1.5
-    MD_FONT_COLOR = #101828
+    MD_LINE_SPACING = 1.45
+    MD_FONT_COLOR = #x262626
+    MD_CODE_INK = #A8431C
 
     pub MessageMarkdown = <Markdown> {
         padding: 0,
         margin: 0,
-        paragraph_spacing: 14,
-        heading_base_scale: 1.6
+        paragraph_spacing: 11,
+        pre_code_spacing: 10,
+        // H1 is 1.5 times the text and H2 1.125 times; `##` is the deepest level the agent's
+        // text keeps.
+        heading_base_scale: 1.5
 
         font_color: (MD_FONT_COLOR),
         width: Fill, height: Fit,
-        font_size: 11.0,
+        font_size: 12.0,
         code_block = <View> {
             width: Fill,
             height: Fit,
             flow: Down
-            <RoundedView>{
+            margin: {top: 2, bottom: 4}
+            <RoundedView> {
+                width: Fill,
+                height: Fit,
+                align: { x: 1.0, y: 0.5 }
+                padding: {left: 10, right: 2, top: 2, bottom: 0}
                 draw_bg: {
+                    color: #EDEDEF
                     border_radius: 0.0
-                    border_size: 1.2
-                    border_color: #1d2330
                 }
-                width:Fill,
-                height:Fit,
-                align:{ x: 1.0 }
-
                 copy_code_button = <ButtonFlat> {
                     text: ""
-                    margin:{right: 2}
+                    margin: {right: 2}
                     draw_bg: {
                         border_size: 0.0
                     }
@@ -51,64 +58,65 @@ live_design! {
                         margin: { left: 10 }
                     }
                     draw_icon: {
-                        color: #x0
-                        color_hover: #3c3c3c
-                        color_down: #x0
-                        color_focus: #x0
+                        color: #x6E6E6E
+                        color_hover: #x1F1F1F
+                        color_down: #x1F1F1F
+                        color_focus: #x6E6E6E
                         svg_file: dep("crate://self/resources/kit/copy.svg"),
                     }
                 }
             }
             code_view = <CodeView>{
                 editor: {
-                    margin: {top: -2, bottom: 2}
-                    pad_left_top: vec2(10.0,10.0)
+                    margin: {top: 0, bottom: 0}
+                    pad_left_top: vec2(10.0, 9.0)
                     width: Fill,
                     height: Fit,
-                    draw_bg: { color: #1d2330 },
+                    draw_bg: { color: #F5F5F7 },
                     draw_text: {
-                        text_style: {
-                            font_size: 10,
+                        text_style: <ARCO_FONT_CODE> {
+                            font_size: 9,
                         }
                     }
 
-                    // Inspired by Electron Highlighter theme https://electron-highlighter.github.io
+                    // A light palette close to GitHub's, readable on the light block.
                     token_colors: {
-                        whitespace: #a8b5d1,
-                        delimiter: #a8b5d1,
-                        delimiter_highlight: #c5cee0,
-                        error_decoration: #f44747,
-                        warning_decoration: #cd9731,
+                        whitespace: #x6E6E6E,
+                        delimiter: #x5C5C5C,
+                        delimiter_highlight: #x1F1F1F,
+                        error_decoration: #DC3F3A,
+                        warning_decoration: #x936600,
 
-                        unknown: #a8b5d1,
-                        branch_keyword: #d2a6ef,
-                        constant: #ffd9af,
-                        identifier: #a8b5d1,
-                        loop_keyword: #d2a6ef,
-                        number: #ffd9af,
-                        other_keyword: #d2a6ef,
-                        punctuator: #a8b5d1,
-                        string: #58ffc7,
-                        function: #82aaff,
-                        typename: #fcf9c3,
-                        comment: #506686,
+                        unknown: #x24292F,
+                        branch_keyword: #CF222E,
+                        constant: #0550AE,
+                        identifier: #x24292F,
+                        loop_keyword: #CF222E,
+                        number: #0550AE,
+                        other_keyword: #CF222E,
+                        punctuator: #x5C5C5C,
+                        string: #x0A3069,
+                        function: #x8250DF,
+                        typename: #x953800,
+                        comment: #x6E7781,
                     }
                 }
             }
         }
         use_code_block_widget: true
 
-        list_item_layout: { padding: {left: 10.0, right:10, top: 6.0, bottom: 0}, }
-        list_item_walk:{margin:0, height:Fit, width:Fill}
+        list_item_layout: { padding: {left: 6.0, right: 6, top: 4.0, bottom: 0}, }
+        list_item_walk: {margin: 0, height: Fit, width: Fill}
         code_layout: { padding: {top: 10.0, bottom: 10.0}}
-        quote_layout: { padding: {top: 10.0, bottom: 10.0}}
+        quote_layout: { padding: {left: 12, right: 10, top: 6.0, bottom: 6.0}}
+        inline_code_padding: {left: 3, right: 3, top: 1, bottom: 1}
 
         link = {
             padding: { top: 1, bottom: 0 },
             draw_text: {
-                color: #3451D1,
-                color_pressed: #2A41A8,
-                color_hover: #2A41A8,
+                color: #x0A59CC,
+                color_pressed: #x0A4FB8,
+                color_hover: #x0A4FB8,
             }
         }
 
@@ -137,28 +145,30 @@ live_design! {
             }
         }
         draw_fixed: {
-            color: (MD_FONT_COLOR),
-            text_style: {
+            color: (MD_CODE_INK),
+            text_style: <ARCO_FONT_CODE> {
+                font_size: 12.0
                 line_spacing: (MD_LINE_SPACING)
             }
         }
         draw_block: {
             line_color: (MD_FONT_COLOR)
-            sep_color: (#EDEDED)
-            quote_bg_color: (#EDEDED)
-            quote_fg_color: (#969696)
-            code_color: (#EDEDED)
+            sep_color: (#E6E6E6)
+            quote_bg_color: (#F5F5F7)
+            quote_fg_color: (#D0D0D4)
+            code_color: (#FDEEE8)
         }
     }
 
     // Reasoning and other secondary text.
     pub MutedMarkdown = <MessageMarkdown> {
         font_size: 10.0,
-        font_color: #667085,
-        draw_normal: { color: #667085 }
-        draw_italic: { color: #667085 }
-        draw_bold: { color: #667085 }
-        draw_bold_italic: { color: #667085 }
-        draw_fixed: { color: #667085 }
+        font_color: #x6E6E6E,
+        paragraph_spacing: 8,
+        draw_normal: { color: #x6E6E6E }
+        draw_italic: { color: #x6E6E6E }
+        draw_bold: { color: #x5C5C5C }
+        draw_bold_italic: { color: #x5C5C5C }
+        draw_fixed: { color: #8A5A3C }
     }
 }

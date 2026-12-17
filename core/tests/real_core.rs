@@ -31,7 +31,7 @@ use arco_mobile_core::{
     pairing::{self, HostOrigin, PairFailure, PairRequest},
     proto::{ItemKind, RequestResolution, StopReason},
     random,
-    session::{Delivery, Draft, Link, Session, Target, new_thread_key},
+    session::{Delivery, Draft, Link, SendMode, Session, Target, new_thread_key},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -587,7 +587,9 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
     let key = new_thread_key(&workspace);
     phone.session.set_draft_text(&key, "Hello from the phone");
     phone.session.start_thread().unwrap();
-    phone.until("the started thread", |session| session.draft(&key).is_none());
+    phone.until("the started thread", |session| {
+        session.draft(&key).is_none()
+    });
     let started = phone.session.take_started().expect("a started thread");
     assert_eq!(started.key, key);
     // Still on the form that started it, the phone opens the new conversation.
@@ -666,6 +668,19 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
     phone.until("a second approval request", |session| {
         pending_request(session).is_some()
     });
+    // A follow-up remains cancellable while approval is pending.
+    phone.session.refresh();
+    phone.until("active list", |s| s.active.iter().any(|t| t.id == started));
+    phone.session.set_draft_text(&started, "Wait for this turn");
+    phone.session.send_as(SendMode::Queue).unwrap();
+    phone.until("queued follow-up", |s| {
+        s.draft(&started).is_none() && s.thread.as_ref().is_some_and(|t| !t.queue.is_empty())
+    });
+    let queue_id = phone.session.thread.as_ref().unwrap().queue[0].id.clone();
+    phone.session.cancel_queued(&queue_id).unwrap();
+    phone.until("queue cancellation", |s| {
+        s.thread.as_ref().is_some_and(|t| t.queue.is_empty())
+    });
     phone.session.interrupt().unwrap();
     phone.until("the stopped turn", |session| {
         has_turn_end(session, StopReason::Cancelled)
@@ -730,6 +745,52 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
         messages_before,
         "nothing was resent"
     );
+    // The desktop starts the turn. The paired phone promotes one queued message
+    // into that same turn, then steers it directly without replaying either send.
+    desk.call(
+        "threads.send",
+        json!({"threadId":started,"content":[{"type":"text","text":"Start on desktop"}]}),
+    )
+    .unwrap();
+    restarted.until("running desktop turn", |s| {
+        s.thread.as_ref().is_some_and(|t| t.is_active()) && user_messages(s) == messages_before + 1
+    });
+    restarted.session.set_draft_text(&started, "Promote this");
+    restarted.session.send_as(SendMode::Queue).unwrap();
+    restarted.until("queued from phone", |s| {
+        s.draft(&started).is_none() && s.thread.as_ref().is_some_and(|t| t.queue.len() == 1)
+    });
+    let queued = restarted.session.thread.as_ref().unwrap().queue[0]
+        .id
+        .clone();
+    restarted.session.steer_queued(&queued).unwrap();
+    restarted.until("delivered into desktop turn", |s| {
+        s.thread.as_ref().is_some_and(|t| t.queue.is_empty())
+            && user_messages(s) == messages_before + 2
+    });
+    restarted
+        .session
+        .set_draft_text(&started, "Finish queue fixture turn");
+    restarted.session.send_as(SendMode::Steer).unwrap();
+    restarted.until("steered by phone", |s| {
+        s.draft(&started).is_none()
+            && user_messages(s) == messages_before + 3
+            && s.thread.as_ref().is_some_and(|t| !t.is_active())
+    });
+    desk.call(
+        "threads.send",
+        json!({"threadId":started,"content":[{"type":"text","text":"Stop this desktop turn"}]}),
+    )
+    .unwrap();
+    restarted.until("another desktop turn", |s| {
+        s.thread.as_ref().is_some_and(|t| t.is_active()) && user_messages(s) == messages_before + 4
+    });
+    restarted.session.interrupt().unwrap();
+    restarted.until("phone interrupted desktop", |s| {
+        s.thread
+            .as_ref()
+            .is_some_and(|t| !t.is_active() && !t.interrupting)
+    });
     restarted.connection.shutdown();
 
     // A paired device cannot mint pairing codes or change remote access.

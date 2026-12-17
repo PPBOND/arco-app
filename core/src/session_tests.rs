@@ -225,11 +225,16 @@ fn ready_reports_presence_and_loads_lists() {
             "app.presence",
             "agents.list",
             "projects.list",
+            "threads.active",
+            "threads.list",
             "threads.list"
         ]
     );
+    // The second list is the home's: every project's newest conversations.
+    assert!(requests[5].2["projectPath"].is_null());
+    assert_eq!(requests[5].2["limit"], RECENT_PAGE);
     assert_eq!(requests[0].2, serde_json::json!({"visible": true}));
-    assert_eq!(requests[3].2["includeChildren"], false);
+    assert_eq!(requests[4].2["includeChildren"], false);
     let (list, _) = find(&requests, "threads.list");
     reply(
         &mut session,
@@ -643,7 +648,7 @@ fn option_changes_confirm_danger_and_roll_back_on_failure() {
     session.set_option("model", "chosen", false).unwrap();
     assert_eq!(
         session.thread.as_ref().unwrap().options[0].current_value,
-        "chosen"
+        "native"
     );
     assert_eq!(
         session.set_option("model", "native", false),
@@ -705,11 +710,24 @@ fn a_new_conversation_starts_once_and_opens() {
         Err(Refusal::NeedsConfirmation)
     );
     session.set_new_option("model", "chosen", false).unwrap();
-    let (_, params) = find(&sent(&mut session), "agents.options");
+    let (change, params) = find(&sent(&mut session), "agents.options");
+    assert_eq!(session.start_thread(), Err(Refusal::Busy));
+    reply(
+        &mut session,
+        change,
+        Ok(Reply::AgentOptions(AgentOptionsResult {
+            options: vec![model_option("chosen", true)],
+            commands: Vec::new(),
+            needs_session: false,
+        })),
+    );
     assert_eq!(params["selected"], serde_json::json!({"model": "chosen"}));
     assert_eq!(session.start_thread(), Err(Refusal::Empty));
     let key = new_thread_key("/work");
-    assert_eq!(session.new_thread_draft_key().as_deref(), Some(key.as_str()));
+    assert_eq!(
+        session.new_thread_draft_key().as_deref(),
+        Some(key.as_str())
+    );
     session.set_draft_text(&key, "Fix the bug");
     session.attach_file(&key, "src/lib.rs");
     assert_eq!(
@@ -737,7 +755,10 @@ fn a_new_conversation_starts_once_and_opens() {
     );
     assert_eq!(session.draft(&key), None);
     let started = session.take_started().unwrap();
-    assert_eq!((started.thread_id.as_str(), &started.key), ("fake:live", &key));
+    assert_eq!(
+        (started.thread_id.as_str(), &started.key),
+        ("fake:live", &key)
+    );
     // Settling the receipt does not navigate; the form that started it opens it.
     assert!(session.thread.is_none());
     session.open_started(&started);
@@ -861,6 +882,14 @@ fn workspace_previews_ignore_answers_for_an_earlier_project() {
 #[test]
 fn stop_is_sent_once_at_a_time() {
     let mut session = viewing("fake:a", Vec::new(), 1);
+    session
+        .thread
+        .as_mut()
+        .unwrap()
+        .summary
+        .as_mut()
+        .unwrap()
+        .status = ThreadStatus::Running;
     session.interrupt().unwrap();
     assert_eq!(session.interrupt(), Err(Refusal::Busy));
     let (id, params) = find(&sent(&mut session), "threads.interrupt");
@@ -1042,9 +1071,17 @@ fn new_conversation_drafts_belong_to_their_project() {
 
     // A start the host cannot confirm goes again to its own project, agent and options, even
     // after the form moved on.
-    reply(&mut session, start, Err(rpc_error(ErrorCode::DeliveryUnknown)));
+    reply(
+        &mut session,
+        start,
+        Err(rpc_error(ErrorCode::DeliveryUnknown)),
+    );
     let (check, _) = find(&sent(&mut session), "threads.start");
-    reply(&mut session, check, Err(rpc_error(ErrorCode::DeliveryUnknown)));
+    reply(
+        &mut session,
+        check,
+        Err(rpc_error(ErrorCode::DeliveryUnknown)),
+    );
     session.begin_new_thread("/one");
     sent(&mut session);
     assert_eq!(session.start_thread(), Ok(()));
@@ -1060,7 +1097,11 @@ fn new_conversation_drafts_belong_to_their_project() {
 
 #[test]
 fn answers_wait_while_the_conversation_reloads() {
-    let mut session = viewing("fake:a", vec![permission("one", 1), permission("two", 2)], 5);
+    let mut session = viewing(
+        "fake:a",
+        vec![permission("one", 1), permission("two", 2)],
+        5,
+    );
     let allow = RequestResolution::Selected {
         option_id: "allow".into(),
     };
@@ -1131,7 +1172,15 @@ fn an_update_to_an_old_item_does_not_skip_unread_history() {
         ThreadEvent::ItemUpdated { item: old },
     );
     assert_eq!(
-        session.thread.as_ref().unwrap().timeline.as_ref().unwrap().items().len(),
+        session
+            .thread
+            .as_ref()
+            .unwrap()
+            .timeline
+            .as_ref()
+            .unwrap()
+            .items()
+            .len(),
         100
     );
     session.load_older();
@@ -1193,8 +1242,230 @@ fn queued_messages_cancel_one_at_a_time_and_refusals_are_explained() {
 
     // Typing does not take Stop away.
     session.set_draft_text("fake:a", "typed while it runs");
+    session
+        .thread
+        .as_mut()
+        .unwrap()
+        .summary
+        .as_mut()
+        .unwrap()
+        .status = ThreadStatus::Running;
     session.interrupt().unwrap();
     find(&sent(&mut session), "threads.interrupt");
+}
+
+#[test]
+fn active_conversations_of_every_project_follow_list_events() {
+    let mut session = ready();
+    let (active, _) = find(&sent(&mut session), "threads.active");
+    let mut child = summary("fake:child", "/one", ThreadStatus::Running);
+    child.parent = Some(arco_proto::ThreadParent {
+        thread_id: "fake:run".into(),
+        call_id: None,
+        confidence: arco_proto::LinkConfidence::Exact,
+    });
+    let mut old = summary("fake:run", "/one", ThreadStatus::Running);
+    old.updated_at = 5;
+    reply(
+        &mut session,
+        active,
+        Ok(Reply::ThreadsList(ThreadsListResult {
+            threads: vec![
+                old,
+                summary("fake:wait", "/two", ThreadStatus::AwaitingInput),
+                child,
+            ],
+            next_cursor: None,
+        })),
+    );
+    let ids = |session: &Session| -> Vec<String> {
+        session
+            .active
+            .iter()
+            .map(|summary| summary.id.clone())
+            .collect()
+    };
+    // Waiting first; a linked child stays inside its parent.
+    assert_eq!(ids(&session), ["fake:wait", "fake:run"]);
+    let mut newer = summary("fake:new", "/two", ThreadStatus::Running);
+    newer.updated_at = 9;
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
+        threads: vec![summary("fake:wait", "/two", ThreadStatus::Idle), newer],
+    })));
+    assert_eq!(ids(&session), ["fake:new", "fake:run"]);
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsRemoved {
+        thread_ids: vec!["fake:run".into()],
+    })));
+    assert_eq!(ids(&session), ["fake:new"]);
+}
+
+#[test]
+fn the_home_tree_keeps_every_projects_newest_conversations() {
+    let mut session = ready();
+    let requests = sent(&mut session);
+    let recent = requests
+        .iter()
+        .filter(|(_, method, _)| method == "threads.list")
+        .map(|(id, _, _)| *id)
+        .next_back()
+        .unwrap();
+    let mut child = summary("fake:child", "/one", ThreadStatus::Idle);
+    child.parent = Some(arco_proto::ThreadParent {
+        thread_id: "fake:a".into(),
+        call_id: None,
+        confidence: arco_proto::LinkConfidence::Exact,
+    });
+    let mut older = summary("fake:a", "/one", ThreadStatus::Idle);
+    older.updated_at = 2;
+    let mut newer = summary("fake:b", "/two", ThreadStatus::Idle);
+    newer.updated_at = 5;
+    reply(
+        &mut session,
+        recent,
+        Ok(Reply::ThreadsList(ThreadsListResult {
+            threads: vec![older, newer, child],
+            next_cursor: None,
+        })),
+    );
+    let ids = |session: &Session| -> Vec<String> {
+        session
+            .recent
+            .iter()
+            .map(|summary| summary.id.clone())
+            .collect()
+    };
+    assert_eq!(ids(&session), ["fake:b", "fake:a"]);
+    let mut moved = summary("fake:a", "/one", ThreadStatus::Running);
+    moved.updated_at = 9;
+    let mut archived = summary("fake:b", "/two", ThreadStatus::Idle);
+    archived.archived = true;
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
+        threads: vec![
+            moved,
+            archived,
+            summary("fake:c", "/three", ThreadStatus::Idle),
+        ],
+    })));
+    assert_eq!(ids(&session), ["fake:a", "fake:c"]);
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsRemoved {
+        thread_ids: vec!["fake:c".into()],
+    })));
+    assert_eq!(ids(&session), ["fake:a"]);
+}
+
+/// A thread of `fake`, running, with the agent listed as taking input mid-turn or not.
+fn running_thread(mid_turn_input: bool, queue: Vec<QueuedMessage>) -> Session {
+    let mut session = ready();
+    let mut fake = agent("fake", AuthState::Ok);
+    fake.capabilities.mid_turn_input = mid_turn_input;
+    session.agents = vec![fake];
+    sent(&mut session);
+    session.open_thread("fake:a");
+    let (open, _) = find(&sent(&mut session), "threads.open");
+    let mut running = snapshot("fake:a", Vec::new(), 2, false);
+    running.thread.status = ThreadStatus::Running;
+    running.queue = queue;
+    reply(&mut session, open, Ok(Reply::ThreadOpen(Box::new(running))));
+    session
+}
+
+#[test]
+fn a_send_during_a_turn_steers_or_queues_and_its_check_carries_no_mode() {
+    let mut session = running_thread(true, Vec::new());
+    assert!(session.can_steer());
+    session.set_draft_text("fake:a", "Use the other file");
+    session.send_as(SendMode::Steer).unwrap();
+    let (id, params) = find(&sent(&mut session), "threads.send");
+    assert_eq!(params["mode"], "steer");
+    let message_id = params["clientMessageId"].clone();
+    // A lost answer is only checked, under the same ID and without a mode.
+    reply(&mut session, id, Err(Failure::Disconnected));
+    session.on_net(NetEvent::Offline {
+        reason: "gone".into(),
+        retry_in: std::time::Duration::from_secs(1),
+    });
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
+    let requests = sent(&mut session);
+    let (open, _) = find(&requests, "threads.open");
+    let (check, params) = find(&requests, "threads.send");
+    assert_eq!(params["recoverOnly"], true);
+    assert_eq!(params["clientMessageId"], message_id);
+    assert!(params.get("mode").is_none());
+    reply(&mut session, check, Ok(Reply::Empty));
+    assert_eq!(session.draft("fake:a"), None);
+
+    session.set_draft_text("fake:a", "Then run the tests");
+    assert_eq!(session.send_as(SendMode::Queue), Err(Refusal::Syncing));
+    let mut running = snapshot("fake:a", Vec::new(), 3, false);
+    running.thread.status = ThreadStatus::Running;
+    reply(&mut session, open, Ok(Reply::ThreadOpen(Box::new(running))));
+    session.send_as(SendMode::Queue).unwrap();
+    let (_, params) = find(&sent(&mut session), "threads.send");
+    assert_eq!(params["mode"], "queue");
+    let other = running_thread(false, Vec::new());
+    assert!(
+        !other.can_steer(),
+        "without midTurnInput a send waits for the turn"
+    );
+}
+
+#[test]
+fn a_queued_message_can_go_into_the_running_turn_once() {
+    let mut session = running_thread(true, vec![queued("q1"), queued("q2")]);
+    assert_eq!(session.steer_queued("gone"), Err(Refusal::NotQueued));
+    session.steer_queued("q1").unwrap();
+    assert_eq!(session.steer_queued("q1"), Err(Refusal::Busy));
+    assert_eq!(session.cancel_queued("q1"), Err(Refusal::Busy));
+    let (id, params) = find(&sent(&mut session), "threads.steerQueued");
+    assert_eq!(
+        params,
+        serde_json::json!({"threadId": "fake:a", "queueId": "q1"})
+    );
+    // A refusal keeps the message queued and says why.
+    reply(&mut session, id, Err(rpc_error(ErrorCode::Busy)));
+    assert!(
+        session
+            .take_notices()
+            .iter()
+            .any(|notice| notice.text.contains("仍在队列"))
+    );
+    session.cancel_queued("q2").unwrap();
+    assert_eq!(session.steer_queued("q2"), Err(Refusal::Busy));
+    session.steer_queued("q1").unwrap();
+    let (id, _) = find(&sent(&mut session), "threads.steerQueued");
+    reply(&mut session, id, Ok(Reply::Empty));
+    assert_eq!(session.cancel_queued("q1"), Err(Refusal::Busy));
+    assert_eq!(session.steer_queued("q1"), Err(Refusal::Busy));
+    event(
+        &mut session,
+        "fake:a",
+        3,
+        ThreadEvent::Queue {
+            messages: vec![queued("q2")],
+        },
+    );
+    let thread = session.thread.as_ref().unwrap();
+    assert!(thread.steering.is_empty());
+    assert!(session.take_notices().is_empty());
+}
+
+#[test]
+fn one_phone_image_can_be_taken_off_a_draft() {
+    let mut session = viewing("fake:a", Vec::new(), 1);
+    session.attach_image("fake:a", "image/png", b"one").unwrap();
+    session.attach_image("fake:a", "image/png", b"two").unwrap();
+    let first = session.draft("fake:a").unwrap().images[0].id.clone();
+    let revision = session.drafts_revision();
+    session.detach_image("fake:a", "unknown");
+    assert_eq!(session.drafts_revision(), revision);
+    session.detach_image("fake:a", &first);
+    let images = &session.draft("fake:a").unwrap().images;
+    assert_eq!(images.len(), 1);
+    assert_ne!(images[0].id, first);
+    assert!(session.drafts_revision() > revision);
 }
 
 #[test]
@@ -1235,6 +1506,14 @@ fn a_submit_whose_receipt_cannot_be_saved_is_taken_back() {
 #[test]
 fn a_backlog_past_the_limit_reloads_the_thread_and_keeps_replies() {
     let mut session = viewing("fake:a", vec![message("m", 1, "Hi")], 5);
+    session
+        .thread
+        .as_mut()
+        .unwrap()
+        .summary
+        .as_mut()
+        .unwrap()
+        .status = ThreadStatus::Running;
     session.interrupt().unwrap();
     let (stop, _) = find(&sent(&mut session), "threads.interrupt");
     let delta = |seq: u64| {
@@ -1249,7 +1528,16 @@ fn a_backlog_past_the_limit_reloads_the_thread_and_keeps_replies() {
     };
     // A short batch applies in order.
     session.on_net_batch(vec![delta(6), delta(7)]);
-    let text = |session: &Session| match &session.thread.as_ref().unwrap().timeline.as_ref().unwrap().items()[0].kind {
+    let text = |session: &Session| match &session
+        .thread
+        .as_ref()
+        .unwrap()
+        .timeline
+        .as_ref()
+        .unwrap()
+        .items()[0]
+        .kind
+    {
         ItemKind::AgentMessage { text, .. } => text.clone(),
         other => panic!("unexpected {other:?}"),
     };
@@ -1264,7 +1552,10 @@ fn a_backlog_past_the_limit_reloads_the_thread_and_keeps_replies() {
     );
     session.on_net_batch(events);
     let thread = session.thread.as_ref().unwrap();
-    assert!(!thread.interrupting, "the reply in the backlog still applies");
+    assert!(
+        !thread.interrupting,
+        "the reply in the backlog still applies"
+    );
     assert!(thread.is_syncing());
     assert_eq!(text(&session), "Hixx");
     find(&sent(&mut session), "threads.open");
@@ -1359,7 +1650,9 @@ fn clearing_attachments_takes_out_inserted_mentions() {
     session.set_draft_text("fake:a", "Read");
     session.attach_file("fake:a", "a.rs");
     session.attach_file("fake:a", "b.rs");
-    session.attach_image("fake:a", "image/png", &[1, 2, 3]).unwrap();
+    session
+        .attach_image("fake:a", "image/png", &[1, 2, 3])
+        .unwrap();
     session.clear_attachments("fake:a");
     let draft = session.draft("fake:a").unwrap();
     assert_eq!(draft.text, "Read ");
@@ -1409,7 +1702,12 @@ fn relay_viewing(actions: &[(&str, &str, bool)]) -> Session {
     session.open_thread("t");
     let requests = sent(&mut session);
     let (open, _) = find(&requests, "threads.open");
-    let mut running = snapshot("t", vec![message("m1", 1, "Hi"), permission("req", 2)], 4, false);
+    let mut running = snapshot(
+        "t",
+        vec![message("m1", 1, "Hi"), permission("req", 2)],
+        4,
+        false,
+    );
     running.thread.status = ThreadStatus::AwaitingInput;
     reply(
         &mut session,
@@ -1441,7 +1739,10 @@ fn a_relay_connection_learns_its_device_and_opens_threads_with_guards() {
     );
     assert_eq!(session.answerable("req"), Answerable::Yes);
     // A direct connection answers without guards.
-    assert_eq!(viewing("t", vec![permission("req", 1)], 2).answerable("req"), Answerable::Yes);
+    assert_eq!(
+        viewing("t", vec![permission("req", 1)], 2).answerable("req"),
+        Answerable::Yes
+    );
 }
 
 #[test]
@@ -1496,7 +1797,11 @@ fn relay_requests_the_host_does_not_list_stay_on_the_computer() {
     );
     // It looks again in case the list was older than the request; nothing was answered.
     let requests = sent(&mut session);
-    assert!(requests.iter().all(|(_, method, _)| method != "threads.respond"));
+    assert!(
+        requests
+            .iter()
+            .all(|(_, method, _)| method != "threads.respond")
+    );
     let (refresh, params) = find(&requests, "threads.relayActions");
     assert_eq!(params["threadId"], "t");
     assert_eq!(session.answerable("req"), Answerable::Syncing);
@@ -1617,4 +1922,186 @@ fn relay_guards_from_an_older_open_are_dropped() {
     assert_eq!(params["actionId"], "fresh-action");
     // Without a running turn there is nothing a relay stop could name.
     assert_eq!(session.interrupt(), Err(Refusal::Syncing));
+}
+
+#[test]
+fn host_options_win_over_a_late_failure_or_success() {
+    for result in [
+        Err(rpc_error(ErrorCode::Busy)),
+        Ok(Reply::Options(OptionsResult {
+            options: vec![model_option("chosen", false)],
+        })),
+    ] {
+        let mut session = viewing("fake:a", vec![], 1);
+        session.set_option("model", "chosen", false).unwrap();
+        let (id, _) = find(&sent(&mut session), "threads.setOption");
+        event(
+            &mut session,
+            "fake:a",
+            2,
+            ThreadEvent::Options {
+                options: vec![model_option("bypass", false)],
+            },
+        );
+        reply(&mut session, id, result);
+        assert_eq!(
+            session.thread.as_ref().unwrap().options[0].current_value,
+            "bypass"
+        );
+    }
+}
+#[test]
+fn stale_option_ack_cannot_consume_reopened_change() {
+    let mut session = viewing("fake:a", vec![], 1);
+    session.set_option("model", "chosen", false).unwrap();
+    let (id, _) = find(&sent(&mut session), "threads.setOption");
+    session.reopen_thread();
+    let (open, _) = find(&sent(&mut session), "threads.open");
+    reply(
+        &mut session,
+        open,
+        Ok(Reply::ThreadOpen(Box::new(snapshot(
+            "fake:a",
+            vec![],
+            2,
+            false,
+        )))),
+    );
+    session.set_option("model", "chosen", false).unwrap();
+    reply(&mut session, id, Err(rpc_error(ErrorCode::Busy)));
+    assert!(session.thread.unwrap().option_change.is_some());
+}
+#[test]
+fn turn_and_permission_replacements_invalidate_the_shown_action() {
+    let mut session = relay_viewing(&[("req", "one", false)]);
+    let initial = session.action_context();
+    session
+        .thread
+        .as_mut()
+        .unwrap()
+        .relay
+        .as_mut()
+        .unwrap()
+        .replace(guards(&[("req", "two", false)], Some("turn-1")));
+    let changed = session.action_context();
+    assert_ne!(initial, changed);
+    session
+        .thread
+        .as_mut()
+        .unwrap()
+        .relay
+        .as_mut()
+        .unwrap()
+        .turn_id = Some("turn-2".into());
+    assert_ne!(changed, session.action_context());
+}
+#[test]
+fn idle_and_read_only_threads_reject_writes() {
+    let mut session = viewing("fake:a", vec![], 1);
+    assert_eq!(session.interrupt(), Err(Refusal::NotPending));
+    session
+        .thread
+        .as_mut()
+        .unwrap()
+        .summary
+        .as_mut()
+        .unwrap()
+        .resumable = false;
+    session.set_draft_text("fake:a", "keep");
+    assert_eq!(session.send(), Err(Refusal::OnHost));
+    assert_eq!(
+        session.set_option("model", "chosen", false),
+        Err(Refusal::OnHost)
+    );
+}
+
+#[test]
+fn model_selection_revalidates_dependent_settings() {
+    let mut session = ready();
+    sent(&mut session);
+    session.new_thread.agent_id = Some("fake".into());
+    session.new_thread.cwd = Some("/work".into());
+    let mut effort = model_option("xhigh", false);
+    effort.id = "effort".into();
+    effort.category = ConfigCategory::ThoughtLevel;
+    session.new_thread.options = Some(AgentOptionsResult {
+        options: vec![model_option("native", false), effort.clone()],
+        commands: vec![],
+        needs_session: false,
+    });
+    session
+        .new_thread
+        .selected
+        .insert("effort".into(), "xhigh".into());
+    session.set_new_option("model", "chosen", false).unwrap();
+    let (id, params) = find(&sent(&mut session), "agents.options");
+    assert!(params["selected"].get("effort").is_none());
+    effort.current_value = "high".into();
+    reply(
+        &mut session,
+        id,
+        Ok(Reply::AgentOptions(AgentOptionsResult {
+            options: vec![model_option("chosen", false), effort],
+            commands: vec![],
+            needs_session: false,
+        })),
+    );
+    session.set_draft_text(&new_thread_key("/work"), "start");
+    session.start_thread().unwrap();
+    let (_, params) = find(&sent(&mut session), "threads.start");
+    assert_eq!(params["options"], serde_json::json!({"model":"chosen"}));
+}
+
+#[test]
+fn relay_action_body_must_match_the_visible_request() {
+    let mut s = relay_viewing(&[("req", "old", false)]);
+    let mut replacement = guards(&[("req", "new", false)], Some("turn-1"));
+    replacement.pending_actions[0].request.title = "Different operation".to_owned();
+    s.thread
+        .as_mut()
+        .unwrap()
+        .relay
+        .as_mut()
+        .unwrap()
+        .replace(replacement);
+    assert_eq!(s.answerable("req"), Answerable::OnHost);
+    assert_eq!(
+        s.respond(
+            "req",
+            RequestResolution::Selected {
+                option_id: "allow".into()
+            }
+        ),
+        Err(Refusal::OnHost)
+    );
+    assert!(
+        sent(&mut s)
+            .iter()
+            .all(|(_, method, _)| method != "threads.respond")
+    );
+}
+#[test]
+fn queued_send_needs_stop_confirmation_even_before_queue_event() {
+    let mut s = running_thread(true, vec![]);
+    assert!(!s.thread.as_ref().unwrap().confirm_stop());
+    s.set_draft_text("fake:a", "later");
+    s.send_as(SendMode::Queue).unwrap();
+    assert!(s.thread.as_ref().unwrap().confirm_stop());
+    let (id, _) = find(&sent(&mut s), "threads.send");
+    reply(&mut s, id, Ok(Reply::Empty));
+    assert!(s.thread.as_ref().unwrap().confirm_stop());
+}
+#[test]
+fn reload_releases_locks_from_previous_generation() {
+    let mut s = running_thread(true, vec![queued("q")]);
+    s.cancel_queued("q").unwrap();
+    let (id, _) = find(&sent(&mut s), "threads.cancelQueued");
+    s.reopen_thread();
+    let (open, _) = find(&sent(&mut s), "threads.open");
+    let mut fresh = snapshot("fake:a", vec![], 4, false);
+    fresh.queue = vec![queued("q")];
+    reply(&mut s, open, Ok(Reply::ThreadOpen(Box::new(fresh))));
+    s.cancel_queued("q").unwrap();
+    reply(&mut s, id, Err(rpc_error(ErrorCode::Busy)));
+    assert_eq!(s.cancel_queued("q"), Err(Refusal::Busy));
 }

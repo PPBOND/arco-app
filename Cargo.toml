@@ -13,9 +13,9 @@ repository = "https://github.com/PPBOND/arco-app"
 publish = false
 
 [workspace.dependencies]
-arco-proto = { git = "https://github.com/PPBOND/arco.git", rev = "3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04" }
-arco-relay-client = { git = "https://github.com/PPBOND/arco.git", rev = "3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04" }
-arco-relay-channel = { git = "https://github.com/PPBOND/arco.git", rev = "3edf1b1d5b6f07e3c679d3c008ade48d2fdc4f04" }
+arco-proto = { git = "https://github.com/PPBOND/arco.git", rev = "5df388cf89532a16b670ea40ed0cdb982570fe9a" }
+arco-relay-client = { git = "https://github.com/PPBOND/arco.git", rev = "5df388cf89532a16b670ea40ed0cdb982570fe9a" }
+arco-relay-channel = { git = "https://github.com/PPBOND/arco.git", rev = "5df388cf89532a16b670ea40ed0cdb982570fe9a" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 

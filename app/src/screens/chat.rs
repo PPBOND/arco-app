@@ -1,20 +1,23 @@
-//! One conversation: options, the message list, delivery state, the queue and the composer, plus
-//! the sheets for picking values and answering questions.
+//! One conversation: the message list, delivery state, the queue and the composer, plus the
+//! sheets for the model and other options, send modes, attachments and the agent's questions.
+//!
+//! Like Kettu's phone app, the composer carries the controls of a running turn: its button
+//! stops the turn while nothing is typed, and once something is typed it steers the turn (or
+//! queues, for agents that take no input mid-turn) with a separate Stop beside it. Holding the
+//! button offers both ways. Waiting messages can be sent into the turn or taken back one by one.
 
 use arco_mobile_core::{
-    proto::{ConfigOption, ContentBlock, RequestBody},
-    session::{Delivery, Draft},
+    options,
+    proto::{ContentBlock, RequestBody, ThreadStatus},
+    session::{Delivery, Draft, OpenThread, SendMode, Session},
     tr, trf,
 };
 use makepad_widgets::*;
 
 use crate::{
-    kit::{
-        messages::MessagesWidgetExt,
-        prompt_input::{PromptInputWidgetExt, Task},
-    },
-    screens::sheet,
-    state::{AppAction, AppState, Picker},
+    kit::prompt_input::{PromptInputRef, PromptInputWidgetExt, Task},
+    screens::sheet::{self, SheetHit},
+    state::{AppAction, AppState, ImageKey, Picker},
     style,
 };
 
@@ -25,60 +28,28 @@ live_design! {
     use crate::style::*;
     use crate::kit::messages::*;
     use crate::kit::prompt_input::*;
-
-    pub Sheet = <View> {
-        visible: false
-        width: Fill, height: Fill
-        flow: Overlay
-        scrim = <View> {
-            width: Fill, height: Fill
-            cursor: Default
-            show_bg: true
-            draw_bg: { color: #1C1C1A66 }
-        }
-        holder = <View> {
-            width: Fill, height: Fill
-            align: {y: 1.0}
-            panel = <RoundedView> {
-                width: Fill, height: 480
-                flow: Down, spacing: 10
-                padding: {left: 14, right: 14, top: 18, bottom: 16}
-                draw_bg: { color: (ARCO_BG), border_radius: 11.0 }
-                title = <TitleText> { width: Fill, padding: {left: 6} }
-                list = <PortalList> {
-                    width: Fill, height: Fill
-                    Choice = <ListRow> {
-                        margin: {left: 0, right: 0, top: 4, bottom: 4}
-                        name = <StrongText> { width: Fill }
-                        description = <MutedText> { width: Fill }
-                    }
-                    Header = <View> {
-                        width: Fill, height: Fit
-                        padding: {left: 6, right: 6, top: 12, bottom: 6}
-                        text = <StrongText> { width: Fill }
-                    }
-                    Free = <View> {
-                        width: Fill, height: Fit
-                        padding: {left: 0, right: 0, top: 4, bottom: 8}
-                        input = <Field> {}
-                    }
-                }
-                buttons = <View> {
-                    width: Fill, height: Fit
-                    spacing: 10
-                    primary = <ArcoButton> { width: Fill }
-                    secondary = <QuietButton> { width: Fill, height: 48 }
-                }
-            }
-        }
-    }
+    use crate::screens::sheet::Sheet;
 
     QueueRow = <View> {
-        width: Fill, height: 38
-        flow: Right, spacing: 8
+        width: Fill, height: 40
+        flow: Right, spacing: 2
         align: {y: 0.5}
-        text = <MutedText> { width: Fill, draw_text: { wrap: Ellipsis } }
-        cancel = <ChipButton> {}
+        <Icon> {
+            icon_walk: { width: 12, height: 12 }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/queue.svg"), color: (ARCO_FAINT) }
+        }
+        text = <ArcoText> {
+            width: Fill
+            margin: {left: 6}
+            flow: Right, draw_text: { text_style: { font_size: 10.0 } }
+        }
+        steer_box = <View> {
+            width: Fit, height: Fit
+            steer = <MiniButton> {
+                draw_icon: { svg_file: dep("crate://self/resources/icons/bolt.svg") }
+            }
+        }
+        cancel = <MiniButton> {}
     }
 
     pub ChatScreen = {{ChatScreen}} {
@@ -87,32 +58,20 @@ live_design! {
         main = <View> {
             width: Fill, height: Fill
             flow: Down
-            options = <View> {
-                width: Fill, height: Fit
-                flow: RightWrap, spacing: 6
-                padding: {left: 14, right: 14, top: 2, bottom: 6}
-                opt0 = <ChipButton> {}
-                opt1 = <ChipButton> {}
-                opt2 = <ChipButton> {}
-                opt3 = <ChipButton> {}
-            }
             status = <View> {
+                visible: false
                 width: Fill, height: Fit
                 flow: Right, spacing: 8
                 align: {y: 0.5}
-                padding: {left: 18, right: 14, top: 2, bottom: 4}
+                padding: {left: 18, right: 14, top: 2, bottom: 6}
                 dot = <Dot> { width: 7, height: 7 }
                 text = <MutedText> { width: Fill }
-                stop = <ChipButton> {
-                    visible: false
-                    draw_icon: { svg_file: dep("crate://self/resources/icons/stop.svg"), color: (ARCO_DANGER) }
-                }
             }
             messages = <Messages> {}
             delivery = <View> {
                 visible: false
                 width: Fill, height: Fit
-                padding: {left: 14, right: 14, top: 4, bottom: 4}
+                padding: {left: 12, right: 12, top: 4, bottom: 2}
                 <RoundedView> {
                     width: Fill, height: Fit
                     flow: Down, spacing: 8
@@ -125,40 +84,41 @@ live_design! {
             queue = <View> {
                 visible: false
                 width: Fill, height: Fit
-                flow: Down, spacing: 2
-                padding: {left: 18, right: 14, top: 4}
-                title = <SmallText> { width: Fill, draw_text: { color: (ARCO_MUTED) } }
-                list = <PortalList> {
-                    width: Fill, height: 38
-                    QueueRow = <QueueRow> {}
+                padding: {left: 12, right: 12, top: 4, bottom: 0}
+                <RoundedView> {
+                    width: Fill, height: Fit
+                    flow: Down
+                    padding: {left: 12, right: 4, top: 9, bottom: 3}
+                    draw_bg: { color: (ARCO_SURFACE), border_radius: 7.0, border_size: 1.0, border_color: (ARCO_BORDER) }
+                    title = <SmallText> { width: Fill, draw_text: { color: (ARCO_MUTED) } }
+                    list = <PortalList> {
+                        width: Fill, height: 40
+                        QueueRow = <QueueRow> {}
+                    }
                 }
             }
-            <View> {
-                width: Fill, height: Fit
-                padding: {left: 12, right: 12, top: 6, bottom: 12}
-                prompt = <PromptInput> {}
-            }
+            composer = <ComposerTray> {}
         }
         picker = <Sheet> {
-            holder = { panel = { buttons = { primary = { visible: false } } } }
+            holder = { panel = { buttons = { visible: false } } }
         }
         questions = <Sheet> {}
     }
 }
 
-/// Option chips on screen. With more options the last chip opens the full list.
-const OPTION_CHIPS: usize = 4;
 /// Queued messages visible without scrolling.
 const QUEUE_ROWS: usize = 3;
-const QUEUE_ROW_HEIGHT: f64 = 38.0;
+const QUEUE_ROW_HEIGHT: f64 = 40.0;
 
 #[derive(Live, LiveHook, Widget)]
 pub struct ChatScreen {
     #[deref]
     view: View,
+    #[rust]
+    filled: Option<(u64, u64)>,
     /// What each sheet row did when it was last drawn.
     #[rust]
-    sheet_actions: Vec<AppAction>,
+    sheet_hits: Vec<SheetHit>,
     /// The queued message behind each queue row as last drawn.
     #[rust]
     queue_ids: Vec<String>,
@@ -214,43 +174,97 @@ fn question_rows(state: &AppState) -> Vec<QuestionRow<'_>> {
     rows
 }
 
-/// What each option chip shows and opens. Every option stays reachable: past the chips' room
-/// the last chip opens the list of all options.
-pub fn option_chips(options: &[ConfigOption], new_thread: bool) -> Vec<(String, Picker)> {
-    let direct = if options.len() > OPTION_CHIPS {
-        OPTION_CHIPS - 1
-    } else {
-        options.len()
-    };
-    let mut chips: Vec<(String, Picker)> = options[..direct]
-        .iter()
-        .map(|option| {
-            (
-                sheet::option_label(option),
-                Picker::Values {
-                    new_thread,
-                    option_id: option.id.clone(),
-                },
-            )
-        })
-        .collect();
-    if direct < options.len() {
-        chips.push((
-            trf!("全部选项（{}）", "All options ({})", options.len()),
-            Picker::Options { new_thread },
-        ));
+/// What the send button does. A running turn turns it into Stop until something is typed;
+/// typed text then steers the turn, or waits for it with agents that take no input mid-turn.
+/// Stop never disappears because something is typed: it moves beside the button.
+pub fn composer_task(active: bool, typed: bool, can_steer: bool) -> Task {
+    match (active, typed) {
+        (true, false) => Task::Stop,
+        (true, true) if can_steer => Task::Steer,
+        (true, true) => Task::Queue,
+        (false, _) => Task::Send,
     }
-    chips
 }
 
-/// The composer's button and whether a separate Stop shows. Stop never disappears because
-/// something is typed: the composer then sends, and the status row keeps Stop.
-pub fn composer_task(active: bool, typed: bool) -> (Task, bool) {
-    match (active, typed) {
-        (true, false) => (Task::Stop, true),
-        (true, true) => (Task::Send, true),
-        (false, _) => (Task::Send, false),
+/// The intent of a tap on the send button.
+pub fn submit_intent(task: Task) -> AppAction {
+    match task {
+        Task::Send => AppAction::Send(SendMode::Default),
+        Task::Steer => AppAction::Send(SendMode::Steer),
+        Task::Queue => AppAction::Send(SendMode::Queue),
+        Task::Stop => AppAction::Stop,
     }
+}
+
+/// What the composer's capsules show for these options: the model with its effort, and the
+/// access mode. Without a model option the conversation's reported model, or the agent, names
+/// the capsule, so the other settings stay one tap away.
+pub fn fill_capsules(
+    cx: &mut Cx,
+    prompt: &PromptInputRef,
+    options: &[arco_mobile_core::proto::ConfigOption],
+    fallback: Option<&str>,
+    changing: Option<&str>,
+) {
+    let roles = options::roles(options);
+    let busy = |option: Option<&arco_mobile_core::proto::ConfigOption>| {
+        option.is_some_and(|option| changing == Some(option.id.as_str()))
+    };
+    let name = match roles.model {
+        Some(model) => Some(
+            options::split_model_name(options::current_name(model))
+                .0
+                .to_owned(),
+        ),
+        None if !options.is_empty() => Some(fallback.unwrap_or(tr!("设置", "Settings")).to_owned()),
+        None => fallback.map(str::to_owned),
+    };
+    let mut effort = roles.effort.and_then(options::effort_label);
+    if busy(roles.model) || busy(roles.effort) {
+        effort = Some("…".to_owned());
+    }
+    prompt.set_model(cx, name.as_deref().map(|name| (name, effort.as_deref())));
+    prompt.set_mode(
+        cx,
+        roles
+            .mode
+            .map(|mode| (options::current_name(mode), options::is_danger(mode))),
+    );
+}
+
+/// The footer of the composer tray: the computer, the project, and how full the context is.
+pub fn fill_tray_footer(
+    cx: &mut Cx,
+    screen: &View,
+    host: &str,
+    project: Option<&str>,
+    context: Option<&str>,
+) {
+    style::set_label(
+        cx,
+        &screen.label(ids!(composer.host)),
+        &crate::text::one_line(host, 12),
+    );
+    screen
+        .view(ids!(composer.project_box))
+        .set_visible(cx, project.is_some());
+    style::set_label(
+        cx,
+        &screen.label(ids!(composer.project)),
+        &crate::text::one_line(project.unwrap_or_default(), 14),
+    );
+    style::set_label(
+        cx,
+        &screen.label(ids!(composer.context)),
+        context.unwrap_or_default(),
+    );
+}
+
+/// How full the model's context is, when the agent reports it.
+fn context_text(usage: &arco_mobile_core::proto::ThreadUsage) -> Option<String> {
+    let usage = usage.last_turn.as_ref().or(usage.total.as_ref())?;
+    let (used, window) = (usage.context_used?, usage.context_window?);
+    (window > 0).then(|| trf!("上下文 {}%", "Context {}%", used * 100 / window))
 }
 
 fn delivery_text(draft: &Draft) -> Option<&'static str> {
@@ -271,16 +285,45 @@ fn queued_text(content: &[ContentBlock]) -> String {
     let text = content
         .iter()
         .find_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
             _ => None,
         })
         .unwrap_or(tr!("（附件）", "(attachment)"));
     crate::render::first_line(text).to_owned()
 }
 
+/// The placeholder says what sending does now.
+fn placeholder(
+    session: &Session,
+    thread: &OpenThread,
+    ready: bool,
+    resumable: bool,
+) -> &'static str {
+    if !ready {
+        tr!(
+            "未连接电脑，消息暂时无法发送",
+            "Not connected to the computer"
+        )
+    } else if thread.loading {
+        tr!("正在同步会话…", "Updating the conversation…")
+    } else if !resumable {
+        tr!("这段历史只读", "This history is read-only")
+    } else if thread.is_active() && session.can_steer() {
+        tr!("补充说明，立即送入当前回合…", "Add to the running turn…")
+    } else if thread.is_active() {
+        tr!("排队一条后续消息…", "Queue a follow-up…")
+    } else {
+        tr!("给智能体发消息", "Message the agent")
+    }
+}
+
 impl Widget for ChatScreen {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
+        // Draft thumbnails arrive independently of session changes.
+        if matches!(event, Event::Signal) {
+            self.filled = None;
+        }
         let Event::Actions(actions) = event else {
             return;
         };
@@ -293,7 +336,7 @@ impl Widget for ChatScreen {
                 && let Some(thread_id) = session.thread.as_ref().map(|thread| thread.id.clone())
             {
                 session.set_draft_text(&thread_id, &text);
-                // Send turns on or off with the text.
+                // The send button follows the text.
                 self.redraw(cx);
             }
             for (row, item) in self
@@ -313,58 +356,72 @@ impl Widget for ChatScreen {
         let Some(state) = scope.data.get::<AppState>() else {
             return;
         };
+        let thread_id = state
+            .session()
+            .and_then(|session| session.thread.as_ref())
+            .map(|thread| thread.id.clone());
         if prompt.submitted(actions) {
-            intents.push(match prompt.task() {
-                Task::Send => AppAction::Send,
-                Task::Stop => AppAction::Stop,
-            });
+            intents.push(submit_intent(prompt.task()));
         }
-        if self.button(ids!(status.stop)).clicked(actions) {
+        if prompt.send_options_requested(actions) {
+            intents.push(AppAction::OpenPicker(Picker::SendMode));
+        }
+        if prompt.stop_pressed(actions) {
             intents.push(AppAction::Stop);
         }
-        if prompt.attach_pressed(actions) {
-            intents.push(AppAction::AttachFile);
+        if prompt.plus_pressed(actions) {
+            intents.push(AppAction::OpenPicker(Picker::Attach { new_thread: false }));
         }
-        if prompt.image_pressed(actions) {
-            intents.push(AppAction::AttachImage);
+        if prompt.model_pressed(actions) {
+            intents.push(AppAction::OpenPicker(Picker::Model { new_thread: false }));
         }
-        if prompt.clear_files_pressed(actions) {
-            intents.push(AppAction::DetachFile(String::new()));
+        if prompt.mode_pressed(actions)
+            && let Some(mode) = options::roles(state.options(false)).mode
+        {
+            intents.push(AppAction::OpenPicker(Picker::Values {
+                new_thread: false,
+                option_id: mode.id.clone(),
+            }));
+        }
+        if let Some(path) = prompt.removed_file(actions) {
+            intents.push(AppAction::DetachFile(path));
+        }
+        if let Some(image_id) = prompt.removed_image(actions) {
+            intents.push(AppAction::DetachImage(image_id));
+        }
+        if let Some(image_id) = prompt.opened_image(actions)
+            && let Some(key) = thread_id.clone()
+        {
+            intents.push(AppAction::ViewImage(ImageKey::Draft { key, image_id }));
         }
         if self.button(ids!(delivery.send_new)).clicked(actions) {
             intents.push(AppAction::CheckDelivery);
         }
-        let chips = option_chips(state.options(false), false);
-        for (index, id) in [ids!(opt0), ids!(opt1), ids!(opt2), ids!(opt3)]
-            .iter()
-            .enumerate()
+        for (row, item) in self
+            .portal_list(ids!(queue.list))
+            .items_with_actions(actions)
         {
-            if self.button(*id).clicked(actions)
-                && let Some((_, picker)) = chips.get(index)
-            {
-                intents.push(AppAction::OpenPicker(picker.clone()));
-            }
-        }
-        for (row, item) in self.portal_list(ids!(queue.list)).items_with_actions(actions) {
-            if item.button(ids!(cancel)).clicked(actions)
-                && let Some(queue_id) = self.queue_ids.get(row)
-            {
+            let Some(queue_id) = self.queue_ids.get(row) else {
+                continue;
+            };
+            if item.button(ids!(cancel)).clicked(actions) {
                 intents.push(AppAction::CancelQueued(queue_id.clone()));
             }
+            if item.button(ids!(steer)).clicked(actions) {
+                intents.push(AppAction::SteerQueued(queue_id.clone()));
+            }
         }
-        // Picker sheet: a tap acts on the row as it was drawn.
-        if self.button(ids!(picker.secondary)).clicked(actions)
-            || self.view(ids!(picker.scrim)).finger_up(actions).is_some()
-        {
+        // Option sheets: a tap acts on the row as it was drawn.
+        if self.view(ids!(picker.scrim)).finger_up(actions).is_some() {
             intents.push(AppAction::ClosePicker);
         }
-        if state.picker.as_ref().is_some_and(|picker| !picker.on_new_thread()) {
+        if state
+            .picker
+            .as_ref()
+            .is_some_and(|picker| !picker.on_new_thread())
+        {
             let list = self.portal_list(ids!(picker.list));
-            for (row, _) in super::tapped_rows(&list, actions) {
-                if let Some(action) = self.sheet_actions.get(row) {
-                    intents.push(action.clone());
-                }
-            }
+            intents.extend(sheet::tapped_hits(&list, actions, &self.sheet_hits));
         }
         // Questions.
         if self.button(ids!(questions.primary)).clicked(actions) {
@@ -399,18 +456,20 @@ impl Widget for ChatScreen {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        // The message list keeps the line in view in place by itself when older history arrives.
         if let Some(state) = scope.data.get_mut::<AppState>()
             && let Some(thread) = state
                 .session_mut()
                 .and_then(|session| session.thread.as_mut())
         {
-            let added = std::mem::take(&mut thread.prepended);
-            if added > 0 {
-                self.messages(ids!(messages)).anchor_prepended(added);
-            }
+            thread.prepended = 0;
         }
-        if let Some(state) = scope.data.get::<AppState>() {
+        if let Some(state) = scope.data.get::<AppState>()
+            && let Some(session) = state.session()
+            && self.filled != Some((state.revision, session.revision()))
+        {
             self.fill(cx, state);
+            self.filled = Some((state.revision, session.revision()));
         }
         let picker_uid = self.portal_list(ids!(picker.list)).widget_uid();
         let questions_uid = self.portal_list(ids!(questions.list)).widget_uid();
@@ -421,7 +480,7 @@ impl Widget for ChatScreen {
             };
             if widget.widget_uid() == picker_uid {
                 let (_, rows) = sheet::picker_rows(state);
-                self.sheet_actions = sheet::draw_rows(cx, &widget, &rows);
+                self.sheet_hits = sheet::draw_rows(cx, &widget, &rows);
             } else if widget.widget_uid() == questions_uid {
                 draw_questions(cx, &widget, state);
             } else if widget.widget_uid() == queue_uid {
@@ -440,44 +499,24 @@ impl ChatScreen {
         let Some(thread) = session.thread.as_ref() else {
             return;
         };
-        let chips = option_chips(&thread.options, false);
-        for (index, id) in [ids!(opt0), ids!(opt1), ids!(opt2), ids!(opt3)]
-            .iter()
-            .enumerate()
-        {
-            let button = self.button(*id);
-            match chips.get(index) {
-                Some((label, picker)) => {
-                    button.set_visible(cx, true);
-                    let pending = matches!(picker, Picker::Values { option_id, .. }
-                        if thread.option_change.as_ref().is_some_and(|change| &change.option_id == option_id));
-                    let label = if pending {
-                        format!("{label} …")
-                    } else {
-                        label.clone()
-                    };
-                    button.set_text(cx, &label);
-                }
-                None => button.set_visible(cx, false),
-            }
-        }
-        self.view(ids!(options))
-            .set_visible(cx, !thread.options.is_empty());
-
-        let resumable = thread
-            .summary
-            .as_ref()
-            .is_none_or(|summary| summary.resumable);
-        let waiting = thread
-            .summary
-            .as_ref()
-            .is_some_and(|summary| summary.status == arco_mobile_core::proto::ThreadStatus::AwaitingInput);
+        let summary = thread.summary.as_ref();
+        let resumable = summary.is_none_or(|summary| summary.resumable);
+        let waiting = summary.is_some_and(|summary| summary.status == ThreadStatus::AwaitingInput);
         let (status, color) = if let Some(error) = &thread.error {
-            (trf!("无法打开：{error}", "Could not open: {error}"), 0xD14343)
+            (
+                trf!("无法打开：{error}", "Could not open: {error}"),
+                0xDC3F3A,
+            )
         } else if thread.timeline.is_none() {
-            (tr!("正在加载最新消息…", "Loading the latest messages…").to_owned(), 0x3366E6)
+            (
+                tr!("正在加载最新消息…", "Loading the latest messages…").to_owned(),
+                0x0060E2,
+            )
         } else if thread.is_syncing() {
-            (tr!("正在同步会话…", "Updating the conversation…").to_owned(), 0x3366E6)
+            (
+                tr!("正在同步会话…", "Updating the conversation…").to_owned(),
+                0x0060E2,
+            )
         } else if !resumable {
             (
                 tr!(
@@ -485,14 +524,19 @@ impl ChatScreen {
                     "This history is read-only; the agent cannot continue it."
                 )
                 .to_owned(),
-                0xAFADA6,
+                0x9A9A9A,
             )
         } else if waiting {
-            (tr!("等待你处理", "Waiting for you").to_owned(), 0xF2661B)
-        } else if thread.is_active() {
-            (tr!("智能体正在工作", "The agent is working").to_owned(), 0x3366E6)
+            (
+                tr!(
+                    "智能体在等你处理下方的请求",
+                    "The agent waits for you below"
+                )
+                .to_owned(),
+                0xF2581B,
+            )
         } else {
-            (String::new(), 0xAFADA6)
+            (String::new(), 0x9A9A9A)
         };
         self.view(ids!(status)).set_visible(cx, !status.is_empty());
         style::set_label(cx, &self.label(ids!(status.text)), &status);
@@ -513,7 +557,11 @@ impl ChatScreen {
             .is_some_and(|attempt| attempt.delivery == Delivery::Unknown);
         let send_new = self.button(ids!(delivery.send_new));
         send_new.set_visible(cx, unknown);
-        style::set_button(cx, &send_new, tr!("作为新消息发送", "Send as a new message"));
+        style::set_button(
+            cx,
+            &send_new,
+            tr!("作为新消息发送", "Send as a new message"),
+        );
 
         let queued = thread.queue.len();
         self.view(ids!(queue)).set_visible(cx, queued > 0);
@@ -522,8 +570,8 @@ impl ChatScreen {
                 cx,
                 &self.label(ids!(queue.title)),
                 &trf!(
-                    "{queued} 条消息在排队，当前回合结束后发送",
-                    "{queued} message(s) waiting for the current turn to end"
+                    "{queued} 条消息排队中 · 当前回合结束后依次发送",
+                    "{queued} waiting · sent in order after the running turn"
                 ),
             );
             let height = QUEUE_ROW_HEIGHT * queued.min(QUEUE_ROWS) as f64;
@@ -531,46 +579,63 @@ impl ChatScreen {
                 .apply_over(cx, live! { height: (height) });
         }
 
-        let ready = state.is_ready();
+        let ready = state.is_ready() && thread.writable();
         let typed =
             !draft.text.trim().is_empty() || !draft.files.is_empty() || !draft.images.is_empty();
-        let (task, separate_stop) = composer_task(thread.is_active(), typed);
-        let stop = self.button(ids!(status.stop));
-        stop.set_visible(cx, separate_stop && task == Task::Send);
-        style::set_button(cx, &stop, tr!("停止", "Stop"));
-        if separate_stop && task == Task::Send {
-            self.view(ids!(status)).set_visible(cx, true);
-        }
-        stop.set_enabled(cx, ready && !thread.interrupting);
+        let active = thread.is_active();
+        let task = composer_task(active, typed, session.can_steer());
         let enabled = ready
             && match task {
                 Task::Stop => !thread.interrupting,
-                Task::Send => typed && !draft.is_locked() && resumable,
+                Task::Send | Task::Steer | Task::Queue => {
+                    typed && !draft.is_locked() && resumable && thread.option_change.is_none()
+                }
             };
         let prompt = self.prompt_input(ids!(prompt));
         prompt.configure(cx, task, enabled, draft.is_locked());
+        prompt.set_stop(
+            cx,
+            active && task != Task::Stop,
+            ready && !thread.interrupting,
+        );
+        prompt.set_placeholder(
+            cx,
+            placeholder(session, thread, state.is_ready(), resumable),
+        );
         if prompt.text() != draft.text {
             prompt.set_text(cx, &draft.text);
         }
-        prompt.set_files(cx, &draft.files, draft.images.len());
-        let cwd_known = thread
-            .summary
+        prompt.set_attachments(cx, &draft.files, &draft.images);
+        let cwd_known = summary.and_then(|summary| summary.cwd.as_ref()).is_some();
+        let images = state.phone && summary.is_some_and(|s| session.accepts_images(&s.agent_id));
+        prompt.set_plus_visible(cx, (cwd_known || images) && resumable && !draft.is_locked());
+        let fallback =
+            summary.and_then(|summary| summary.model.as_deref().or(Some(&summary.agent_id)));
+        let changing = thread
+            .option_change
             .as_ref()
-            .and_then(|summary| summary.cwd.as_ref())
-            .is_some();
-        prompt.set_attach_visible(cx, cwd_known && resumable);
-        let images = thread
-            .summary
+            .map(|change| change.option_id.as_str());
+        fill_capsules(cx, &prompt, &thread.options, fallback, changing);
+        let host = state
+            .active
             .as_ref()
-            .is_some_and(|summary| session.accepts_images(&summary.agent_id));
-        prompt.set_image_visible(cx, state.phone && images && resumable);
+            .map_or("", |active| active.record.label.as_str());
+        let project = summary
+            .and_then(|summary| summary.cwd.as_deref())
+            .map(crate::app::project_name);
+        let context = context_text(&thread.usage);
+        fill_tray_footer(cx, &self.view, host, project, context.as_deref());
 
-        let picker = state.picker.as_ref().filter(|picker| !picker.on_new_thread());
-        self.view(ids!(picker)).set_visible(cx, picker.is_some());
+        let picker = state
+            .picker
+            .as_ref()
+            .filter(|picker| !picker.on_new_thread());
+        let sheet_view = self.view(ids!(picker));
+        sheet_view.set_visible(cx, picker.is_some());
         if picker.is_some() {
-            let (title, _) = sheet::picker_rows(state);
+            let (title, rows) = sheet::picker_rows(state);
             style::set_label(cx, &self.label(ids!(picker.title)), &title);
-            style::set_button(cx, &self.button(ids!(picker.secondary)), tr!("关闭", "Close"));
+            sheet::fit_list(cx, &sheet_view, &rows);
         }
         self.view(ids!(questions))
             .set_visible(cx, state.questions.is_some());
@@ -580,43 +645,76 @@ impl ChatScreen {
                 &self.label(ids!(questions.title)),
                 tr!("回答智能体的问题", "Answer the agent's questions"),
             );
-            style::set_button(cx, &self.button(ids!(questions.primary)), tr!("发送回答", "Send answers"));
-            style::set_button(cx, &self.button(ids!(questions.secondary)), tr!("忽略", "Dismiss"));
+            style::set_button(
+                cx,
+                &self.button(ids!(questions.primary)),
+                tr!("发送回答", "Send answers"),
+            );
+            style::set_button(
+                cx,
+                &self.button(ids!(questions.secondary)),
+                tr!("忽略", "Dismiss"),
+            );
         }
     }
 }
 
 /// Fills the queue list and returns the queued message ID behind each row.
 fn draw_queue(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState) -> Vec<String> {
-    let Some(thread) = state.session().and_then(|session| session.thread.as_ref()) else {
+    let Some(session) = state.session() else {
+        return Vec::new();
+    };
+    let Some(thread) = session.thread.as_ref() else {
         return Vec::new();
     };
     let list = widget.as_portal_list();
     let Some(mut list) = list.borrow_mut() else {
         return Vec::new();
     };
+    let can_steer = session.can_steer() && thread.is_active();
     list.set_item_range(cx, 0, thread.queue.len());
     while let Some(index) = list.next_visible_item(cx) {
         let Some(message) = thread.queue.get(index) else {
             continue;
         };
         let row = list.item(cx, index, live_id!(QueueRow));
-        row.label(ids!(text)).set_text(cx, &queued_text(&message.content));
+        row.label(ids!(text)).set_text(
+            cx,
+            &crate::text::one_line(&queued_text(&message.content), 20),
+        );
         let cancelling = thread.cancelling.contains(&message.id);
-        let button = row.button(ids!(cancel));
+        let steering = thread.steering.contains(&message.id);
+        let idle = state.is_ready() && thread.writable() && !cancelling && !steering;
+        row.view(ids!(steer_box)).set_visible(cx, can_steer);
+        let steer = row.button(ids!(steer));
         style::set_button(
             cx,
-            &button,
-            if cancelling {
-                tr!("正在取消…", "Cancelling…")
+            &steer,
+            if steering {
+                tr!("发送中…", "Sending…")
             } else {
-                tr!("取消", "Cancel")
+                tr!("立即发送", "Send now")
             },
         );
-        button.set_enabled(cx, !cancelling && state.is_ready());
+        steer.set_enabled(cx, idle);
+        let cancel = row.button(ids!(cancel));
+        style::set_button(
+            cx,
+            &cancel,
+            if cancelling {
+                tr!("撤回中…", "Removing…")
+            } else {
+                tr!("撤回", "Remove")
+            },
+        );
+        cancel.set_enabled(cx, idle);
         row.draw_all(cx, &mut Scope::empty());
     }
-    thread.queue.iter().map(|message| message.id.clone()).collect()
+    thread
+        .queue
+        .iter()
+        .map(|message| message.id.clone())
+        .collect()
 }
 
 fn draw_questions(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState) {
@@ -643,20 +741,19 @@ fn draw_questions(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState) {
                 ..
             } => {
                 let item = list.item(cx, index, live_id!(Choice));
-                let mark = if *chosen { "✓ " } else { "" };
-                item.label(ids!(name))
-                    .set_text(cx, &format!("{mark}{label}"));
-                item.label(ids!(description))
-                    .set_text(cx, description.unwrap_or_default());
-                // A chosen answer is outlined in blue, like Kettu's selected choice.
-                let (fill, text) = if *chosen {
-                    (crate::screens::hosts::rgb(0xE8EEFD), crate::screens::hosts::rgb(0x2954C4))
+                item.label(ids!(name)).set_text(cx, label);
+                let description = description.unwrap_or_default();
+                item.view(ids!(detail_box))
+                    .set_visible(cx, !description.is_empty());
+                item.label(ids!(description)).set_text(cx, description);
+                item.view(ids!(check)).set_visible(cx, *chosen);
+                // A chosen answer is tinted blue, like Kettu's selected choice.
+                let fill = if *chosen {
+                    crate::screens::hosts::rgb(0xEEF4FD)
                 } else {
-                    (crate::screens::hosts::rgb(0xFFFFFF), crate::screens::hosts::rgb(0x1C1C1A))
+                    vec4(0.0, 0.0, 0.0, 0.0)
                 };
                 item.apply_over(cx, live! { draw_bg: { color: (fill) } });
-                item.label(ids!(name))
-                    .apply_over(cx, live! { draw_text: { color: (text) } });
                 item
             }
             QuestionRow::Free(question) => {
@@ -681,40 +778,17 @@ fn draw_questions(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arco_mobile_core::proto::{ConfigCategory, ConfigChoice};
-
-    fn option(id: &str) -> ConfigOption {
-        ConfigOption {
-            id: id.into(),
-            name: id.into(),
-            description: None,
-            category: ConfigCategory::Other,
-            current_value: "a".into(),
-            choices: vec![ConfigChoice {
-                value: "a".into(),
-                name: "A".into(),
-                description: None,
-                group: None,
-                danger: false,
-            }],
-        }
-    }
 
     #[test]
-    fn every_option_stays_reachable_past_the_chips() {
-        let four: Vec<_> = ["a", "b", "c", "d"].into_iter().map(option).collect();
-        assert_eq!(option_chips(&four, false).len(), 4);
-        let five: Vec<_> = ["a", "b", "c", "d", "model"].into_iter().map(option).collect();
-        let chips = option_chips(&five, true);
-        assert_eq!(chips.len(), 4);
-        assert_eq!(chips[3].0, "全部选项（5）");
-        assert_eq!(chips[3].1, Picker::Options { new_thread: true });
-    }
-
-    #[test]
-    fn typing_never_hides_stop() {
-        assert_eq!(composer_task(true, false), (Task::Stop, true));
-        assert_eq!(composer_task(true, true), (Task::Send, true));
-        assert_eq!(composer_task(false, true), (Task::Send, false));
+    fn a_running_turn_turns_send_into_stop_steer_or_queue() {
+        assert_eq!(composer_task(true, false, true), Task::Stop);
+        assert_eq!(composer_task(true, true, true), Task::Steer);
+        assert_eq!(composer_task(true, true, false), Task::Queue);
+        assert_eq!(composer_task(false, true, true), Task::Send);
+        assert!(matches!(
+            submit_intent(Task::Steer),
+            AppAction::Send(SendMode::Steer)
+        ));
+        assert!(matches!(submit_intent(Task::Stop), AppAction::Stop));
     }
 }

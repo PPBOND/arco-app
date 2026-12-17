@@ -27,8 +27,8 @@ use arco_proto::{
         GitDiffResult, GitStatusResult, PresenceParams, RelayActions, RelayInterruptParams,
         RelayRespondParams, RemoteRevokeParams, ServerEvent, ThreadIdParams, ThreadItemsParams,
         ThreadOpenParams, ThreadOpenResult, ThreadQueueCancelParams, ThreadRespondParams,
-        ThreadSendParams, ThreadSetOptionParams, ThreadStartParams, ThreadsListParams,
-        WorkspaceFileParams, WorkspaceFileResult, WorkspacePathParams,
+        ThreadSendMode, ThreadSendParams, ThreadSetOptionParams, ThreadStartParams,
+        ThreadsListParams, WorkspaceFileParams, WorkspaceFileResult, WorkspacePathParams,
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -46,6 +46,8 @@ use crate::{
 pub const OPEN_PAGE: u32 = 100;
 pub const OLDER_PAGE: u32 = 100;
 pub const LIST_PAGE: u32 = 50;
+/// Newest conversations of all projects the home tree groups under their projects.
+pub const RECENT_PAGE: u32 = 100;
 /// Phone images one message may carry, and the largest encoded image. The apps scale photos down
 /// to at most 1568 px on the long side first, which keeps a JPEG well below the limit.
 pub const MAX_IMAGES: usize = 4;
@@ -88,6 +90,31 @@ pub enum Link {
 pub enum NoticeKind {
     Info,
     Error,
+}
+
+/// How a message sent while a turn runs reaches the agent (`threads.send` `mode`). Outside a
+/// turn every mode simply starts the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SendMode {
+    /// The host decides: into the running turn when the agent takes input mid-turn and nothing
+    /// waits in the queue, otherwise after the turn.
+    #[default]
+    Default,
+    /// Into the running turn now, ahead of waiting messages. A turn that cannot take input
+    /// gets it queued instead.
+    Steer,
+    /// After the running turn, behind the messages already waiting.
+    Queue,
+}
+
+impl SendMode {
+    fn wire(self) -> Option<ThreadSendMode> {
+        match self {
+            Self::Default => None,
+            Self::Steer => Some(ThreadSendMode::Steer),
+            Self::Queue => Some(ThreadSendMode::Queue),
+        }
+    }
 }
 
 /// A short message for the user, shown once.
@@ -135,22 +162,37 @@ impl std::fmt::Display for Refusal {
         f.write_str(match self {
             Self::Offline => tr!("没有连接到电脑。", "Not connected to the host."),
             Self::Empty => tr!("请先输入内容。", "Type a message first."),
-            Self::Busy => tr!("请等上一个操作完成。", "Wait for the previous request to finish."),
+            Self::Busy => tr!(
+                "请等上一个操作完成。",
+                "Wait for the previous request to finish."
+            ),
             Self::NoThread => tr!("请先打开一个会话。", "Open a conversation first."),
-            Self::NotPending => tr!("这个请求已经处理过了。", "This request was already answered."),
+            Self::NotPending => tr!(
+                "这个请求已经处理过了。",
+                "This request was already answered."
+            ),
             Self::UnknownOption => tr!("没有这个选项。", "That choice is not offered."),
             Self::Incomplete => tr!("请先回答所有问题。", "Answer every question first."),
             Self::NeedsConfirmation => tr!(
                 "请确认要放宽智能体的安全限制。",
                 "Confirm that you want to relax the agent's safeguards."
             ),
-            Self::NoAgent => tr!("请先选择智能体和项目。", "Choose an agent and a project first."),
+            Self::NoAgent => tr!(
+                "请先选择智能体和项目。",
+                "Choose an agent and a project first."
+            ),
             Self::Syncing => tr!(
                 "会话正在同步，请稍后再试。",
                 "The conversation is updating. Try again in a moment."
             ),
-            Self::NotQueued => tr!("这条消息已不在队列中。", "This message is no longer queued."),
-            Self::NoImageInput => tr!("这个智能体不接受图片。", "This agent does not accept images."),
+            Self::NotQueued => tr!(
+                "这条消息已不在队列中。",
+                "This message is no longer queued."
+            ),
+            Self::NoImageInput => tr!(
+                "这个智能体不接受图片。",
+                "This agent does not accept images."
+            ),
             Self::TooManyImages => tr!(
                 "一条消息最多附带 4 张图片。",
                 "A message can carry at most 4 images."
@@ -181,8 +223,18 @@ pub enum Answerable {
     OnHost,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActionContext {
+    form: u64,
+    generation: u64,
+    action: u64,
+    options: u64,
+    relay: Option<RelayGuards>,
+    queue: Vec<String>,
+}
+
 /// What a relay host requires to answer requests and stop the turn of one open thread.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RelayGuards {
     /// The attached agent session. A reattached session invalidates earlier answers and stops.
     pub incarnation: Option<String>,
@@ -190,7 +242,7 @@ pub struct RelayGuards {
     pub turn_id: Option<String>,
     /// Action ID of each pending request occurrence, and whether an answer to it may already
     /// have been applied.
-    actions: HashMap<String, (String, bool)>,
+    actions: HashMap<String, (String, bool, Arc<arco_proto::InteractionRequest>)>,
     /// A `threads.relayActions` is in flight; `again` asks for one more after it.
     refreshing: bool,
     again: bool,
@@ -214,11 +266,17 @@ impl RelayGuards {
                     && action.request_id == action.request.request_id
                     && action.request.resolution.is_none()
             })
-            .map(|action| (action.request_id, (action.action_id, action.uncertain)))
+            .map(|action| {
+                (
+                    action.request_id,
+                    (action.action_id, action.uncertain, Arc::new(action.request)),
+                )
+            })
             .collect();
     }
 
-    fn state(&self, request_id: &str) -> Answerable {
+    fn state(&self, request: &arco_proto::InteractionRequest) -> Answerable {
+        let request_id = &request.request_id;
         match self.actions.get(request_id) {
             _ if self.incarnation.is_none() => {
                 if self.refreshing {
@@ -227,8 +285,9 @@ impl RelayGuards {
                     Answerable::OnHost
                 }
             }
-            Some((_, true)) => Answerable::Uncertain,
-            Some((_, false)) => Answerable::Yes,
+            Some((_, _, guarded)) if **guarded != *request => Answerable::OnHost,
+            Some((_, true, _)) => Answerable::Uncertain,
+            Some((_, false, _)) => Answerable::Yes,
             None if self.refreshing => Answerable::Syncing,
             None => Answerable::OnHost,
         }
@@ -265,8 +324,14 @@ pub struct OpenThread {
     pub responding: HashSet<String>,
     /// Queued messages with a cancel in flight.
     pub cancelling: HashSet<String>,
+    /// Queued messages being delivered into the running turn.
+    pub steering: HashSet<String>,
     pub option_change: Option<OptionChange>,
     pub interrupting: bool,
+    // An active-turn send can become queued before the phone receives its queue event.
+    sent_during_turn: bool,
+    action_revision: u64,
+    options_revision: u64,
     /// Items the last older page added in front, for keeping the viewport anchored. The screen
     /// resets it after adjusting.
     pub prepended: usize,
@@ -290,8 +355,12 @@ impl OpenThread {
             error: None,
             responding: HashSet::new(),
             cancelling: HashSet::new(),
+            steering: HashSet::new(),
             option_change: None,
             interrupting: false,
+            sent_during_turn: false,
+            action_revision: 0,
+            options_revision: 0,
             prepended: 0,
             relay: None,
             generation,
@@ -313,9 +382,25 @@ impl OpenThread {
         self.loading && self.timeline.is_some()
     }
 
+    pub fn writable(&self) -> bool {
+        !self.loading && self.error.is_none() && self.summary.as_ref().is_some_and(|s| s.resumable)
+    }
+    fn check_write(&self) -> Result<(), Refusal> {
+        if self.loading {
+            Err(Refusal::Syncing)
+        } else if !self.writable() {
+            Err(Refusal::OnHost)
+        } else {
+            Ok(())
+        }
+    }
+    pub fn confirm_stop(&self) -> bool {
+        self.sent_during_turn || !self.queue.is_empty()
+    }
     fn set_queue(&mut self, queue: Vec<QueuedMessage>) {
-        self.cancelling
-            .retain(|queue_id| queue.iter().any(|message| &message.id == queue_id));
+        let queued = |queue_id: &String| queue.iter().any(|message| &message.id == queue_id);
+        self.cancelling.retain(queued);
+        self.steering.retain(queued);
         self.queue = queue;
     }
 
@@ -335,21 +420,14 @@ impl OpenThread {
         self.loading = false;
         self.loading_older = false;
         self.error = None;
-        if let Some(change) = &self.option_change
-            && let Some(option) = self
-                .options
-                .iter_mut()
-                .find(|option| option.id == change.option_id)
-        {
-            option.current_value = change.value.clone();
-        }
+        self.option_change = None;
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OptionChange {
     pub option_id: String,
-    pub previous: String,
+    revision: u64,
     pub value: String,
 }
 
@@ -472,6 +550,7 @@ pub struct NewThread {
     pub loading: bool,
     /// Options the user changed from the agent's defaults. Only these are sent.
     pub selected: BTreeMap<String, String>,
+    confirmed: BTreeMap<String, String>,
     generation: u64,
 }
 
@@ -500,8 +579,10 @@ pub struct Preview {
 
 #[derive(Debug, Clone)]
 enum Pending {
-    Agents,
-    Projects,
+    Agents(u64),
+    Projects(u64),
+    Active(u64),
+    Recent(u64),
     Threads {
         generation: u64,
         more: bool,
@@ -522,13 +603,21 @@ enum Pending {
         recover: bool,
     },
     Interrupt {
+        generation: u64,
         thread_id: String,
     },
     CancelQueued {
+        generation: u64,
+        thread_id: String,
+        queue_id: String,
+    },
+    SteerQueued {
+        generation: u64,
         thread_id: String,
         queue_id: String,
     },
     Respond {
+        generation: u64,
         thread_id: String,
         request_id: String,
     },
@@ -537,6 +626,7 @@ enum Pending {
         generation: u64,
     },
     SetOption {
+        generation: u64,
         thread_id: String,
         option_id: String,
     },
@@ -562,6 +652,7 @@ pub struct Session {
     device_id: String,
     next_id: u64,
     outbox: Vec<Outgoing>,
+    home_generation: u64,
     pending: HashMap<u64, Pending>,
     link: Link,
     info: Option<AppInfo>,
@@ -569,6 +660,12 @@ pub struct Session {
     pub agents: Vec<AgentInfo>,
     pub projects: Vec<Project>,
     pub list: ThreadList,
+    /// Conversations running or waiting for the user in every project (`threads.active`), the
+    /// waiting ones first, newest first within each. Kept current by list events.
+    pub active: Vec<ThreadSummary>,
+    /// The newest root conversations of every project, for the home's project tree. Kept
+    /// current by list events, apart from the project page's [`Self::list`].
+    pub recent: Vec<ThreadSummary>,
     pub thread: Option<OpenThread>,
     pub new_thread: NewThread,
     pub files: Files,
@@ -589,6 +686,7 @@ impl Session {
             device_id: device_id.to_owned(),
             next_id: 1,
             outbox: Vec::new(),
+            home_generation: 0,
             pending: HashMap::new(),
             link: Link::Connecting { attempt: 0 },
             info: None,
@@ -596,6 +694,8 @@ impl Session {
             agents: Vec::new(),
             projects: Vec::new(),
             list: ThreadList::default(),
+            active: Vec::new(),
+            recent: Vec::new(),
             thread: None,
             new_thread: NewThread::default(),
             files: Files::default(),
@@ -834,20 +934,97 @@ impl Session {
         self.request("app.presence", &params, ReplyKind::Empty, Pending::Presence);
     }
 
+    /// Identity of the operations currently offered by the open screen. Text deltas do not
+    /// invalidate a tap. Turn boundaries, replacements and relay guard changes do.
+    pub fn action_context(&self) -> ActionContext {
+        let form = self.new_thread.generation;
+        let Some(t) = self.thread.as_ref() else {
+            return ActionContext {
+                form,
+                ..Default::default()
+            };
+        };
+        ActionContext {
+            form,
+            generation: t.generation,
+            action: t.action_revision,
+            options: t.options_revision,
+            relay: t.relay.clone(),
+            queue: t.queue.iter().map(|m| m.id.clone()).collect(),
+        }
+    }
     /// Reloads agents, projects and the current thread list.
     pub fn refresh(&mut self) {
         if self.ready().is_err() {
             return;
         }
-        self.request("agents.list", &Empty {}, ReplyKind::Agents, Pending::Agents);
+        self.home_generation += 1;
+        self.request(
+            "agents.list",
+            &Empty {},
+            ReplyKind::Agents,
+            Pending::Agents(self.home_generation),
+        );
         self.request(
             "projects.list",
             &Empty {},
             ReplyKind::Projects,
-            Pending::Projects,
+            Pending::Projects(self.home_generation),
+        );
+        self.request(
+            "threads.active",
+            &Empty {},
+            ReplyKind::ThreadsList,
+            Pending::Active(self.home_generation),
         );
         let project = self.list.project.clone();
         self.show_threads(project);
+        let recent = ThreadsListParams {
+            include_children: Some(false),
+            limit: Some(RECENT_PAGE),
+            ..Default::default()
+        };
+        self.request(
+            "threads.list",
+            &recent,
+            ReplyKind::ThreadsList,
+            Pending::Recent(self.home_generation),
+        );
+    }
+
+    /// A root conversation the lists show: not a linked child, not automated, not archived and
+    /// not in a hidden project.
+    fn is_visible_root(&self, summary: &ThreadSummary) -> bool {
+        summary.parent.is_none()
+            && !summary.internal
+            && !summary.archived
+            && !self.projects.iter().any(|project| {
+                project.hidden && summary.cwd.as_deref() == Some(project.path.as_str())
+            })
+    }
+
+    /// A root conversation that runs or waits for the user, outside hidden projects.
+    fn is_active_root(&self, summary: &ThreadSummary) -> bool {
+        matches!(
+            summary.status,
+            arco_proto::ThreadStatus::Running | arco_proto::ThreadStatus::AwaitingInput
+        ) && self.is_visible_root(summary)
+    }
+
+    fn sort_recent(&mut self) {
+        self.recent
+            .sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
+        self.recent.truncate(RECENT_PAGE as usize);
+    }
+
+    fn sort_active(&mut self) {
+        let waiting =
+            |summary: &ThreadSummary| summary.status != arco_proto::ThreadStatus::AwaitingInput;
+        self.active.sort_by(|left, right| {
+            waiting(left)
+                .cmp(&waiting(right))
+                .then(right.updated_at.cmp(&left.updated_at))
+        });
     }
 
     // --- thread list ----------------------------------------------------------------------
@@ -935,7 +1112,25 @@ impl Session {
             if let Some(thread) = self.thread.as_mut()
                 && thread.id == summary.id
             {
+                if thread
+                    .summary
+                    .as_ref()
+                    .is_none_or(|old| old.status != summary.status)
+                {
+                    thread.action_revision += 1;
+                }
                 thread.summary = Some(summary.clone());
+                if !thread.is_active() {
+                    thread.sent_during_turn = false;
+                }
+            }
+            self.active.retain(|known| known.id != summary.id);
+            if self.is_active_root(&summary) {
+                self.active.push(summary.clone());
+            }
+            self.recent.retain(|known| known.id != summary.id);
+            if self.is_visible_root(&summary) {
+                self.recent.push(summary.clone());
             }
             let listed = self.listed(&summary);
             let threads = &mut self.list.threads;
@@ -951,6 +1146,8 @@ impl Session {
         self.list
             .threads
             .sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
+        self.sort_active();
+        self.sort_recent();
         self.touch();
     }
 
@@ -1015,6 +1212,13 @@ impl Session {
             return;
         };
         thread.generation = generation;
+        // Replies from the old generation cannot release these locks. The fresh
+        // snapshot and its relay guards decide which actions remain available.
+        thread.steering.clear();
+        thread.cancelling.clear();
+        thread.responding.clear();
+        thread.option_change = None;
+        thread.interrupting = false;
         thread.loading = true;
         thread.loading_older = false;
         let thread_id = thread.id.clone();
@@ -1136,20 +1340,14 @@ impl Session {
             Some(ThreadEvent::Summary { .. }) => true,
             _ => false,
         };
+        let summary_event = matches!(&event, Some(ThreadEvent::Summary { .. }));
         match event {
             Some(ThreadEvent::Summary { thread: summary }) => {
                 self.merge_summaries(vec![summary]);
             }
             Some(ThreadEvent::Options { options }) => {
                 thread.options = options;
-                if let Some(change) = &thread.option_change
-                    && let Some(option) = thread
-                        .options
-                        .iter_mut()
-                        .find(|option| option.id == change.option_id)
-                {
-                    option.current_value = change.value.clone();
-                }
+                thread.options_revision += 1;
             }
             Some(ThreadEvent::Commands { commands }) => thread.commands = commands,
             Some(ThreadEvent::Usage { usage }) => thread.usage = usage,
@@ -1162,6 +1360,12 @@ impl Session {
                 }
             }
             Some(ThreadEvent::TextDelta { .. }) | None => {}
+        }
+        if guards_changed
+            && !summary_event
+            && let Some(t) = self.thread.as_mut()
+        {
+            t.action_revision += 1;
         }
         if guards_changed {
             self.refresh_guards();
@@ -1213,10 +1417,17 @@ impl Session {
         if !self.on_relay() {
             return Answerable::Yes;
         }
+        let Some(request) = thread
+            .timeline
+            .as_ref()
+            .and_then(|t| t.pending_requests().find(|r| r.request_id == request_id))
+        else {
+            return Answerable::OnHost;
+        };
         thread
             .relay
             .as_ref()
-            .map_or(Answerable::Syncing, |guards| guards.state(request_id))
+            .map_or(Answerable::Syncing, |guards| guards.state(request))
     }
 
     // --- events ---------------------------------------------------------------------------
@@ -1237,6 +1448,10 @@ impl Session {
             ServerEvent::ThreadsRemoved { thread_ids } => {
                 self.list
                     .threads
+                    .retain(|summary| !thread_ids.contains(&summary.id));
+                self.active
+                    .retain(|summary| !thread_ids.contains(&summary.id));
+                self.recent
                     .retain(|summary| !thread_ids.contains(&summary.id));
                 if self
                     .thread
@@ -1279,7 +1494,10 @@ impl Session {
             return;
         };
         match pending {
-            Pending::Agents => {
+            Pending::Agents(generation) => {
+                if generation != self.home_generation {
+                    return;
+                }
                 if let Ok(Reply::Agents(result)) = result {
                     self.agents = result.agents;
                     if self.new_thread.cwd.is_some() && self.new_thread.agent_id.is_none() {
@@ -1287,9 +1505,48 @@ impl Session {
                     }
                 }
             }
-            Pending::Projects => {
+            Pending::Projects(generation) => {
+                if generation != self.home_generation {
+                    return;
+                }
                 if let Ok(Reply::Projects(result)) = result {
                     self.projects = result.projects;
+                    let active = std::mem::take(&mut self.active);
+                    self.active = active
+                        .into_iter()
+                        .filter(|summary| self.is_active_root(summary))
+                        .collect();
+                    let recent = std::mem::take(&mut self.recent);
+                    self.recent = recent
+                        .into_iter()
+                        .filter(|summary| self.is_visible_root(summary))
+                        .collect();
+                }
+            }
+            Pending::Active(generation) => {
+                if generation != self.home_generation {
+                    return;
+                }
+                if let Ok(Reply::ThreadsList(result)) = result {
+                    self.active = result
+                        .threads
+                        .into_iter()
+                        .filter(|summary| self.is_active_root(summary))
+                        .collect();
+                    self.sort_active();
+                }
+            }
+            Pending::Recent(generation) => {
+                if generation != self.home_generation {
+                    return;
+                }
+                if let Ok(Reply::ThreadsList(result)) = result {
+                    self.recent = result
+                        .threads
+                        .into_iter()
+                        .filter(|summary| self.is_visible_root(summary))
+                        .collect();
+                    self.sort_recent();
                 }
             }
             Pending::Threads { generation, more } => {
@@ -1309,7 +1566,13 @@ impl Session {
                 client_message_id,
                 recover,
             } => self.on_submit(&key, &client_message_id, recover, result),
-            Pending::Interrupt { thread_id } => {
+            Pending::Interrupt {
+                generation,
+                thread_id,
+            } => {
+                if self.current_thread(&thread_id, generation).is_none() {
+                    return;
+                }
                 if let Some(thread) = self.thread.as_mut().filter(|thread| thread.id == thread_id) {
                     thread.interrupting = false;
                 }
@@ -1322,10 +1585,16 @@ impl Session {
                 self.refresh_guards();
             }
             Pending::CancelQueued {
+                generation,
                 thread_id,
                 queue_id,
             } => {
-                if let Some(thread) = self.thread.as_mut().filter(|thread| thread.id == thread_id) {
+                if self.current_thread(&thread_id, generation).is_none() {
+                    return;
+                }
+                if result.is_err()
+                    && let Some(thread) = self.thread.as_mut()
+                {
                     thread.cancelling.remove(&queue_id);
                 }
                 if let Err(failure) = result {
@@ -1353,10 +1622,32 @@ impl Session {
                     self.notify(NoticeKind::Error, text);
                 }
             }
+            Pending::SteerQueued {
+                generation,
+                thread_id,
+                queue_id,
+            } => {
+                if self.current_thread(&thread_id, generation).is_none() {
+                    return;
+                }
+                if result.is_err()
+                    && let Some(thread) = self.thread.as_mut()
+                {
+                    thread.steering.remove(&queue_id);
+                }
+                if let Err(failure) = result {
+                    let text = steer_failure_text(&failure);
+                    self.notify(NoticeKind::Error, text);
+                }
+            }
             Pending::Respond {
+                generation,
                 thread_id,
                 request_id,
             } => {
+                if self.current_thread(&thread_id, generation).is_none() {
+                    return;
+                }
                 if let Err(failure) = result {
                     if let Some(thread) =
                         self.thread.as_mut().filter(|thread| thread.id == thread_id)
@@ -1393,20 +1684,42 @@ impl Session {
                 }
             }
             Pending::SetOption {
+                generation,
                 thread_id,
                 option_id,
-            } => self.on_set_option(&thread_id, &option_id, result),
+            } => {
+                if self.current_thread(&thread_id, generation).is_some() {
+                    self.on_set_option(&thread_id, &option_id, result)
+                }
+            }
             Pending::AgentOptions { generation } => {
                 if self.new_thread.generation != generation {
                     return;
                 }
                 self.new_thread.loading = false;
+                if !matches!(result, Ok(Reply::AgentOptions(_))) {
+                    self.new_thread.selected = self.new_thread.confirmed.clone();
+                }
                 match result {
-                    Ok(Reply::AgentOptions(options)) => self.new_thread.options = Some(options),
+                    Ok(Reply::AgentOptions(options)) => {
+                        let form = &mut self.new_thread;
+                        form.selected.retain(|id, value| {
+                            options.options.iter().any(|o| {
+                                o.id == *id
+                                    && o.current_value == *value
+                                    && o.choices.iter().any(|c| c.value == *value)
+                            })
+                        });
+                        form.confirmed = form.selected.clone();
+                        form.options = Some(options);
+                    }
                     Err(failure) => {
                         self.notify(
                             NoticeKind::Error,
-                            trf!("没能加载选项：{failure}", "Could not load options: {failure}"),
+                            trf!(
+                                "没能加载选项：{failure}",
+                                "Could not load options: {failure}"
+                            ),
                         );
                     }
                     Ok(_) => {}
@@ -1594,6 +1907,14 @@ impl Session {
         if draft.is_locked() || draft.text == text {
             return;
         }
+        // Never delete a user-authored copy of a mention after an edit.
+        draft.inserted.retain(|path| {
+            let token = format!("@{path}");
+            let Some(pos) = draft.text.find(&token) else {
+                return false;
+            };
+            text.starts_with(&draft.text[..pos + token.len()]) && text.matches(&token).count() == 1
+        });
         draft.text = text.to_owned();
         self.drafts_changed();
     }
@@ -1606,7 +1927,7 @@ impl Session {
             return;
         }
         let mention = format!("@{path}");
-        if !draft.text.split_whitespace().any(|word| word == mention) {
+        if without_mention(&draft.text, &mention) == draft.text {
             if !draft.text.is_empty() && !draft.text.ends_with(char::is_whitespace) {
                 draft.text.push(' ');
             }
@@ -1620,7 +1941,12 @@ impl Session {
 
     /// Attaches an image from the phone. The screens offer the picker only for agents with
     /// `imageInput`, and sending checks the agent again.
-    pub fn attach_image(&mut self, key: &str, mime_type: &str, bytes: &[u8]) -> Result<(), Refusal> {
+    pub fn attach_image(
+        &mut self,
+        key: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<(), Refusal> {
         if !IMAGE_TYPES.contains(&mime_type) || bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             return Err(Refusal::BadImage);
         }
@@ -1688,10 +2014,33 @@ impl Session {
         self.drafts_changed();
     }
 
-    /// Sends the draft of the open thread.
+    /// Removes one attached phone image.
+    pub fn detach_image(&mut self, key: &str, image_id: &str) {
+        let Some(draft) = self.drafts.get_mut(key).filter(|draft| !draft.is_locked()) else {
+            return;
+        };
+        let before = draft.images.len();
+        draft.images.retain(|image| image.id != image_id);
+        if draft.images.len() != before {
+            self.drafts_changed();
+        }
+    }
+
+    /// Sends the draft of the open thread and lets the host decide how it meets a running turn.
     pub fn send(&mut self) -> Result<(), Refusal> {
+        self.send_as(SendMode::Default)
+    }
+
+    /// Sends the draft of the open thread. `mode` only matters while a turn runs: it steers that
+    /// turn or waits for it to end. Only this first submit carries the mode; a recovery check
+    /// asks about the same `clientMessageId` and delivers nothing.
+    pub fn send_as(&mut self, mode: SendMode) -> Result<(), Refusal> {
         self.ready()?;
         let thread = self.thread.as_ref().ok_or(Refusal::NoThread)?;
+        thread.check_write()?;
+        if thread.option_change.is_some() {
+            return Err(Refusal::Busy);
+        }
         let thread_id = thread.id.clone();
         let agent_id = thread
             .summary
@@ -1717,11 +2066,16 @@ impl Session {
         draft.attempt = Some(attempt.clone());
         let key = attempt_key(&attempt.target);
         self.drafts_changed();
-        self.submit(&key, &attempt, false);
+        if let Some(t) = self.thread.as_mut()
+            && t.is_active()
+        {
+            t.sent_during_turn = true;
+        }
+        self.submit(&key, &attempt, false, mode);
         Ok(())
     }
 
-    fn submit(&mut self, key: &str, attempt: &Attempt, recover: bool) {
+    fn submit(&mut self, key: &str, attempt: &Attempt, recover: bool, mode: SendMode) {
         let recover_only = recover.then_some(true);
         let pending = Pending::Submit {
             key: key.to_owned(),
@@ -1733,7 +2087,7 @@ impl Session {
                 let params = ThreadSendParams {
                     thread_id: thread_id.clone(),
                     content: attempt.content.clone(),
-                    mode: None,
+                    mode: mode.wire(),
                     client_message_id: Some(attempt.client_message_id.clone()),
                     recover_only,
                 };
@@ -1776,7 +2130,7 @@ impl Session {
             self.drafts_changed();
         }
         for (key, attempt) in checks {
-            self.submit(&key, &attempt, true);
+            self.submit(&key, &attempt, true, SendMode::Default);
         }
     }
 
@@ -1856,7 +2210,7 @@ impl Session {
                     attempt.delivery = Delivery::Checking;
                     let attempt = attempt.clone();
                     self.drafts_changed();
-                    self.submit(key, &attempt, true);
+                    self.submit(key, &attempt, true, SendMode::Default);
                 }
             }
             Err(failure) if recover => {
@@ -1897,7 +2251,7 @@ impl Session {
         attempt.delivery = Delivery::Sending;
         let attempt = attempt.clone();
         self.drafts_changed();
-        self.submit(key, &attempt, false);
+        self.submit(key, &attempt, false, SendMode::Default);
         Ok(())
     }
 
@@ -1906,17 +2260,18 @@ impl Session {
     /// the host got the message, so it is safer not to send it at all.
     pub fn withdraw_new_submits(&mut self, reason: &str) -> usize {
         let mut withdrawn = Vec::new();
-        self.outbox.retain(|outgoing| match self.pending.get(&outgoing.id) {
-            Some(Pending::Submit {
-                key,
-                client_message_id,
-                recover: false,
-            }) => {
-                withdrawn.push((outgoing.id, key.clone(), client_message_id.clone()));
-                false
-            }
-            _ => true,
-        });
+        self.outbox
+            .retain(|outgoing| match self.pending.get(&outgoing.id) {
+                Some(Pending::Submit {
+                    key,
+                    client_message_id,
+                    recover: false,
+                }) => {
+                    withdrawn.push((outgoing.id, key.clone(), client_message_id.clone()));
+                    false
+                }
+                _ => true,
+            });
         for (id, key, client_message_id) in &withdrawn {
             self.pending.remove(id);
             if let Some(draft) = self.drafts.get_mut(key)
@@ -1973,6 +2328,10 @@ impl Session {
         self.ready()?;
         let relay = self.on_relay();
         let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
+        thread.check_write()?;
+        if !relay && !thread.is_active() {
+            return Err(Refusal::NotPending);
+        }
         if thread.interrupting {
             return Err(Refusal::Busy);
         }
@@ -1992,6 +2351,7 @@ impl Session {
         };
         thread.interrupting = true;
         let pending = Pending::Interrupt {
+            generation: thread.generation,
             thread_id: thread_id.clone(),
         };
         match guard {
@@ -2010,10 +2370,11 @@ impl Session {
     pub fn cancel_queued(&mut self, queue_id: &str) -> Result<(), Refusal> {
         self.ready()?;
         let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
+        thread.check_write()?;
         if !thread.queue.iter().any(|message| message.id == queue_id) {
             return Err(Refusal::NotQueued);
         }
-        if !thread.cancelling.insert(queue_id.to_owned()) {
+        if thread.steering.contains(queue_id) || !thread.cancelling.insert(queue_id.to_owned()) {
             return Err(Refusal::Busy);
         }
         let params = ThreadQueueCancelParams {
@@ -2021,12 +2382,58 @@ impl Session {
             queue_id: queue_id.to_owned(),
         };
         let pending = Pending::CancelQueued {
+            generation: thread.generation,
             thread_id: thread.id.clone(),
             queue_id: queue_id.to_owned(),
         };
         self.request("threads.cancelQueued", &params, ReplyKind::Empty, pending);
         self.touch();
         Ok(())
+    }
+
+    /// Delivers one waiting message into the running turn now, ahead of the others. The host
+    /// checks that the turn takes input and that this device may; a refusal keeps it queued.
+    pub fn steer_queued(&mut self, queue_id: &str) -> Result<(), Refusal> {
+        self.ready()?;
+        let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
+        thread.check_write()?;
+        if !thread.is_active() {
+            return Err(Refusal::NotPending);
+        }
+        if !thread.queue.iter().any(|message| message.id == queue_id) {
+            return Err(Refusal::NotQueued);
+        }
+        if thread.cancelling.contains(queue_id) || !thread.steering.insert(queue_id.to_owned()) {
+            return Err(Refusal::Busy);
+        }
+        let params = ThreadQueueCancelParams {
+            thread_id: thread.id.clone(),
+            queue_id: queue_id.to_owned(),
+        };
+        let pending = Pending::SteerQueued {
+            generation: thread.generation,
+            thread_id: thread.id.clone(),
+            queue_id: queue_id.to_owned(),
+        };
+        self.request("threads.steerQueued", &params, ReplyKind::Empty, pending);
+        self.touch();
+        Ok(())
+    }
+
+    /// The open thread's agent takes messages into a running turn (`midTurnInput`). Without it a
+    /// message sent during a turn always waits for the turn to end.
+    pub fn can_steer(&self) -> bool {
+        let Some(agent_id) = self
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.summary.as_ref())
+            .map(|summary| summary.agent_id.as_str())
+        else {
+            return false;
+        };
+        self.agents
+            .iter()
+            .any(|agent| agent.id == agent_id && agent.capabilities.mid_turn_input)
     }
 
     /// Answers a permission request or questions of the open thread. Only a request that is
@@ -2041,6 +2448,7 @@ impl Session {
         self.ready()?;
         let relay = self.on_relay();
         let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
+        thread.check_write()?;
         if thread.is_syncing() {
             return Err(Refusal::Syncing);
         }
@@ -2059,7 +2467,7 @@ impl Session {
         validate_resolution(&request.body, &resolution)?;
         let guard = if relay {
             let guards = thread.relay.as_mut().ok_or(Refusal::Syncing)?;
-            match guards.state(request_id) {
+            match guards.state(request) {
                 Answerable::Yes => {}
                 Answerable::Syncing => return Err(Refusal::Syncing),
                 Answerable::Uncertain => return Err(Refusal::Uncertain),
@@ -2074,10 +2482,8 @@ impl Session {
                 }
             }
             let incarnation = guards.incarnation.clone().ok_or(Refusal::Syncing)?;
-            let (action_id, uncertain) = guards
-                .actions
-                .get_mut(request_id)
-                .ok_or(Refusal::OnHost)?;
+            let (action_id, uncertain, _) =
+                guards.actions.get_mut(request_id).ok_or(Refusal::OnHost)?;
             // Like the host: until the request settles, never answer it twice.
             *uncertain = true;
             Some((incarnation, action_id.clone()))
@@ -2091,6 +2497,7 @@ impl Session {
             resolution,
         };
         let pending = Pending::Respond {
+            generation: thread.generation,
             thread_id: thread.id.clone(),
             request_id: request_id.to_owned(),
         };
@@ -2109,8 +2516,7 @@ impl Session {
         Ok(())
     }
 
-    /// Changes a thread option such as the model. The screen shows the new value at once and
-    /// restores the last confirmed one if the host refuses.
+    /// Changes a thread option such as the model. Keep the confirmed value until the host replies.
     pub fn set_option(
         &mut self,
         option_id: &str,
@@ -2119,6 +2525,7 @@ impl Session {
     ) -> Result<(), Refusal> {
         self.ready()?;
         let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
+        thread.check_write()?;
         if thread.option_change.is_some() {
             return Err(Refusal::Busy);
         }
@@ -2138,10 +2545,10 @@ impl Session {
         if option.current_value == value {
             return Ok(());
         }
-        let previous = std::mem::replace(&mut option.current_value, value.to_owned());
+
         thread.option_change = Some(OptionChange {
             option_id: option_id.to_owned(),
-            previous,
+            revision: thread.options_revision,
             value: value.to_owned(),
         });
         let params = ThreadSetOptionParams {
@@ -2150,6 +2557,7 @@ impl Session {
             value: value.to_owned(),
         };
         let pending = Pending::SetOption {
+            generation: thread.generation,
             thread_id: thread.id.clone(),
             option_id: option_id.to_owned(),
         };
@@ -2171,7 +2579,11 @@ impl Session {
         };
         match result {
             Ok(Reply::Options(result)) => {
+                if thread.options_revision != change.revision {
+                    return;
+                }
                 thread.options = result.options;
+                thread.options_revision += 1;
                 let kept = thread
                     .options
                     .iter()
@@ -2180,18 +2592,14 @@ impl Session {
                 if kept.as_deref() != Some(change.value.as_str()) {
                     self.notify(
                         NoticeKind::Info,
-                        tr!("智能体保留了原来的设置。", "The agent kept its previous setting."),
+                        tr!(
+                            "智能体保留了原来的设置。",
+                            "The agent kept its previous setting."
+                        ),
                     );
                 }
             }
             result => {
-                if let Some(option) = thread
-                    .options
-                    .iter_mut()
-                    .find(|option| option.id == option_id && option.current_value == change.value)
-                {
-                    option.current_value = change.previous;
-                }
                 let reason = match result {
                     Err(failure) => failure.to_string(),
                     Ok(_) => tr!("回答无法识别", "unexpected answer").to_owned(),
@@ -2245,6 +2653,7 @@ impl Session {
         form.agent_id = Some(agent_id.to_owned());
         form.options = None;
         form.selected.clear();
+        form.confirmed.clear();
         form.generation = generation;
         self.load_new_options(false);
     }
@@ -2288,6 +2697,10 @@ impl Session {
         value: &str,
         confirmed: bool,
     ) -> Result<(), Refusal> {
+        self.ready()?;
+        if self.new_thread.loading {
+            return Err(Refusal::Busy);
+        }
         let option = self
             .new_thread
             .options
@@ -2301,6 +2714,15 @@ impl Session {
             .ok_or(Refusal::UnknownOption)?;
         if choice.danger && !confirmed {
             return Err(Refusal::NeedsConfirmation);
+        }
+        if option.category == arco_proto::ConfigCategory::Model {
+            self.new_thread.selected.retain(|id, _| {
+                self.new_thread.options.as_ref().is_some_and(|opts| {
+                    opts.options.iter().any(|o| {
+                        &o.id == id && o.category != arco_proto::ConfigCategory::ThoughtLevel
+                    })
+                })
+            });
         }
         self.new_thread
             .selected
@@ -2322,7 +2744,10 @@ impl Session {
         let (Some(cwd), Some(agent_id)) = (form.cwd.clone(), form.agent_id.clone()) else {
             return Err(Refusal::NoAgent);
         };
-        let options = form.selected.clone();
+        if form.loading && !form.selected.is_empty() {
+            return Err(Refusal::Busy);
+        }
+        let options = form.confirmed.clone();
         let key = new_thread_key(&cwd);
         if let Some(draft) = self.drafts.get(&key) {
             self.check_images(draft, &agent_id)?;
@@ -2346,7 +2771,7 @@ impl Session {
         };
         draft.attempt = Some(attempt.clone());
         self.drafts_changed();
-        self.submit(&key, &attempt, false);
+        self.submit(&key, &attempt, false, SendMode::Default);
         Ok(())
     }
 
@@ -2493,6 +2918,32 @@ fn attempt_key(target: &Target) -> String {
     match target {
         Target::Send { thread_id } => thread_id.clone(),
         Target::Start { cwd, .. } => new_thread_key(cwd),
+    }
+}
+
+/// Why a queued message did not go into the running turn. The host keeps it queued unless the
+/// outcome is unknown.
+fn steer_failure_text(failure: &Failure) -> String {
+    match failure.code() {
+        Some(ErrorCode::Unauthorized) => tr!(
+            "这条排队消息属于另一台设备，请在那台设备或电脑上处理。",
+            "This queued message belongs to another device. Handle it there or on the host."
+        )
+        .to_owned(),
+        Some(ErrorCode::Busy) => tr!(
+            "当前回合现在不能插入消息，它仍在队列里。",
+            "The running turn cannot take it right now. It stays in the queue."
+        )
+        .to_owned(),
+        _ if failure.is_uncertain() => tr!(
+            "无法确认这条消息是否已插入当前回合，请先查看会话。",
+            "Could not confirm whether the message reached the running turn. Check the conversation first."
+        )
+        .to_owned(),
+        _ => trf!(
+            "没能立即发送排队消息：{failure}",
+            "Could not send the queued message now: {failure}"
+        ),
     }
 }
 

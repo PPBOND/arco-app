@@ -21,7 +21,7 @@ live_design! {
         align: {x: 0.5}
         <RoundedView> {
             width: Fill, height: 360
-            draw_bg: { color: #1C1C1A, border_radius: 12.0 }
+            draw_bg: { color: #x1F1F1F, border_radius: 12.0 }
             align: {x: 0.5, y: 0.5}
             preview = <Image> { width: 320, height: 320, fit: Smallest }
         }

@@ -12,12 +12,16 @@ pub mod projects;
 pub mod scan;
 pub mod sheet;
 pub mod threads;
+pub mod viewer;
 
 pub fn live_design(cx: &mut Cx) {
+    sheet::live_design(cx);
+    viewer::live_design(cx);
     hosts::live_design(cx);
     pair::live_design(cx);
-    projects::live_design(cx);
+    // Projects reuse the conversation rows of the thread list.
     threads::live_design(cx);
+    projects::live_design(cx);
     chat::live_design(cx);
     new_thread::live_design(cx);
     files::live_design(cx);
@@ -51,6 +55,21 @@ pub fn tail(path: &str, max: usize) -> String {
         .filter(|(index, _)| *index < keep.len() / 2)
         .map_or(0, |(index, _)| index);
     format!("…{}", &keep[start..])
+}
+
+/// Kettu's short relative time for list rows: 刚刚, 5 分钟, 3 小时, 2 天.
+pub fn short_ago(ms: i64) -> String {
+    use arco_mobile_core::{tr, trf};
+    if ms < 946_684_800_000 {
+        return String::new();
+    }
+    let seconds = (arco_mobile_core::now_ms() - ms).max(0) / 1000;
+    match seconds {
+        0..60 => tr!("刚刚", "Now").to_owned(),
+        60..3600 => trf!("{} 分钟", "{} min", seconds / 60),
+        3600..86_400 => trf!("{} 小时", "{} h", seconds / 3600),
+        _ => trf!("{} 天", "{} d", seconds / 86_400),
+    }
 }
 
 /// A short relative time for list rows.

@@ -2,10 +2,11 @@
 // LICENSES/Apache-2.0.txt and NOTICE.
 //
 // Adapted from Moly Kit v0.2.4 `widgets/chat_line.rs`. Changes for Arco: the line templates follow
-// Arco timeline item kinds (user, agent, reasoning, tool call, plan, request, notice, turn end)
-// and are restyled after Kettu's phone conversation (user bubbles, plain agent text, one-line
-// tool rows, request cards); approval lines carry the request's own options; the edit and delete
-// menu is replaced by copy on long press; tool output and reasoning expand on tap.
+// Arco timeline item kinds and are restyled after Kettu's phone conversation: the user's words in
+// a soft bubble with their pictures, the agent's answer as plain text with its pictures, runs of
+// reasoning and tool steps folded into one work line that expands into step lines, plans and
+// requests as cards; approval lines carry the request's own options; the edit and delete menu is
+// replaced by copy on long press; steps expand on tap and pictures open on tap.
 
 use makepad_widgets::*;
 
@@ -19,129 +20,312 @@ live_design! {
     use crate::kit::message_loading::*;
     use crate::style::*;
 
-    // Kettu's conversation: the user's words in a bubble on the right, the agent's answer as
-    // plain text, tool steps and thinking as quiet one-line rows, and requests as cards.
-    pub ChatLine = {{ChatLine}} <View> {
-        flow: Down,
-        width: Fill, height: Fit,
-        padding: {left: 16, right: 16, top: 6, bottom: 6},
-        message_section = <View> {
-            flow: Down,
-            width: Fill, height: Fit,
-            content_section = <View> {
-                width: Fill, height: Fit,
-                flow: Down, spacing: 4,
-                markdown = <MessageMarkdown> {}
-            }
-            meta_box = <View> {
-                visible: false
-                width: Fill, height: Fit
-                padding: {top: 4}
-                meta = <SmallText> {}
+    // A picture in a message. Its size follows the picture; a tap opens it full screen, where
+    // every picture of the message can be paged through. The last slot says how many more there
+    // are.
+    ThumbSlot = <View> {
+        visible: false
+        width: Fit, height: Fit
+        flow: Overlay
+        cursor: Hand
+        image = <RoundImage> { width: 120, height: 120, draw_bg: { radius: 5.0 } }
+        more = <RoundedView> {
+            visible: false
+            width: Fill, height: Fill
+            align: {x: 0.5, y: 0.5}
+            draw_bg: { color: #0000008C, border_radius: 5.0 }
+            count = <Label> {
+                padding: 0
+                draw_text: { color: #FFFFFF, text_style: <THEME_FONT_BOLD> { font_size: 12.0 } }
             }
         }
     }
 
-    pub UserLine = {{ChatLine}} <View> {
-        width: Fill, height: Fit,
-        flow: Down, spacing: 4
-        padding: {left: 56, right: 16, top: 8, bottom: 8},
-        align: {x: 1.0}
-        bubble = <RoundedView> {
+    // The user's text in the bubble: on its own a rounded bubble; a long message is several of
+    // these, square where they meet (see `fill_user_part`).
+    pub UserBubbleFont = <THEME_FONT_REGULAR> { font_size: 11.6, line_spacing: 1.52 }
+
+    UserBubble = <View> {
+        width: Fit, height: Fit
+        bubble = <RoundedYView> {
             width: Fit, height: Fit,
             padding: {left: 14, right: 14, top: 10, bottom: 10}
-            draw_bg: { color: #EDECE7, border_radius: 8.0 }
+            draw_bg: { color: (ARCO_SUBTLE), border_radius: vec2(10.0, 10.0) }
             markdown = <Label> {
                 width: Fit
                 padding: 0
                 draw_text: {
-                    wrap: Word
                     color: (ARCO_TEXT)
-                    text_style: <THEME_FONT_REGULAR> { font_size: 11.0, line_spacing: 1.4 }
+                    text_style: <UserBubbleFont> {}
                 }
             }
         }
+    }
+
+    pub ChatLine = {{ChatLine}} <View> {
+        flow: Down,
+        width: Fill, height: Fit,
+        padding: {left: 16, right: 16, top: 6, bottom: 6},
+        markdown = <MessageMarkdown> {}
+    }
+
+    // The user's words on the right in a soft bubble, their pictures above it.
+    pub UserLine = {{ChatLine}} <View> {
+        width: Fill, height: Fit,
+        flow: Down, spacing: 6
+        padding: {left: 72, right: 16, top: 12, bottom: 6},
+        align: {x: 1.0}
+        images = <View> {
+            visible: false
+            width: Fit, height: Fit
+            flow: RightWrap, spacing: 6
+            img0 = <ThumbSlot> {}
+            img1 = <ThumbSlot> {}
+            img2 = <ThumbSlot> {}
+            img3 = <ThumbSlot> {}
+        }
+        bubble_box = <UserBubble> {}
         files_box = <View> {
             visible: false
             width: Fit, height: Fit
+            spacing: 4
+            align: {y: 0.5}
+            <Icon> {
+                icon_walk: { width: 11, height: 11 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/attach.svg"), color: (ARCO_FAINT) }
+            }
             files = <SmallText> { draw_text: { color: (ARCO_MUTED) } }
         }
     }
 
-    pub AgentLine = <ChatLine> {}
-
-    // A header that toggles its body. Used for reasoning and tool calls.
-    Toggle = <View> {
+    // A later part of a long user message: more of the same bubble, and the files under the
+    // last part.
+    pub UserPart = {{ChatLine}} <View> {
         width: Fill, height: Fit,
-        cursor: Hand
-        padding: {top: 5, bottom: 5}
-        spacing: 6
-        align: {y: 0.5}
-        <Icon> {
-            icon_walk: { width: 12, height: 12 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/next.svg"), color: (ARCO_FAINT) }
-        }
-        summary = <Label> {
-            width: Fill
-            padding: 0
-            draw_text: { wrap: Ellipsis, text_style: <THEME_FONT_REGULAR> { font_size: 9.5 }, color: (ARCO_MUTED) }
-        }
-        chevron = <Label> {
-            padding: 0
-            draw_text: { text_style: <THEME_FONT_REGULAR> { font_size: 9.0 }, color: (ARCO_FAINT) }
+        flow: Down, spacing: 6
+        padding: {left: 72, right: 16, top: 0, bottom: 0},
+        align: {x: 1.0}
+        bubble_box = <UserBubble> {}
+        files_box = <View> {
+            visible: false
+            width: Fit, height: Fit
+            spacing: 4
+            align: {y: 0.5}
+            <Icon> {
+                icon_walk: { width: 11, height: 11 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/attach.svg"), color: (ARCO_FAINT) }
+            }
+            files = <SmallText> { draw_text: { color: (ARCO_MUTED) } }
         }
     }
 
-    pub ReasoningLine = {{ChatLine}} <View> {
+    // The agent's answer as plain text, its pictures under it.
+    pub AgentLine = {{ChatLine}} <View> {
+        width: Fill, height: Fit,
+        flow: Down, spacing: 8
+        padding: {left: 16, right: 16, top: 8, bottom: 6},
+        body = <CachedView> {
+            dpi_factor: 1.9
+            width: Fill, height: Fit
+            markdown = <MessageMarkdown> {}
+        }
+        images = <View> {
+            visible: false
+            width: Fill, height: Fit
+            flow: RightWrap, spacing: 6
+            img0 = <ThumbSlot> {}
+            img1 = <ThumbSlot> {}
+            img2 = <ThumbSlot> {}
+            img3 = <ThumbSlot> {}
+        }
+        meta_box = <View> {
+            visible: false
+            width: Fill, height: Fit
+            meta = <SmallText> {}
+        }
+    }
+
+    // A later part of a long answer, a paragraph's distance under the part before; the pictures
+    // and the writing note come under the last part.
+    pub AgentPart = {{ChatLine}} <View> {
+        width: Fill, height: Fit,
+        flow: Down, spacing: 8
+        padding: {left: 16, right: 16, top: 5, bottom: 6},
+        body = <CachedView> {
+            dpi_factor: 1.9
+            width: Fill, height: Fit
+            markdown = <MessageMarkdown> {}
+        }
+        images = <View> {
+            visible: false
+            width: Fill, height: Fit
+            flow: RightWrap, spacing: 6
+            img0 = <ThumbSlot> {}
+            img1 = <ThumbSlot> {}
+            img2 = <ThumbSlot> {}
+            img3 = <ThumbSlot> {}
+        }
+        meta_box = <View> {
+            visible: false
+            width: Fill, height: Fit
+            meta = <SmallText> {}
+        }
+    }
+
+    StepIcon = <Icon> {
+        icon_walk: { width: 13, height: 13 }
+        draw_icon: { svg_file: dep("crate://self/resources/icons/tool.svg"), color: (ARCO_MUTED) }
+    }
+
+    Chevron = <Icon> {
+        icon_walk: { width: 9, height: 9 }
+        draw_icon: { svg_file: dep("crate://self/resources/icons/next.svg"), color: (ARCO_FAINT) }
+    }
+
+    // Several reasoning and tool steps in a row, folded into what they did.
+    pub WorkLine = {{ChatLine}} <View> {
+        width: Fill, height: Fit,
+        padding: {left: 12, right: 14, top: 2, bottom: 2},
+        toggle = <View> {
+            width: Fill, height: 36
+            cursor: Hand
+            spacing: 9
+            align: {y: 0.5}
+            padding: {left: 4, right: 4}
+            chevron = <Chevron> {}
+            icon = <StepIcon> {}
+            summary = <Label> {
+                width: Fill
+                padding: 0
+                flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 10.0 } }
+            }
+            live = <Dot> { visible: false, width: 7, height: 7, draw_bg: { color: (ARCO_PRIMARY) } }
+        }
+    }
+
+    // One step: what it is, its state, and on tap its output.
+    pub StepLine = {{ChatLine}} <View> {
         width: Fill, height: Fit,
         flow: Down,
-        padding: {left: 16, right: 16, top: 2, bottom: 2},
-        toggle = <Toggle> {}
+        padding: {left: 12, right: 14, top: 1, bottom: 1},
+        toggle = <View> {
+            width: Fill, height: 34
+            cursor: Hand
+            spacing: 9
+            align: {y: 0.5}
+            padding: {left: 4, right: 4}
+            icon = <StepIcon> {}
+            title = <Label> {
+                width: Fill
+                padding: 0
+                flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 10.0 } }
+            }
+            state_box = <View> {
+                visible: false
+                width: Fit, height: Fit
+                state = <Label> {
+                    padding: 0
+                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+                }
+            }
+            chevron = <Chevron> {}
+        }
         body = <View> {
             visible: false
             width: Fill, height: Fit,
-            padding: {left: 18, right: 4, top: 2, bottom: 6}
-            text = <MutedMarkdown> {}
+            flow: Down, spacing: 6
+            padding: {left: 26, right: 0, top: 2, bottom: 8}
+            code = <RoundedView> {
+                width: Fill, height: Fit
+                padding: {left: 11, right: 11, top: 9, bottom: 9}
+                draw_bg: { color: #F5F5F7, border_radius: 5.0 }
+                text = <Label> {
+                    width: Fill
+                    padding: 0
+                    draw_text: {
+                        color: (ARCO_TEXT2)
+                        text_style: <ARCO_FONT_CODE> { font_size: 8.5, line_spacing: 1.35 }
+                    }
+                }
+            }
+            thought = <View> {
+                width: Fill, height: Fit
+                text = <MutedMarkdown> {}
+            }
+            images = <View> {
+                visible: false
+                width: Fill, height: Fit
+                flow: RightWrap, spacing: 6
+                img0 = <ThumbSlot> {}
+                img1 = <ThumbSlot> {}
+            }
         }
     }
 
-    pub ToolLine = {{ChatLine}} <View> {
+    // A later part of an expanded step's output, under the part before.
+    pub StepPart = {{ChatLine}} <View> {
         width: Fill, height: Fit,
         flow: Down,
-        padding: {left: 16, right: 16, top: 2, bottom: 2},
-        toggle = <Toggle> {}
-        body = <RoundedView> {
-            visible: false
-            width: Fill, height: Fit,
-            margin: {top: 4, bottom: 6}
-            padding: 12
-            draw_bg: { color: #x1E2128, border_radius: 6.0 }
+        padding: {left: 38, right: 14, top: 0, bottom: 8},
+        code = <RoundedView> {
+            width: Fill, height: Fit
+            padding: {left: 11, right: 11, top: 9, bottom: 9}
+            draw_bg: { color: #F5F5F7, border_radius: 5.0 }
             text = <Label> {
                 width: Fill
                 padding: 0
                 draw_text: {
-                    wrap: Word
-                    text_style: <THEME_FONT_CODE> { font_size: 9.0 }
-                    color: #D5DBE6
+                    color: (ARCO_TEXT2)
+                    text_style: <ARCO_FONT_CODE> { font_size: 8.5, line_spacing: 1.35 }
                 }
             }
+        }
+        thought = <View> {
+            width: Fill, height: Fit
+            text = <MutedMarkdown> {}
+        }
+        images = <View> {
+            visible: false
+            width: Fill, height: Fit
+            flow: RightWrap, spacing: 6
+            img0 = <ThumbSlot> {}
+            img1 = <ThumbSlot> {}
         }
     }
 
     pub PlanLine = <View> {
         width: Fill, height: Fit,
         flow: Down,
-        padding: {left: 16, right: 16, top: 4, bottom: 4},
+        padding: {left: 14, right: 14, top: 6, bottom: 6},
         <RoundedView> {
             width: Fill, height: Fit
-            padding: 12
-            draw_bg: { color: (ARCO_SURFACE), border_radius: 6.0, border_size: 1.0, border_color: (ARCO_BORDER) }
-            text = <MutedMarkdown> {}
+            flow: Down, spacing: 8
+            padding: {left: 13, right: 13, top: 11, bottom: 12}
+            draw_bg: { color: (ARCO_SURFACE), border_radius: 7.0, border_size: 1.0, border_color: (ARCO_BORDER) }
+            <View> {
+                width: Fill, height: Fit
+                spacing: 8
+                align: {y: 0.5}
+                title = <Label> {
+                    padding: 0
+                    draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 9.5 } }
+                }
+                progress = <SmallText> {}
+            }
+            text = <Label> {
+                width: Fill
+                padding: 0
+                draw_text: {
+                    color: (ARCO_TEXT2)
+                    text_style: <THEME_FONT_REGULAR> { font_size: 10.0, line_spacing: 1.6 }
+                }
+            }
         }
     }
 
     // A full-width answer button. `base`, `line` and the text color come from the request.
     ApprovalButton = <Button> {
+        enable_long_press: true
         width: Fill, height: 44
         padding: {left: 14, right: 14, top: 0, bottom: 0},
         draw_text: {
@@ -160,7 +344,7 @@ live_design! {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 6.0);
                 let fill = mix(self.base, self.base * 0.94, self.down);
-                sdf.fill_keep(mix(#EFEEEA, fill, self.enabled));
+                sdf.fill_keep(mix(#F0F0F1, fill, self.enabled));
                 sdf.stroke(self.line, 1.0);
                 return sdf.result;
             }
@@ -174,7 +358,7 @@ live_design! {
             color_down: (ARCO_DANGER)
             color_focus: (ARCO_DANGER)
         }
-        draw_bg: { base: #FFFFFF, line: #E3E1DA }
+        draw_bg: { base: #FFFFFF, line: #E2E2E4 }
     }
 
     // A permission request or questions the agent is waiting on, as a card.
@@ -185,8 +369,8 @@ live_design! {
         card = <RoundedView> {
             width: Fill, height: Fit,
             flow: Down, spacing: 10
-            padding: 16
-            draw_bg: { color: (ARCO_SURFACE), border_radius: 9.0, border_size: 1.0, border_color: #F1D9C8 }
+            padding: 15
+            draw_bg: { color: (ARCO_SURFACE), border_radius: 9.0, border_size: 1.0, border_color: #F7D4C4 }
             <View> {
                 width: Fill, height: Fit
                 spacing: 7
@@ -200,16 +384,16 @@ live_design! {
             title = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { wrap: Word, text_style: <THEME_FONT_BOLD> { font_size: 11.0, line_spacing: 1.35 }, color: (ARCO_TEXT) }
+                draw_text: { text_style: <THEME_FONT_BOLD> { font_size: 11.0, line_spacing: 1.4 }, color: (ARCO_TEXT) }
             }
             detail = <RoundedView> {
                 width: Fill, height: Fit,
                 padding: 10
-                draw_bg: { color: (ARCO_BG), border_radius: 5.0 }
+                draw_bg: { color: #F5F5F7, border_radius: 5.0 }
                 text = <Label> {
                     width: Fill
                     padding: 0
-                    draw_text: { wrap: Word, text_style: <THEME_FONT_CODE> { font_size: 9.0 }, color: #x45433E }
+                    draw_text: { text_style: <ARCO_FONT_CODE> { font_size: 8.5, line_spacing: 1.35 }, color: (ARCO_TEXT2) }
                 }
             }
             actions = <View> {
@@ -228,7 +412,7 @@ live_design! {
                 status = <Label> {
                     width: Fill
                     padding: 0
-                    draw_text: { wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 9.5 }, color: (ARCO_MUTED) }
+                    draw_text: { text_style: <THEME_FONT_REGULAR> { font_size: 9.5 }, color: (ARCO_MUTED) }
                 }
             }
         }
@@ -236,21 +420,26 @@ live_design! {
 
     pub NoticeLine = <View> {
         width: Fill, height: Fit,
-        padding: {left: 16, right: 16, top: 4, bottom: 4},
-        text = <Label> {
-            width: Fill
-            padding: 0
-            draw_text: { wrap: Word, text_style: <THEME_FONT_REGULAR> { font_size: 9.5 }, color: (ARCO_WARNING) }
+        padding: {left: 14, right: 14, top: 4, bottom: 4},
+        box = <RoundedView> {
+            width: Fill, height: Fit
+            padding: {left: 11, right: 11, top: 8, bottom: 8}
+            draw_bg: { color: #F1F2F4, border_radius: 5.0 }
+            text = <Label> {
+                width: Fill
+                padding: 0
+                draw_text: { text_style: <THEME_FONT_REGULAR> { font_size: 9.5, line_spacing: 1.4 }, color: (ARCO_TEXT2) }
+            }
         }
     }
 
     pub TurnLine = <View> {
         width: Fill, height: Fit,
-        padding: {left: 16, right: 16, top: 2, bottom: 12},
+        padding: {left: 16, right: 16, top: 2, bottom: 16},
         spacing: 6
         align: {y: 0.5}
-        <Icon> {
-            icon_walk: { width: 12, height: 12 }
+        icon = <Icon> {
+            icon_walk: { width: 11, height: 11 }
             draw_icon: { svg_file: dep("crate://self/resources/icons/check.svg"), color: (ARCO_SUCCESS) }
         }
         text = <Label> {
@@ -286,6 +475,8 @@ pub enum ChatLineAction {
     Option(usize),
     Answer,
     Dismiss,
+    /// A picture of the line, by position.
+    Image(usize),
     None,
 }
 
@@ -297,6 +488,9 @@ pub struct ChatLine {
     deref: View,
 }
 
+const IMAGE_SLOTS: [&[LiveId]; 4] = [ids!(img0), ids!(img1), ids!(img2), ids!(img3)];
+const OPTION_SLOTS: [&[LiveId]; 4] = [ids!(opt0), ids!(opt1), ids!(opt2), ids!(opt3)];
+
 impl Widget for ChatLine {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.deref.draw_walk(cx, scope, walk)
@@ -306,18 +500,17 @@ impl Widget for ChatLine {
         self.deref.handle_event(cx, event, scope);
         let uid = self.widget_uid();
         if let Event::Actions(actions) = event {
-            if self
-                .view(ids!(toggle))
-                .finger_up(actions)
-                .is_some_and(|up| up.was_tap())
-            {
+            let tapped = |view: ViewRef| view.finger_up(actions).is_some_and(|up| up.was_tap());
+            if tapped(self.view(ids!(toggle))) {
                 cx.widget_action(uid, &scope.path, ChatLineAction::Toggle);
             }
-            for (index, id) in [ids!(opt0), ids!(opt1), ids!(opt2), ids!(opt3)]
-                .iter()
-                .enumerate()
-            {
-                if self.button(*id).clicked(actions) {
+            for (index, id) in IMAGE_SLOTS.iter().enumerate() {
+                if tapped(self.view(id)) {
+                    cx.widget_action(uid, &scope.path, ChatLineAction::Image(index));
+                }
+            }
+            for (index, id) in OPTION_SLOTS.iter().enumerate() {
+                if self.button(id).clicked(actions) {
                     cx.widget_action(uid, &scope.path, ChatLineAction::Option(index));
                 }
             }

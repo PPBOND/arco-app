@@ -1,14 +1,14 @@
 //! What the screens draw from. The app owns one [`AppState`] and lends it to the widget tree
 //! through `Scope`, so lists read the open timeline in place instead of copying it.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, rc::Rc};
 
 use arco_mobile_core::{
     hosts::HostRecord,
     pairing::{self, HostOrigin},
     proto::{ConfigOption, RequestResolution},
     relay,
-    session::{Link, Session},
+    session::{Link, SendMode, Session},
 };
 use makepad_widgets::*;
 
@@ -73,7 +73,10 @@ impl PairForm {
             self.error = None;
             return;
         }
-        match pairing::parse_link(&self.link).ok().and_then(|link| link.code) {
+        match pairing::parse_link(&self.link)
+            .ok()
+            .and_then(|link| link.code)
+        {
             Some(code) => {
                 self.code = code;
                 self.code_from_link = true;
@@ -149,23 +152,41 @@ pub struct QuestionsDraft {
 pub enum Picker {
     /// The values of one option.
     Values { new_thread: bool, option_id: String },
-    /// Every option of the open thread or of the new conversation.
-    Options { new_thread: bool },
+    /// The model sheet of the composer: the first models, the reasoning effort, and every other
+    /// option of the open thread or of the new conversation.
+    Model { new_thread: bool },
     /// Every choice of one permission request.
     Request { request_id: String },
     /// Every installed agent, for the new conversation.
     Agents,
+    /// How the typed message meets the running turn: into it now, or after it.
+    SendMode,
+    /// A project file or a phone image for the draft.
+    Attach { new_thread: bool },
 }
 
 impl Picker {
     /// The new-conversation screen shows this sheet; the chat screen shows the others.
     pub fn on_new_thread(&self) -> bool {
         match self {
-            Self::Values { new_thread, .. } | Self::Options { new_thread } => *new_thread,
-            Self::Request { .. } => false,
+            Self::Values { new_thread, .. }
+            | Self::Model { new_thread }
+            | Self::Attach { new_thread } => *new_thread,
+            Self::Request { .. } | Self::SendMode => false,
             Self::Agents => true,
         }
     }
+}
+
+/// An image the viewer shows, named by where its data lives.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImageKey {
+    /// The `index`-th inline image of an item of the open thread.
+    Item { item_id: String, index: usize },
+    /// A phone image attached to a draft.
+    Draft { key: String, image_id: String },
+    /// The image file in the preview screen.
+    Preview,
 }
 
 #[derive(Default)]
@@ -176,7 +197,9 @@ pub struct AppState {
     pub screen: Screen,
     pub back: Vec<Screen>,
     /// Timeline items the user expanded (tool calls, reasoning).
-    pub expanded: HashSet<String>,
+    pub expanded: Rc<HashSet<String>>,
+    /// Projects of the home tree the user folded, by path.
+    pub collapsed: HashSet<String>,
     /// The file browser was opened to attach a file to this draft key.
     pub attach_to: Option<String>,
     pub toast: Option<Toast>,
@@ -192,6 +215,8 @@ pub struct AppState {
     pub scan_status: String,
     /// The draft the image picker was opened for.
     pub image_for: Option<String>,
+    /// The image shown full screen.
+    pub viewer: Option<ImageKey>,
     /// Bumped whenever something visible changed outside the session.
     pub revision: u64,
 }
@@ -291,12 +316,18 @@ pub enum AppAction {
     OpenProject(Option<String>),
     OpenThread(String),
     NewThread,
+    /// Start a conversation in this project, from the home tree.
+    NewThreadIn(String),
+    /// Fold or unfold a project of the home tree.
+    ToggleProject(String),
     MoreThreads,
     OpenFiles,
     // Conversation
-    Send,
+    Send(SendMode),
     Stop,
     CancelQueued(String),
+    /// Deliver a waiting message into the running turn now.
+    SteerQueued(String),
     LoadOlder,
     ToggleItem(String),
     CopyText(String),
@@ -324,7 +355,11 @@ pub enum AppAction {
     AttachFile,
     AttachImage,
     DetachFile(String),
+    /// Take one phone image off the draft, by its ID.
+    DetachImage(String),
     CheckDelivery,
+    ViewImage(ImageKey),
+    CloseViewer,
     // Files
     Browse(String),
     PreviewFile(String),
@@ -377,7 +412,10 @@ mod tests {
         assert!(form.trusts(&first));
         form.set_link("http://192.168.1.30:47600/".into());
         let second = form.origin().unwrap();
-        assert!(!form.trusts(&second), "another address needs its own confirmation");
+        assert!(
+            !form.trusts(&second),
+            "another address needs its own confirmation"
+        );
         form.set_link("http://192.168.1.20:47600/".into());
         assert!(form.trusts(&first));
         form.set_trusted(false);
@@ -387,8 +425,15 @@ mod tests {
     #[test]
     fn sheets_belong_to_the_screen_that_opened_them() {
         assert!(Picker::Agents.on_new_thread());
-        assert!(!Picker::Request { request_id: "r".into() }.on_new_thread());
-        assert!(Picker::Options { new_thread: true }.on_new_thread());
+        assert!(
+            !Picker::Request {
+                request_id: "r".into()
+            }
+            .on_new_thread()
+        );
+        assert!(!Picker::SendMode.on_new_thread());
+        assert!(Picker::Model { new_thread: true }.on_new_thread());
+        assert!(!Picker::Attach { new_thread: false }.on_new_thread());
         assert!(
             !Picker::Values {
                 new_thread: false,

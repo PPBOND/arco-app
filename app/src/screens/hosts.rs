@@ -49,8 +49,8 @@ live_design! {
         <View> {
             width: Fill, height: Fit
             flow: Down, spacing: 3
-            label = <StrongText> { width: Fill, draw_text: { wrap: Ellipsis } }
-            route = <MutedText> { width: Fill, draw_text: { wrap: Ellipsis } }
+            label = <StrongText> { width: Fill, flow: Right }
+            route = <MutedText> { width: Fill, flow: Right }
         }
         state = <View> {
             width: Fit, height: Fit
@@ -80,7 +80,7 @@ live_design! {
                 width: Fill, height: Fit
                 flow: Down, spacing: 1
                 <TitleText> { text: "Arco" }
-                tagline = <MutedText> { width: Fill, draw_text: { wrap: Ellipsis } }
+                tagline = <MutedText> { width: Fill, flow: Right }
             }
             scan = <IconButton> {
                 draw_icon: { svg_file: dep("crate://self/resources/icons/scan.svg") }
@@ -218,20 +218,24 @@ impl HostsScreen {
         set_label(
             cx,
             &self.label(ids!(tagline)),
-            tr!("在手机上继续电脑上的智能体会话", "Your coding agents, from your phone"),
+            tr!(
+                "在手机上继续电脑上的智能体会话",
+                "Your coding agents, from your phone"
+            ),
         );
         set_label(
             cx,
             &self.label(ids!(hero.title)),
             tr!("我的电脑", "Computers"),
         );
-        let connected = state.active.as_ref().filter(|active| {
-            active.session.link() == &Link::Ready
-        });
+        let connected = state
+            .active
+            .as_ref()
+            .filter(|active| active.session.link() == &Link::Ready);
         let (summary, color) = match (state.hosts.len(), connected) {
             (0, _) => (
                 tr!("还没有配对的电脑", "No computer paired yet").to_owned(),
-                rgb(0xAFADA6),
+                rgb(0x9A9A9A),
             ),
             (count, Some(active)) => (
                 trf!(
@@ -239,12 +243,9 @@ impl HostsScreen {
                     "{count} computer(s) · connected to {}",
                     active.record.label
                 ),
-                rgb(0x2E9A5A),
+                rgb(0x22A06B),
             ),
-            (count, None) => (
-                trf!("{count} 台电脑", "{count} computer(s)"),
-                rgb(0xAFADA6),
-            ),
+            (count, None) => (trf!("{count} 台电脑", "{count} computer(s)"), rgb(0x9A9A9A)),
         };
         set_label(cx, &self.label(ids!(summary.text)), &summary);
         self.view(ids!(summary.dot))
@@ -252,8 +253,16 @@ impl HostsScreen {
         let empty = state.hosts.is_empty();
         self.view(ids!(empty)).set_visible(cx, empty);
         self.view(ids!(section)).set_visible(cx, !empty);
-        set_label(cx, &self.label(ids!(section.text)), tr!("电脑", "Computers"));
-        set_label(cx, &self.label(ids!(section.count)), &state.hosts.len().to_string());
+        set_label(
+            cx,
+            &self.label(ids!(section.text)),
+            tr!("电脑", "Computers"),
+        );
+        set_label(
+            cx,
+            &self.label(ids!(section.count)),
+            &state.hosts.len().to_string(),
+        );
         set_label(
             cx,
             &self.label(ids!(empty_title)),
@@ -287,10 +296,18 @@ impl HostsScreen {
             .enumerate()
         {
             let step = self.view(id);
-            set_label(cx, &step.label(ids!(number.text)), &(number + 1).to_string());
+            set_label(
+                cx,
+                &step.label(ids!(number.text)),
+                &(number + 1).to_string(),
+            );
             set_label(cx, &step.label(ids!(text)), text);
         }
-        style::set_button(cx, &self.button(ids!(add)), tr!("添加电脑", "Add a computer"));
+        style::set_button(
+            cx,
+            &self.button(ids!(add)),
+            tr!("添加电脑", "Add a computer"),
+        );
         self.button(ids!(scan)).set_visible(cx, state.phone);
     }
 }
@@ -320,20 +337,20 @@ fn host_state(state: &AppState, host: &HostRecord) -> (String, Vec4) {
         .filter(|active| active.record.id == host.id);
     if let Some(active) = active {
         return match active.session.link() {
-            Link::Ready => (tr!("已连接", "Connected").to_owned(), rgb(0x2E9A5A)),
-            Link::Connecting { .. } => (tr!("连接中", "Connecting").to_owned(), rgb(0x3366E6)),
-            Link::Offline { .. } => (tr!("离线", "Offline").to_owned(), rgb(0xAFADA6)),
-            Link::Rejected => (tr!("被拒绝", "Refused").to_owned(), rgb(0xD14343)),
+            Link::Ready => (tr!("已连接", "Connected").to_owned(), rgb(0x22A06B)),
+            Link::Connecting { .. } => (tr!("连接中", "Connecting").to_owned(), rgb(0x0060E2)),
+            Link::Offline { .. } => (tr!("离线", "Offline").to_owned(), rgb(0x9A9A9A)),
+            Link::Rejected => (tr!("被拒绝", "Refused").to_owned(), rgb(0xDC3F3A)),
         };
     }
     if host.is_pending() {
-        return (tr!("待确认", "Waiting").to_owned(), rgb(0xF2661B));
+        return (tr!("待确认", "Waiting").to_owned(), rgb(0xF2581B));
     }
     let text = match host.last_connected_at {
         Some(at) => super::ago(at),
         None => tr!("未连接过", "Never connected").to_owned(),
     };
-    (text, rgb(0xAFADA6))
+    (text, rgb(0x9A9A9A))
 }
 
 pub fn rgb(hex: u32) -> Vec4 {

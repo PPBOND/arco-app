@@ -104,10 +104,6 @@ pub struct Workbench {
     pub(crate) removals: HashMap<String, u64>,
     /// Deletions this phone asked for that a removal event settled before their answer came.
     pub(crate) settled_deletes: HashSet<String>,
-    /// Removed conversations whose restore must still ask for the lists anew: list pages asked
-    /// for before the restore may come after it and drop the conversation again, even after the
-    /// removal marks of the older requests are gone. Cleared once no list waits.
-    pub(crate) removed_lately: HashSet<String>,
 }
 
 impl Workbench {

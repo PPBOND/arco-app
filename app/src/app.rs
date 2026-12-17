@@ -2136,8 +2136,8 @@ impl App {
         }
     }
 
-    /// Shows the session's notices as one toast: each different one once, the errors first and
-    /// at most three, so a note to check the conversation is not hidden by another notice that
+    /// Shows the session's notices as one toast: each different one once, the errors first,
+    /// none left out, so a note to check the conversation is never hidden by other notices that
     /// arrived with it.
     fn show_notices(&mut self, notices: &[Notice]) {
         let error = notices.iter().any(|notice| notice.kind == NoticeKind::Error);
@@ -2155,7 +2155,6 @@ impl App {
                 texts.push(&notice.text);
             }
         }
-        texts.truncate(3);
         if !texts.is_empty() {
             self.state.toast(texts.join("\n"), error);
         }

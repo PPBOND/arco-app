@@ -513,16 +513,55 @@ fn lists_overtaken_by_a_removal_and_a_restore_are_asked_for_again() {
     assert!(titles.contains(&"Restored") && titles.contains(&"u"), "{titles:?}");
 }
 
-/// The lists asked for again after a removal were made before the restore that follows once
-/// the older answers are in: the restore asks for them once more, and their stale pages change
-/// nothing.
+/// List pages made before a restore arrive after it: whether they were asked for before the
+/// removal, between the removal and the restore, or after the removal marks were gone, none of
+/// them drops the restored conversation again.
 #[test]
-fn a_restore_after_the_older_answers_still_asks_for_the_lists_again() {
+fn a_page_made_before_a_restore_cannot_drop_the_restored_conversation() {
+    let restored = || {
+        let mut restored = summary("t", "/w");
+        restored.title = "Restored".into();
+        restored
+    };
+    let titles = |session: &Session| -> Vec<String> {
+        session.recent.iter().map(|t| t.title.clone()).collect()
+    };
+    let stale = || {
+        Ok(Reply::ThreadsList(ThreadsListResult {
+            threads: vec![summary("u", "/w")],
+            next_cursor: None,
+        }))
+    };
+
+    // Removed while the lists were idle; another answer comes while none waits; the lists are
+    // asked for again; restored; then the stale page.
+    let mut session = ready();
+    session.recent = vec![summary("t", "/w"), summary("u", "/w")];
+    // Nothing waits: the connection's first requests are all answered.
+    let waiting: Vec<u64> = session.pending.keys().copied().collect();
+    for id in waiting {
+        reply(&mut session, id, Err(Failure::Disconnected));
+    }
+    removed_on_host(&mut session, "t");
+    session.refresh_agents().unwrap();
+    let (agents, _, _) = sent(&mut session)
+        .into_iter()
+        .find(|(_, method, _)| method == "agents.refresh")
+        .unwrap();
+    reply(&mut session, agents, Err(Failure::Disconnected));
+    session.refresh();
+    let page = recent_request(&sent(&mut session));
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
+        threads: vec![restored()],
+    })));
+    reply(&mut session, page, stale());
+    assert!(titles(&session).contains(&"Restored".to_owned()), "{:?}", titles(&session));
+
+    // Removed with lists on their way, every older answer in, then restored.
     let mut session = ready();
     session.recent = vec![summary("t", "/w"), summary("u", "/w")];
     session.refresh();
     sent(&mut session);
-    // The first lists: every request waiting now, those of the connection included.
     let mut first: Vec<u64> = session.pending.keys().copied().collect();
     first.sort_unstable();
     let lists: Vec<u64> = first
@@ -537,37 +576,32 @@ fn a_restore_after_the_older_answers_still_asks_for_the_lists_again() {
         .collect();
     removed_on_host(&mut session, "t");
     let second = recent_request(&sent(&mut session));
-    // Every answer to the first lists arrives: the removal marks of their requests go.
     for id in first {
         let result = if lists.contains(&id) {
-            Ok(Reply::ThreadsList(ThreadsListResult {
-                threads: vec![summary("u", "/w")],
-                next_cursor: None,
-            }))
+            stale()
         } else {
             Err(Failure::Disconnected)
         };
         reply(&mut session, id, result);
     }
     assert!(session.workbench.removals.is_empty());
-    // Restored, while the second lists, made before it, are on their way.
-    let mut restored = summary("t", "/w");
-    restored.title = "Restored".into();
     session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
-        threads: vec![restored],
+        threads: vec![restored()],
     })));
-    let third = recent_request(&sent(&mut session));
-    assert!(third > second, "the lists are asked for once more");
-    reply(
-        &mut session,
-        second,
-        Ok(Reply::ThreadsList(ThreadsListResult {
-            threads: vec![summary("u", "/w")],
-            next_cursor: None,
-        })),
-    );
-    let titles: Vec<_> = session.recent.iter().map(|t| t.title.as_str()).collect();
-    assert!(titles.contains(&"Restored"), "{titles:?}");
+    reply(&mut session, second, stale());
+    assert!(titles(&session).contains(&"Restored".to_owned()), "{:?}", titles(&session));
+
+    // A change reported before a removal does not bring the conversation back with the page.
+    let mut session = ready();
+    session.recent = vec![summary("t", "/w"), summary("u", "/w")];
+    session.refresh();
+    let page = recent_request(&sent(&mut session));
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
+        threads: vec![restored()],
+    })));
+    removed_on_host(&mut session, "t");
+    reply(&mut session, page, stale());
+    assert!(!session.recent.iter().any(|t| t.id == "t"), "{:?}", titles(&session));
 }
 
 #[test]

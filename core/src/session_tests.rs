@@ -2481,3 +2481,91 @@ fn a_late_refresh_answer_keeps_the_newer_limits_of_an_event() {
     assert_eq!(session.agents.len(), 1);
     assert_eq!(updated(&session, "a"), Some(300));
 }
+
+/// A full list of agents sent while an answer was on its way decides which agents there are,
+/// and an event about one agent leaves the answer's news about the others alone.
+#[test]
+fn a_late_agents_answer_keeps_what_events_settled_and_nothing_more() {
+    let with = |id: &str, auth: AuthState| agent(id, auth);
+    let mut session = ready();
+    let (list, _) = find(&sent(&mut session), "agents.list");
+    reply(
+        &mut session,
+        list,
+        Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
+            agents: vec![with("a", AuthState::Required), with("b", AuthState::Required)],
+        })),
+    );
+    let ids = |session: &Session| -> Vec<String> {
+        session.agents.iter().map(|agent| agent.id.clone()).collect()
+    };
+    let auth = |session: &Session, id: &str| {
+        session
+            .agents
+            .iter()
+            .find(|agent| agent.id == id)
+            .map(|agent| agent.auth.state)
+    };
+    // The host lists only a while the refresh is on its way: b stays gone.
+    session.refresh_agents().unwrap();
+    let (refresh, _) = find(&sent(&mut session), "agents.refresh");
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::AgentsUpdated {
+        agents: vec![with("a", AuthState::Required), with("c", AuthState::Required)],
+    })));
+    reply(
+        &mut session,
+        refresh,
+        Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
+            agents: vec![with("a", AuthState::Ok), with("b", AuthState::Ok)],
+        })),
+    );
+    assert_eq!(ids(&session), ["a", "c"]);
+    // Only c changed meanwhile: the answer's sign-in of a counts, c keeps what its event said.
+    session.refresh_agents().unwrap();
+    let (refresh, _) = find(&sent(&mut session), "agents.refresh");
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::AgentChanged {
+        agent: with("c", AuthState::Ok),
+    })));
+    reply(
+        &mut session,
+        refresh,
+        Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
+            agents: vec![with("a", AuthState::Ok), with("c", AuthState::Required)],
+        })),
+    );
+    assert_eq!(auth(&session, "a"), Some(AuthState::Ok));
+    assert_eq!(auth(&session, "c"), Some(AuthState::Ok));
+}
+
+/// Opening the form again while offline shows no branch from before, and the connection asks
+/// for it once it is ready again.
+#[test]
+fn the_form_asks_for_its_branch_again_after_a_reconnect() {
+    let status = |branch: &str| arco_proto::rpc::GitStatusResult {
+        is_repo: true,
+        root: Some("/a".into()),
+        branch: Some(branch.into()),
+        dirty: false,
+        files: Vec::new(),
+    };
+    let mut session = ready();
+    sent(&mut session);
+    session.begin_new_thread("/a");
+    let (asked, _) = find(&sent(&mut session), "workspace.gitStatus");
+    reply(&mut session, asked, Ok(Reply::GitStatus(status("main"))));
+    assert!(session.new_thread.git.is_some());
+    session.on_net(NetEvent::Connecting { attempt: 1 });
+    session.begin_new_thread("/a");
+    assert!(session.new_thread.git.is_none(), "nothing from before the drop");
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
+    let (asked, params) = find(&sent(&mut session), "workspace.gitStatus");
+    assert_eq!(params["cwd"], "/a");
+    reply(&mut session, asked, Ok(Reply::GitStatus(status("dev"))));
+    assert_eq!(
+        session.new_thread.git.as_ref().unwrap().branch.as_deref(),
+        Some("dev")
+    );
+}

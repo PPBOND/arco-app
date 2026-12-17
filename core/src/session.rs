@@ -749,6 +749,14 @@ pub struct Session {
     /// Agent events seen on this connection: an answer to `agents.list` or `agents.refresh`
     /// made before one of them may hold older readings than the event did.
     agent_events: u64,
+    /// The count of [`Self::agent_events`] at the last full list of agents the host sent.
+    agents_listed_at: u64,
+    /// The count of [`Self::agent_events`] at the last change the host reported, by agent.
+    agent_changed_at: HashMap<String, u64>,
+    /// Conversations the host reported changed while list pages were on their way, each with
+    /// the first request ID sent after the report: a page asked for before it is brought up to
+    /// date with it, since each page replaces a whole list (see [`Self::reapply_upserts`]).
+    upserts: Vec<(u64, ThreadSummary)>,
     pub projects: Vec<Project>,
     pub list: ThreadList,
     /// Conversations running or waiting for the user in every project (`threads.active`), the
@@ -791,6 +799,9 @@ impl Session {
             visible: true,
             agents: Vec::new(),
             agent_events: 0,
+            agents_listed_at: 0,
+            agent_changed_at: HashMap::new(),
+            upserts: Vec::new(),
             projects: Vec::new(),
             list: ThreadList::default(),
             active: Vec::new(),
@@ -1040,6 +1051,7 @@ impl Session {
             self.reopen_thread();
         }
         self.retry_git();
+        self.ask_new_thread_git();
         self.recover_attempts();
     }
 
@@ -1138,30 +1150,48 @@ impl Session {
         Ok(())
     }
 
-    /// Takes the agents an answer lists. When the host reported agents in events while the
-    /// answer was on its way, those reports are as new as the answer or newer: an agent keeps
-    /// what an event said unless the answer read its limits later, and agents only the answer
-    /// knows are added.
-    fn take_agents(&mut self, agents: Vec<AgentInfo>, events: u64) {
-        if events == self.agent_events {
+    /// Takes the agents an answer lists, asked for when [`Self::agent_events`] was `asked`.
+    /// When the host reported agents in events while the answer was on its way, those reports
+    /// are as new as the answer or newer: a full list since decides which agents there are, an
+    /// agent an event reported since keeps what the event said except limits the answer read
+    /// later, and every other agent is as the answer says.
+    fn take_agents(&mut self, agents: Vec<AgentInfo>, asked: u64) {
+        if asked == self.agent_events {
             self.agents = agents;
             return;
         }
+        let listed = self.agents_listed_at > asked;
+        let reported = |id: &str| {
+            listed
+                || self
+                    .agent_changed_at
+                    .get(id)
+                    .is_some_and(|changed| *changed > asked)
+        };
+        let mut next: Vec<AgentInfo> = Vec::with_capacity(agents.len());
         for agent in agents {
-            match self.agents.iter_mut().find(|known| known.id == agent.id) {
-                Some(known) => {
-                    let later = match (agent.rate_limits_updated_at, known.rate_limits_updated_at) {
-                        (Some(answer), Some(event)) => answer > event,
-                        (Some(_), None) => true,
-                        _ => false,
-                    };
-                    if later {
-                        *known = agent;
+            match self.agents.iter().find(|known| known.id == agent.id) {
+                Some(known) if reported(&agent.id) => {
+                    let mut kept = known.clone();
+                    if limits_read_later(&agent, known) {
+                        kept.rate_limits = agent.rate_limits;
+                        kept.rate_limits_updated_at = agent.rate_limits_updated_at;
+                        kept.rate_limits_source = agent.rate_limits_source;
+                        kept.rate_limits_external = agent.rate_limits_external;
                     }
+                    next.push(kept);
                 }
-                None => self.agents.push(agent),
+                // A full list since no longer has it.
+                None if listed => {}
+                _ => next.push(agent),
             }
         }
+        for known in &self.agents {
+            if reported(&known.id) && !next.iter().any(|agent| agent.id == known.id) {
+                next.push(known.clone());
+            }
+        }
+        self.agents = next;
     }
 
     /// An `agents.refresh` waits for its answer.
@@ -1313,15 +1343,39 @@ impl Session {
     }
 
     fn merge_summaries(&mut self, summaries: Vec<ThreadSummary>) {
+        // A list page on its way may be older than these: it gets them again when it comes.
+        if self.lists_waiting() {
+            let after = self.next_id;
+            self.upserts
+                .extend(summaries.iter().map(|summary| (after, summary.clone())));
+        }
+        self.apply_summaries(summaries);
+    }
+
+    /// Brings a list page asked for with request `id` up to date: what the host reported
+    /// changed after it was asked goes over it again, so a page made before a restore or a
+    /// rename cannot undo them.
+    fn reapply_upserts(&mut self, id: u64) {
+        let later: Vec<ThreadSummary> = self
+            .upserts
+            .iter()
+            .filter(|(after, _)| id < *after)
+            .map(|(_, summary)| summary.clone())
+            .collect();
+        if !later.is_empty() {
+            self.apply_summaries(later);
+        }
+    }
+
+    fn apply_summaries(&mut self, summaries: Vec<ThreadSummary>) {
         let mut restored = false;
         for summary in summaries {
             // A conversation restored after a removal comes back here. Its removal mark stays
             // until every request sent before the removal is answered: `on_reply` strips those
-            // answers, which could otherwise put an older state over the restored one. List
-            // pages asked for after the removal but made before the restore would drop it again,
-            // so a restore asks for the lists anew while any of them waits.
-            restored |= self.workbench.removals.contains_key(&summary.id)
-                | self.workbench.removed_lately.remove(&summary.id);
+            // answers, which could otherwise put an older state over the restored one, and the
+            // lists on their way are asked for anew. List pages made before the restore get it
+            // again when they come (`reapply_upserts`).
+            restored |= self.workbench.removals.contains_key(&summary.id);
             self.workbench.upserted(&summary);
             if let Some(thread) = self.thread.as_mut()
                 && thread.id == summary.id
@@ -1694,10 +1748,13 @@ impl Session {
             ServerEvent::AgentsUpdated { agents } => {
                 self.agents = agents;
                 self.agent_events += 1;
+                self.agents_listed_at = self.agent_events;
                 self.touch();
             }
             ServerEvent::AgentChanged { agent } => {
                 self.agent_events += 1;
+                self.agent_changed_at
+                    .insert(agent.id.clone(), self.agent_events);
                 if let Some(known) = self.agents.iter_mut().find(|known| known.id == agent.id) {
                     *known = agent;
                     self.touch();
@@ -1719,11 +1776,28 @@ impl Session {
         };
         let result = result.map(|reply| self.workbench.strip_removed(id, reply));
         // A removal mark matters only while a request sent before it waits for its answer, and
-        // a removal waits for its restore only while a list page does.
+        // a reported change only while a list page asked for before it does: this one included.
         let oldest = self.pending.keys().min().copied().unwrap_or(self.next_id);
         self.workbench.prune_removals(oldest);
-        if !self.lists_waiting() {
-            self.workbench.removed_lately.clear();
+        let list_page = matches!(
+            pending,
+            Pending::Active(_) | Pending::Recent(_) | Pending::Threads { .. }
+        );
+        let oldest_page = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                matches!(
+                    pending,
+                    Pending::Active(_) | Pending::Recent(_) | Pending::Threads { .. }
+                )
+            })
+            .map(|(id, _)| *id)
+            .chain(list_page.then_some(id))
+            .min();
+        match oldest_page {
+            Some(oldest) => self.upserts.retain(|(after, _)| oldest < *after),
+            None => self.upserts.clear(),
         }
         match pending {
             Pending::Agents(generation, events) => {
@@ -1786,6 +1860,7 @@ impl Session {
                         .filter(|summary| self.is_active_root(summary))
                         .collect();
                     self.sort_active();
+                    self.reapply_upserts(id);
                 }
             }
             Pending::Recent(generation) => {
@@ -1799,10 +1874,11 @@ impl Session {
                         .filter(|summary| self.is_visible_root(summary))
                         .collect();
                     self.sort_recent();
+                    self.reapply_upserts(id);
                 }
             }
             Pending::Threads { generation, more } => {
-                self.on_threads(generation, more, result);
+                self.on_threads(id, generation, more, result);
             }
             Pending::Open {
                 thread_id,
@@ -2050,7 +2126,7 @@ impl Session {
         self.touch();
     }
 
-    fn on_threads(&mut self, generation: u64, more: bool, result: Result<Reply, Failure>) {
+    fn on_threads(&mut self, id: u64, generation: u64, more: bool, result: Result<Reply, Failure>) {
         if self.list.generation != generation {
             return;
         }
@@ -2083,6 +2159,7 @@ impl Session {
                 }
                 self.list.next_cursor = page.next_cursor;
                 self.list.loaded = true;
+                self.reapply_upserts(id);
             }
             Err(Failure::Disconnected | Failure::NotSent) => {}
             Err(failure) => {
@@ -2969,24 +3046,30 @@ impl Session {
         if self.new_thread.agent_id.is_none() {
             self.pick_default_agent();
         }
-        // The project card shows the folder's branch and its uncommitted changes, asked for
-        // again each time the form opens; until the answer, it shows none.
-        if self.ready().is_ok() {
-            let params = WorkspacePathParams {
-                cwd: cwd.to_owned(),
-            };
-            self.new_thread.git = None;
-            self.new_thread.git_asked = Some(self.next_id);
-            self.request(
-                "workspace.gitStatus",
-                &params,
-                ReplyKind::GitStatus,
-                Pending::NewThreadGit {
-                    cwd: cwd.to_owned(),
-                },
-            );
-        }
+        self.ask_new_thread_git();
         self.touch();
+    }
+
+    /// Asks for the branch and the uncommitted changes of the form's folder, shown on its
+    /// project card, each time the form opens and again after a reconnect. Until the answer the
+    /// card shows none, and only the answer to the newest question counts.
+    fn ask_new_thread_git(&mut self) {
+        self.new_thread.git = None;
+        self.new_thread.git_asked = None;
+        let Some(cwd) = self.new_thread.cwd.clone() else {
+            return;
+        };
+        if self.ready().is_err() {
+            return;
+        }
+        let params = WorkspacePathParams { cwd: cwd.clone() };
+        self.new_thread.git_asked = Some(self.next_id);
+        self.request(
+            "workspace.gitStatus",
+            &params,
+            ReplyKind::GitStatus,
+            Pending::NewThreadGit { cwd },
+        );
     }
 
     fn pick_default_agent(&mut self) {
@@ -3347,6 +3430,15 @@ fn rebase_edit(current: &str, shown: &str, text: &str) -> Option<String> {
         &current[..at],
         &current[at + shown.len()..]
     ))
+}
+
+/// The answer read the agent's limits after the reading known now.
+fn limits_read_later(answer: &AgentInfo, known: &AgentInfo) -> bool {
+    match (answer.rate_limits_updated_at, known.rate_limits_updated_at) {
+        (Some(answer), Some(known)) => answer > known,
+        (Some(_), None) => true,
+        _ => false,
+    }
 }
 
 fn without_mention(text: &str, mention: &str) -> String {

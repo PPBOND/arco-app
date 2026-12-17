@@ -385,8 +385,9 @@ impl Session {
             // A later removal of the same conversation moves its mark: answers to requests sent
             // between the two removals are stale too.
             self.workbench.removals.insert(id.clone(), self.next_id);
-            self.workbench.removed_lately.insert(id.clone());
         }
+        // A change reported before the removal must not bring the conversation back.
+        self.upserts.retain(|(_, summary)| !ids.contains(&summary.id));
         self.list
             .threads
             .retain(|summary| !ids.contains(&summary.id));

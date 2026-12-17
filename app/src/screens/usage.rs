@@ -11,7 +11,7 @@
 //! screen or the rows were built again.
 
 use arco_mobile_core::{
-    i18n, now_ms,
+    now_ms,
     proto::{
         AgentInfo, AuthState, ConfigCategory, OutputSpeedBasis, RateLimit, ThreadUsage, TokenUsage,
     },
@@ -21,6 +21,7 @@ use arco_mobile_core::{
 use makepad_widgets::*;
 
 use crate::{
+    kit::prompt_input,
     screens::{
         hosts::rgb,
         threads::{fill_agent_mark, local_offset_ms},
@@ -845,7 +846,7 @@ fn thread_rows(state: &AppState, frame: Frame) -> Vec<Row> {
         });
         match agent {
             Some(agent) => {
-                let (limits, live) = thread_limits(usage, Some(agent));
+                let (limits, live) = prompt_input::conversation_limits(Some(usage), Some(agent));
                 let source = source_text(agent, live);
                 agent_card(&mut rows, agent, limits, source, frame);
             }
@@ -889,37 +890,14 @@ fn about(thread: &OpenThread, agent: Option<&AgentInfo>) -> String {
         .join(" · ")
 }
 
-/// The limits shown for the open conversation, as the desktop picks them: the conversation's
-/// live copy while the agent's own reading is the one in use, else the agent's stored reading or
-/// the external feed. `true` for the live copy.
-fn thread_limits<'a>(
-    usage: &'a ThreadUsage,
-    agent: Option<&'a AgentInfo>,
-) -> (&'a [RateLimit], bool) {
-    let external = agent.is_some_and(|agent| agent.rate_limits_external);
-    if !external && !usage.rate_limits.is_empty() {
-        return (&usage.rate_limits, true);
-    }
-    (agent.map_or(&[][..], |agent| &agent.rate_limits), false)
-}
-
-/// The tokens in the model's context and its size, as the desktop reads them: the last turn's
-/// context, or its input, against the last turn's or the total's window.
-fn context(usage: &ThreadUsage) -> Option<(u64, u64)> {
-    let last = usage.last_turn.as_ref();
-    let used = last.and_then(|turn| turn.context_used.or(turn.input))?;
-    let window = last
-        .and_then(|turn| turn.context_window)
-        .or_else(|| usage.total.as_ref().and_then(|total| total.context_window))?;
-    (used > 0 && window > 0).then_some((used, window))
-}
-
 fn context_card(rows: &mut Vec<Row>, usage: &ThreadUsage) {
-    let Some((used, window)) = context(usage) else {
+    let (Some((used, window)), Some(percent)) = (
+        prompt_input::context_tokens(usage),
+        prompt_input::context_percent(usage),
+    ) else {
         return;
     };
     let share = (used as f64 / window as f64).min(1.0);
-    let percent = (share * 100.0).round() as u32;
     rows.push(Row::Head {
         title: tr!("上下文", "Context").to_owned(),
         detail: format!("{} / {} · {percent}%", compact(used), compact(window)),
@@ -1314,19 +1292,34 @@ fn moment(ms: i64, offset: i64) -> String {
     let days = (ms + offset).div_euclid(DAY);
     let (month, day) = month_day(days);
     // 1970-01-01 was a Thursday.
-    let weekday = (days + 4).rem_euclid(7) as usize;
+    let weekday = match (days + 4).rem_euclid(7) {
+        0 => tr!("周日", "Sun"),
+        1 => tr!("周一", "Mon"),
+        2 => tr!("周二", "Tue"),
+        3 => tr!("周三", "Wed"),
+        4 => tr!("周四", "Thu"),
+        5 => tr!("周五", "Fri"),
+        _ => tr!("周六", "Sat"),
+    };
+    let month = match month {
+        1 => tr!("1月", "Jan"),
+        2 => tr!("2月", "Feb"),
+        3 => tr!("3月", "Mar"),
+        4 => tr!("4月", "Apr"),
+        5 => tr!("5月", "May"),
+        6 => tr!("6月", "Jun"),
+        7 => tr!("7月", "Jul"),
+        8 => tr!("8月", "Aug"),
+        9 => tr!("9月", "Sep"),
+        10 => tr!("10月", "Oct"),
+        11 => tr!("11月", "Nov"),
+        _ => tr!("12月", "Dec"),
+    };
     let clock = clock(ms, offset);
-    if i18n::is_english() {
-        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        let name = MONTHS[(month as usize).saturating_sub(1).min(11)];
-        format!("{}, {name} {day} · {clock}", DAYS[weekday])
-    } else {
-        const DAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-        format!("{month}月{day}日 {} {clock}", DAYS[weekday])
-    }
+    trf!(
+        "{month}{day}日 {weekday} {clock}",
+        "{weekday}, {month} {day} · {clock}"
+    )
 }
 
 /// The local time of day, "18:05".
@@ -1860,7 +1853,7 @@ mod tests {
             }),
         };
         // Without a context count of its own, the last turn's input fills the context.
-        assert_eq!(context(&usage), Some((14_200, 272_000)));
+        assert_eq!(prompt_input::context_tokens(&usage), Some((14_200, 272_000)));
         let tiles = token_tiles(usage.total.as_ref(), usage.last_turn.as_ref());
         let shown: Vec<(&str, &str, &str)> = tiles
             .iter()
@@ -1885,13 +1878,13 @@ mod tests {
             Row::Speed { value, sub, .. } if value == "≈42.4" && sub == "1.2k token，用时 28.3 秒"));
 
         let codex = agent("codex", vec![limit("codex (5h)", 40.0, None)]);
-        let (limits, live) = thread_limits(&usage, Some(&codex));
+        let (limits, live) = prompt_input::conversation_limits(Some(&usage), Some(&codex));
         assert!(live);
         assert!((limits[0].used_percent - 12.0).abs() < f64::EPSILON);
         // The external feed wins over the conversation's copy, as on the desktop.
         let mut external = codex.clone();
         external.rate_limits_external = true;
-        let (limits, live) = thread_limits(&usage, Some(&external));
+        let (limits, live) = prompt_input::conversation_limits(Some(&usage), Some(&external));
         assert!(!live);
         assert!((limits[0].used_percent - 40.0).abs() < f64::EPSILON);
     }

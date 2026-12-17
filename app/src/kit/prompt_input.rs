@@ -13,7 +13,7 @@
 // context is, and folds its footer while the soft keyboard is up.
 
 use arco_mobile_core::{
-    proto::{RateLimit, ThreadUsage},
+    proto::{AgentInfo, RateLimit, ThreadUsage},
     session::{DraftImage, Link},
     tr, trf,
 };
@@ -1090,6 +1090,8 @@ impl PromptInput {
             let image = images.get(index);
             view.set_visible(cx, image.is_some());
             let Some(image) = image else {
+                // A hidden slot draws nothing, so it lets go of the texture it showed here.
+                super::messages::release_picture(cx, &view.image(ids!(image)));
                 continue;
             };
             let key = images::content_key(&format!("draft/{}", image.id), &image.data);
@@ -1118,7 +1120,7 @@ impl PromptInput {
                 }
                 // The card's soft fill shows until the picture is decoded.
                 None => {
-                    picture.set_texture(cx, None);
+                    super::messages::release_picture(cx, &picture);
                     picture.apply_over(cx, live! { draw_bg: { opacity: 0.0 } });
                 }
             }
@@ -1780,11 +1782,40 @@ fn duration_name(text: &str) -> Option<String> {
     })
 }
 
-/// How full the model's context is, in percent, when the agent reports it.
+/// The limits shown for a conversation, as the desktop picks them: the conversation's live
+/// copy while the agent's own reading is the one in use, else the agent's stored reading or the
+/// external feed. `true` for the live copy. The tray and the usage page both show these, so
+/// they never disagree.
+pub fn conversation_limits<'a>(
+    usage: Option<&'a ThreadUsage>,
+    agent: Option<&'a AgentInfo>,
+) -> (&'a [RateLimit], bool) {
+    let external = agent.is_some_and(|agent| agent.rate_limits_external);
+    if let Some(usage) = usage
+        && !external
+        && !usage.rate_limits.is_empty()
+    {
+        return (&usage.rate_limits, true);
+    }
+    (agent.map_or(&[][..], |agent| &agent.rate_limits), false)
+}
+
+/// The tokens in the model's context and its size, as the desktop reads them: the last turn's
+/// context, or its input, against the last turn's or the total's window.
+pub fn context_tokens(usage: &ThreadUsage) -> Option<(u64, u64)> {
+    let last = usage.last_turn.as_ref();
+    let used = last.and_then(|turn| turn.context_used.or(turn.input))?;
+    let window = last
+        .and_then(|turn| turn.context_window)
+        .or_else(|| usage.total.as_ref().and_then(|total| total.context_window))?;
+    (used > 0 && window > 0).then_some((used, window))
+}
+
+/// How full the model's context is, in percent, when the agent reports it: the share of
+/// [`context_tokens`], rounded as the usage page shows it.
 pub fn context_percent(usage: &ThreadUsage) -> Option<u32> {
-    let usage = usage.last_turn.as_ref().or(usage.total.as_ref())?;
-    let (used, window) = (usage.context_used?, usage.context_window?);
-    (window > 0).then(|| (used.saturating_mul(100) / window).min(100) as u32)
+    let (used, window) = context_tokens(usage)?;
+    Some(((used as f64 / window as f64).min(1.0) * 100.0).round() as u32)
 }
 
 #[cfg(test)]
@@ -1934,6 +1965,20 @@ mod tests {
         assert_eq!(context_percent(&usage(Some(1), Some(0))), None);
         assert_eq!(context_percent(&usage(None, Some(200))), None);
         assert_eq!(context_percent(&ThreadUsage::default()), None);
+        // Like the usage page: the input stands in for the context, the total's window for the
+        // last turn's.
+        let input_only = ThreadUsage {
+            last_turn: Some(TokenUsage {
+                input: Some(50),
+                ..Default::default()
+            }),
+            total: Some(TokenUsage {
+                context_window: Some(100),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(context_percent(&input_only), Some(50));
     }
 
     #[test]

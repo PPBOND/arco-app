@@ -351,6 +351,22 @@ fn word_lens(text: &str) -> Vec<usize> {
     lens
 }
 
+/// The text's graphemes, glued like [`word_lens`]: a word too wide for a line is cut between
+/// its graphemes, and its closing mark still never starts the next line.
+fn grapheme_lens(text: &str) -> Vec<usize> {
+    let mut lens: Vec<usize> = Vec::new();
+    let mut glue_next = false;
+    for segment in text.graphemes(true) {
+        let glue = glue_next || segment.chars().next().is_some_and(no_break_before);
+        match lens.last_mut() {
+            Some(last) if glue => *last += segment.len(),
+            _ => lens.push(segment.len()),
+        }
+        glue_next = segment.chars().next_back().is_some_and(no_break_after);
+    }
+    lens
+}
+
 /// Punctuation that closes or ends something: a line never starts with it.
 fn no_break_before(ch: char) -> bool {
     matches!(
@@ -388,7 +404,7 @@ impl Fitter {
     ) -> Self {
         let lens: Vec<_> = match segment_kind {
             SegmentKind::Word => word_lens(&text),
-            SegmentKind::Grapheme => text.graphemes(true).map(|segment| segment.len()).collect(),
+            SegmentKind::Grapheme => grapheme_lens(&text),
         };
         let widths_in_lpxs: Vec<_> = lens
             .iter()
@@ -941,7 +957,24 @@ impl LaidoutGlyph {
 
 #[cfg(test)]
 mod arco_tests {
-    use super::word_lens;
+    use super::{grapheme_lens, word_lens};
+
+    #[test]
+    fn a_word_cut_between_graphemes_keeps_its_closing_mark() {
+        let text = "supercalifragilistic.";
+        let mut start = 0;
+        let parts: Vec<&str> = grapheme_lens(text)
+            .into_iter()
+            .map(|len| {
+                let part = &text[start..start + len];
+                start += len;
+                part
+            })
+            .collect();
+        assert_eq!(parts.last(), Some(&"c."));
+        assert_eq!(parts.concat(), text);
+        assert_eq!(grapheme_lens("(a"), [2]);
+    }
 
     fn segments(text: &str) -> Vec<&str> {
         let mut start = 0;

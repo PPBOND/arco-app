@@ -16,7 +16,9 @@ Changes from upstream:
 - `src/text/layouter.rs` breaks lines the CJK way: word bounds split every CJK character and
   punctuation mark apart, so upstream could start a line with "，" or end one with "（". Closing
   punctuation now joins the segment before it and opening punctuation the one after
-  (`word_lens`, tested in `arco_tests`). Run with `cargo test -p makepad-draw --lib arco_tests`.
+  (`word_lens`), also when a word too wide for a line is cut between its graphemes
+  (`grapheme_lens`); both are tested in `arco_tests`. Run with
+  `cargo test -p makepad-draw --lib arco_tests`.
 - `src/text/mod.rs` leaves out upstream's test module, which no longer compiles, so the tests
   above build.
 - `src/text/font_atlas.rs` adds `FontAtlas::filled` and `FontAtlas::resets`, so the app can

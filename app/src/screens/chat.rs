@@ -513,8 +513,7 @@ pub fn fill_capsules(
 
 /// What the composer tray's footer shows, like Kettu's: the computer and its connection (with
 /// the round trip through a relay), the project, the agent's tightest plan limit, and how full
-/// the conversation's context is. The agent's own limits come first; a conversation without
-/// them falls back to the limits its usage reported.
+/// the conversation's context is. Limits and context are read as the usage page reads them.
 pub fn tray_footer(
     state: &AppState,
     project: Option<&str>,
@@ -525,13 +524,8 @@ pub fn tray_footer(
         return TrayFooter::default();
     };
     let session = &active.session;
-    let agent_limits = agent_id
-        .and_then(|id| session.agents.iter().find(|agent| agent.id == id))
-        .map(|agent| agent.rate_limits.as_slice())
-        .filter(|limits| !limits.is_empty());
-    let limits = agent_limits
-        .or_else(|| usage.map(|usage| usage.rate_limits.as_slice()))
-        .unwrap_or_default();
+    let agent = agent_id.and_then(|id| session.agents.iter().find(|agent| agent.id == id));
+    let (limits, _) = prompt_input::conversation_limits(usage, agent);
     TrayFooter {
         host: active.record.label.clone(),
         latency_ms: active

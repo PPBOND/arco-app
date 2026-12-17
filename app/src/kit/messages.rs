@@ -1481,7 +1481,7 @@ fn hide_pictures(cx: &mut Cx, row: &WidgetRef, slots: usize) {
 
 /// Lets go of a picture's texture: the image's own and the one its last draw handed to the
 /// shader, which a hidden image never draws again to clear.
-fn release_picture(cx: &mut Cx, image: &ImageRef) {
+pub(crate) fn release_picture(cx: &mut Cx, image: &ImageRef) {
     image.set_texture(cx, None);
     if let Some(mut inner) = image.borrow_mut() {
         inner.draw_bg.draw_vars.empty_texture(0);

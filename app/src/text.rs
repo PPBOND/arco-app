@@ -15,6 +15,19 @@ pub const PART_WEIGHT: usize = 192;
 const BUDGET: usize = PART_WEIGHT * 8;
 
 const BREAK: usize = 112;
+
+/// Punctuation that closes or ends something, which no line starts with. The same set as the
+/// line breaking of `third_party/makepad-draw/src/text/layouter.rs`: a part starts a new row, so
+/// a cut between parts must follow the rule too.
+fn no_break_before(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '】' | '》' | '〉'
+            | '〕' | '］' | '｝' | '〗' | '〙' | '〛' | '”' | '’' | '…' | '‥' | '・' | '·'
+            | '％' | '．' | ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '%'
+    )
+}
+
 fn char_cost(ch: char) -> usize {
     match ch {
         '\n' => BREAK,
@@ -362,7 +375,8 @@ fn sentences(line: &str, limit: usize) -> Vec<String> {
     let mut weight = 0;
     // The weight of the piece pushed last.
     let mut last_weight = 0;
-    for ch in line.chars() {
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
         let width = char_cost(ch);
         // A space right after a cut stays with the piece before it, where the end of a line
         // hides it, instead of indenting the next piece.
@@ -376,13 +390,34 @@ fn sentences(line: &str, limit: usize) -> Vec<String> {
             continue;
         }
         if weight + width > limit {
-            last_weight = weight;
+            // A piece starts a row, and no row starts with a closing mark: the character
+            // before the mark goes along into the next piece, which keeps both under the limit.
+            // So does a cut inside a character: a mark joining the one before it.
+            let mut carried = String::new();
+            if no_break_before(ch) || joins_previous(ch) || piece.ends_with('\u{200D}') {
+                // Closing marks before it go along too, up to a character that can start a row.
+                loop {
+                    let more = take_last_character(&mut piece);
+                    if more.is_empty() {
+                        break;
+                    }
+                    carried.insert_str(0, &more);
+                    if !carried.starts_with(no_break_before) {
+                        break;
+                    }
+                }
+            }
+            let carried_weight = eighths(&carried);
+            last_weight = weight - carried_weight;
             out.push(std::mem::take(&mut piece));
-            weight = 0;
+            piece = carried;
+            weight = carried_weight;
         }
         piece.push(ch);
         weight += width;
-        if ENDS.contains(&ch) && weight * 4 >= limit * 3 {
+        // Nor is a sentence cut off from a closing mark that follows its end.
+        let closing_next = chars.peek().copied().is_some_and(no_break_before);
+        if ENDS.contains(&ch) && weight * 4 >= limit * 3 && !closing_next {
             last_weight = weight;
             out.push(std::mem::take(&mut piece));
             weight = 0;
@@ -392,6 +427,33 @@ fn sentences(line: &str, limit: usize) -> Vec<String> {
         out.push(piece);
     }
     out
+}
+
+/// A mark that belongs to the character before it: an accent, a variation selector, an emoji's
+/// skin tone or the joiner between the parts of an emoji.
+fn joins_previous(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}'
+    )
+}
+
+/// Takes the last character off `piece`, with the marks that join it, unless it is all the
+/// piece holds.
+fn take_last_character(piece: &mut String) -> String {
+    let mut start = piece.len();
+    let mut chars = piece.char_indices().rev().peekable();
+    while let Some((index, ch)) = chars.next() {
+        start = index;
+        let joined_to_previous = chars.peek().is_some_and(|&(_, before)| before == '\u{200D}');
+        if !joins_previous(ch) && !joined_to_previous {
+            break;
+        }
+    }
+    if start == 0 {
+        return String::new();
+    }
+    piece.split_off(start)
 }
 
 #[cfg(test)]
@@ -416,6 +478,29 @@ mod tests {
         }
         let fence = format!("```{}\nx\n```", chinese(800));
         assert!(markdown_parts(&fence).iter().all(|part| weight(part) <= PART_WEIGHT));
+    }
+
+    /// No part starts with a closing mark: the character before it goes along, and no part
+    /// grows past the weight for it.
+    #[test]
+    fn no_part_starts_with_a_closing_mark() {
+        for text in [
+            format!("{}，乙", "甲".repeat(192)),
+            format!("{}」，乙", "甲".repeat(191)),
+            format!("{}。」{}", chinese(150), chinese(200)),
+            format!("{}a\u{301}，b", "甲".repeat(191)),
+        ] {
+            let parts = plain_parts(&text);
+            assert!(parts.len() > 1, "{text}");
+            assert_eq!(parts.concat(), text);
+            for part in &parts {
+                assert!(!part.starts_with(no_break_before), "{part}");
+                assert!(weight(part) <= PART_WEIGHT, "{}", weight(part));
+            }
+        }
+        // The accent stays with its letter.
+        let parts = plain_parts(&format!("{}a\u{301}，b", "甲".repeat(191)));
+        assert!(parts[1].starts_with("a\u{301}，"), "{:?}", parts[1]);
     }
 
     #[test]

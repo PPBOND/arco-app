@@ -1714,6 +1714,18 @@ fn settling_before_a_disconnect_puts_unanswered_edits_back_into_the_drafts() {
     assert_eq!(notices(&mut session)[0].0, NoticeKind::Info);
 }
 
+/// Nothing is taken out of the conversation while the saved drafts cannot be read: the
+/// message could not be put back next to them.
+#[test]
+fn no_message_is_taken_back_while_the_drafts_are_held() {
+    let mut session = viewing(history());
+    with_queue(&mut session, vec![queued("q1", text("Queued"))]);
+    session.hold_drafts();
+    assert_eq!(session.edit_queued("q1"), Err(Refusal::DraftsUnread));
+    assert_eq!(session.ask_edit("u2"), Err(Refusal::DraftsUnread));
+    assert!(sent(&mut session).is_empty());
+}
+
 /// The request that takes a message out of the conversation waits until the message is saved
 /// on its way back; when that save fails it is never sent and the message stays where it was.
 #[test]

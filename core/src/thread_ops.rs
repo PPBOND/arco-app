@@ -765,6 +765,7 @@ impl Session {
     /// from that message now: the message opened its turn, and nothing else is on its way back
     /// into the draft or sending from it.
     fn edit_start(&self, item_id: &str) -> Result<(&super::OpenThread, &Item), Refusal> {
+        self.drafts_ready()?;
         let rollback = self
             .open_capabilities()
             .is_some_and(|caps| caps.history_edit.rollback_conversation);
@@ -1516,6 +1517,7 @@ impl Session {
     /// beside those already on their way back, stays queued.
     pub fn edit_queued(&mut self, queue_id: &str) -> Result<(), Refusal> {
         self.ready()?;
+        self.drafts_ready()?;
         let thread = self.thread.as_ref().ok_or(Refusal::NoThread)?;
         thread.check_write()?;
         let message = thread

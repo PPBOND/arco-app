@@ -316,16 +316,7 @@ struct Runtime {
     rejection_handled: bool,
     /// Drafts a disconnect could not write, by host: they hold text an edit or a queued message
     /// took back from the host, so they wait here for the next connection to that host.
-    unsaved: HashMap<String, Unsaved>,
-}
-
-/// A host's drafts as a disconnect could not write them.
-struct Unsaved {
-    drafts: BTreeMap<String, Draft>,
-    /// The saved drafts could not be read during that connection, so these are not all of the
-    /// host's drafts: the next connection adds the saved ones to them instead of writing over
-    /// them.
-    without_saved: bool,
+    unsaved: HashMap<String, BTreeMap<String, Draft>>,
 }
 
 #[derive(Live, LiveHook)]
@@ -1409,23 +1400,20 @@ impl App {
         // what the next save writes.
         let unsaved = runtime.unsaved.remove(&record.id);
         let leftover = unsaved.is_some();
-        let (drafts, saved_too) = match unsaved {
-            Some(unsaved) if unsaved.without_saved => (unsaved.drafts, Some(drafts)),
-            Some(unsaved) => (unsaved.drafts, None),
-            None => (drafts, None),
-        };
+        // Saved drafts that cannot be read hold the session's drafts until a save reads them;
+        // what was read of them is not all of them, so none of it is used.
+        let held = unsaved.is_none() && store.is_held();
+        let drafts = unsaved.unwrap_or(drafts);
         // Messages saved on their way back go into their drafts now; the next save writes them
         // there.
-        let returned = drafts
-            .values()
-            .chain(saved_too.iter().flat_map(BTreeMap::values))
-            .any(|draft| !draft.returning.is_empty());
-        session.import_drafts(drafts);
-        if let Some(saved) = saved_too {
-            session.merge_drafts(saved);
+        let returned = drafts.values().any(|draft| !draft.returning.is_empty());
+        if held {
+            session.hold_drafts();
+        } else {
+            session.import_drafts(drafts);
         }
-        runtime.saved_revision =
-            (problem.is_none() && !leftover && !returned).then(|| session.drafts_revision());
+        runtime.saved_revision = (problem.is_none() && !leftover && !returned && !held)
+            .then(|| session.drafts_revision());
         runtime.drafts = Some(store);
         runtime.save_reported = false;
         runtime.connection = Some(connection);
@@ -2249,8 +2237,8 @@ impl App {
 
     /// Writes the active host's drafts if they changed since the last write. `durable` makes
     /// the data reach storage before the call returns. Saved drafts that could not be read when
-    /// the host connected are read again first and join what was typed since; until they can be
-    /// read, nothing is written over them.
+    /// the host connected are read again first; until they can be read, nothing is written over
+    /// them, and the session takes no input.
     fn save_drafts(&mut self, durable: bool) -> Result<(), String> {
         self.reload_held_drafts();
         let (Some(runtime), Some(active)) = (self.runtime.as_mut(), self.state.active.as_ref())
@@ -2272,8 +2260,8 @@ impl App {
         Ok(())
     }
 
-    /// Reads the saved drafts again when they could not be read before, and adds them to the
-    /// session's.
+    /// Reads the saved drafts again when they could not be read before, and gives a held
+    /// session its drafts.
     fn reload_held_drafts(&mut self) {
         let (Some(runtime), Some(active)) = (self.runtime.as_mut(), self.state.active.as_mut())
         else {
@@ -2282,7 +2270,11 @@ impl App {
         let Some((drafts, problem)) = runtime.drafts.as_mut().and_then(DraftStore::reload) else {
             return;
         };
-        active.session.merge_drafts(drafts);
+        // A held session had nothing in its drafts: they are the saved ones now. Drafts a
+        // disconnect left in memory are newer than the file, which only needed reading.
+        if active.session.drafts_held() {
+            active.session.import_drafts(drafts);
+        }
         runtime.saved_revision = None;
         if let Some(problem) = problem {
             self.state.toast(problem, true);
@@ -2296,14 +2288,13 @@ impl App {
         else {
             return;
         };
-        let without_saved = runtime.drafts.as_ref().is_some_and(DraftStore::is_held);
-        runtime.unsaved.insert(
-            active.record.id.clone(),
-            Unsaved {
-                drafts: active.session.export_drafts(),
-                without_saved,
-            },
-        );
+        // Held drafts never took anything in: the saved ones are all there is.
+        if active.session.drafts_held() {
+            return;
+        }
+        runtime
+            .unsaved
+            .insert(active.record.id.clone(), active.session.export_drafts());
         self.state.toast(
             trf!(
                 "草稿没能写入这台手机：{error}。它们留在内存里，重新连接这台电脑时会再保存；在此之前别关闭应用。",

@@ -2351,71 +2351,57 @@ fn a_late_composer_edit_keeps_what_came_back_into_the_draft() {
     let mut session = Session::new("device-1");
     // A message came back ahead of "old" while the composer still showed "old".
     session.set_draft_text("t", "removed\n\nold");
-    session.edit_draft_text("t", "old", "oldX");
+    assert!(session.edit_draft_text("t", "old", "oldX"));
     assert_eq!(session.draft("t").unwrap().text, "removed\n\noldX");
     // An empty composer: what was typed follows what arrived.
     session.set_draft_text("u", "removed");
-    session.edit_draft_text("u", "", "X");
+    assert!(session.edit_draft_text("u", "", "X"));
     assert_eq!(session.draft("u").unwrap().text, "removed\n\nX");
     session.set_draft_text("v", "/review ");
-    session.edit_draft_text("v", "", "now");
+    assert!(session.edit_draft_text("v", "", "now"));
     assert_eq!(session.draft("v").unwrap().text, "/review now");
     // Up to date, the edit is the text.
-    session.edit_draft_text("v", "/review now", "/review later");
+    assert!(session.edit_draft_text("v", "/review now", "/review later"));
     assert_eq!(session.draft("v").unwrap().text, "/review later");
     // No single place for it: the draft stays as it is.
     session.set_draft_text("w", "ab ab");
-    session.edit_draft_text("w", "ab", "abc");
+    assert!(!session.edit_draft_text("w", "ab", "abc"));
     assert_eq!(session.draft("w").unwrap().text, "ab ab");
     session.set_draft_text("w", "");
-    session.edit_draft_text("w", "sent", "sentX");
+    assert!(!session.edit_draft_text("w", "sent", "sentX"));
     assert_eq!(session.draft("w").unwrap().text, "");
 }
 
-/// Saved drafts read only after the session began join what was typed meanwhile: the saved
-/// text goes first, a saved receipt still waits for its check, and a message saved on its way
-/// back returns once.
+/// While the saved drafts cannot be read, nothing goes into a draft or leaves from one; once
+/// they are imported they are the drafts as saved, and typing works again.
 #[test]
-fn saved_drafts_read_late_join_what_was_typed_since() {
-    let mut session = Session::new("device-1");
-    session.set_draft_text("t", "typed since");
-    let saved = BTreeMap::from([
-        (
-            "t".to_owned(),
-            Draft {
-                text: "saved".into(),
-                files: vec!["src/a.rs".into()],
-                ..Default::default()
-            },
-        ),
-        (
-            "u".to_owned(),
-            Draft {
-                text: "kept".into(),
-                returning: vec![crate::session::Returning {
-                    token: "x1".into(),
-                    text: "came back".into(),
-                    files: Vec::new(),
-                    images: Vec::new(),
-                    lost: 0,
-                }],
-                ..Default::default()
-            },
-        ),
-    ]);
-    session.merge_drafts(saved);
-    let t = session.draft("t").unwrap();
-    assert_eq!(t.text, "saved\n\ntyped since");
-    assert_eq!(t.files, ["src/a.rs"]);
-    let u = session.draft("u").unwrap();
-    assert_eq!(u.text, "came back\n\nkept");
-    assert!(u.returning.is_empty());
-    assert!(
-        session
-            .take_notices()
-            .iter()
-            .any(|notice| notice.text.contains("查看会话"))
+fn held_drafts_take_no_input_until_the_saved_ones_are_imported() {
+    let mut session = ready();
+    sent(&mut session);
+    session.hold_drafts();
+    assert!(session.drafts_held());
+    session.set_draft_text("t", "typed");
+    assert!(session.draft("t").is_none_or(|draft| draft.text.is_empty()));
+    assert!(!session.edit_draft_text("t", "", "typed"));
+    assert_eq!(
+        session.attach_image("t", "image/png", b"png"),
+        Err(Refusal::DraftsUnread)
     );
+    assert_eq!(session.send(), Err(Refusal::DraftsUnread));
+    assert_eq!(session.start_thread(), Err(Refusal::DraftsUnread));
+    assert_eq!(session.resend_unknown("t"), Err(Refusal::DraftsUnread));
+    assert!(sent(&mut session).is_empty());
+    session.import_drafts(BTreeMap::from([(
+        "t".to_owned(),
+        Draft {
+            text: "saved".into(),
+            ..Default::default()
+        },
+    )]));
+    assert!(!session.drafts_held());
+    assert_eq!(session.draft("t").unwrap().text, "saved");
+    assert!(session.edit_draft_text("t", "saved", "saved!"));
+    assert_eq!(session.draft("t").unwrap().text, "saved!");
 }
 
 /// A message that came back without a sure answer and without some of its pictures says both

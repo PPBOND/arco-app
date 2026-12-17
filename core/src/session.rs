@@ -166,6 +166,9 @@ pub enum Refusal {
     ImageLost,
     /// The draft has no room for the pictures of the message an edit would put back.
     NoImageRoom,
+    /// The saved drafts of this host cannot be read yet: nothing is typed, attached, sent or
+    /// taken back until they can, so nothing has to be fitted together with them afterwards.
+    DraftsUnread,
 }
 
 impl std::fmt::Display for Refusal {
@@ -239,6 +242,10 @@ impl std::fmt::Display for Refusal {
             Self::NoImageRoom => tr!(
                 "输入框放不下这条消息的图片。先移除几张输入框里的图片，再从这里编辑。",
                 "The composer has no room for this message's pictures. Remove some from the composer, then edit from here."
+            ),
+            Self::DraftsUnread => tr!(
+                "保存的草稿暂时读不到，读到之前不能输入、发送或取回消息。",
+                "The saved drafts cannot be read yet. Typing, sending and taking messages back wait until they can."
             ),
         })
     }
@@ -756,6 +763,9 @@ pub struct Session {
     /// Search, archived conversations, folders, Git history and this phone's pairing.
     pub workbench: crate::workbench::Workbench,
     drafts: HashMap<String, Draft>,
+    /// The saved drafts could not be read when the host connected: until the app imports
+    /// them, nothing goes into a draft or leaves from one (see [`Refusal::DraftsUnread`]).
+    drafts_held: bool,
     /// Bumped whenever a draft or receipt changes, so the app writes the drafts file only then.
     drafts_revision: u64,
     notices: Vec<Notice>,
@@ -790,6 +800,7 @@ impl Session {
             files: Files::default(),
             workbench: Default::default(),
             drafts: HashMap::new(),
+            drafts_held: false,
             drafts_revision: 0,
             notices: Vec::new(),
             started: None,
@@ -2160,6 +2171,9 @@ impl Session {
 
     /// Replaces the text of a draft. Ignored while a submit is unresolved.
     pub fn set_draft_text(&mut self, key: &str, text: &str) {
+        if self.drafts_held {
+            return;
+        }
         let draft = self.drafts.entry(key.to_owned()).or_default();
         if draft.is_locked() || draft.text == text {
             return;
@@ -2180,20 +2194,52 @@ impl Session {
     /// have changed since the composer last showed it, for example when a message came back
     /// into it or a command went in front; the edit then applies to the part of the draft it was
     /// made in, never over the whole draft. An edit that has no place in the draft any more is
-    /// dropped, and the composer shows the draft again when it is drawn next.
-    pub fn edit_draft_text(&mut self, key: &str, shown: &str, text: &str) {
-        let current = self.drafts.get(key).map_or("", |draft| draft.text.as_str());
+    /// dropped: `false`, and the composer must show the draft again before it reports more.
+    pub fn edit_draft_text(&mut self, key: &str, shown: &str, text: &str) -> bool {
+        let draft = self.drafts.get(key);
+        if self.drafts_held || draft.is_some_and(Draft::is_locked) {
+            return false;
+        }
+        let current = draft.map_or("", |draft| draft.text.as_str());
         if current == shown {
-            return self.set_draft_text(key, text);
+            self.set_draft_text(key, text);
+            return true;
         }
-        if let Some(rebased) = rebase_edit(current, shown, text) {
-            self.set_draft_text(key, &rebased);
+        match rebase_edit(current, shown, text) {
+            Some(rebased) => {
+                self.set_draft_text(key, &rebased);
+                true
+            }
+            None => false,
         }
+    }
+
+    /// The saved drafts could not be read yet: see [`Refusal::DraftsUnread`].
+    pub fn drafts_held(&self) -> bool {
+        self.drafts_held
+    }
+
+    fn drafts_ready(&self) -> Result<(), Refusal> {
+        if self.drafts_held {
+            Err(Refusal::DraftsUnread)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Holds the drafts until the app has read the saved ones and imported them with
+    /// [`Self::import_drafts`].
+    pub fn hold_drafts(&mut self) {
+        self.drafts_held = true;
+        self.touch();
     }
 
     /// Attaches a host file by its path inside the project. The `@path` mention goes into the
     /// text, which reaches the agent as typed; the `file` block is only a hint next to it.
     pub fn attach_file(&mut self, key: &str, path: &str) {
+        if self.drafts_held {
+            return;
+        }
         let draft = self.drafts.entry(key.to_owned()).or_default();
         if draft.is_locked() || draft.files.iter().any(|known| known == path) {
             return;
@@ -2219,6 +2265,9 @@ impl Session {
         mime_type: &str,
         bytes: &[u8],
     ) -> Result<(), Refusal> {
+        if self.drafts_held {
+            return Err(Refusal::DraftsUnread);
+        }
         if !IMAGE_TYPES.contains(&mime_type) || bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             return Err(Refusal::BadImage);
         }
@@ -2310,6 +2359,7 @@ impl Session {
     /// asks about the same `clientMessageId` and delivers nothing.
     pub fn send_as(&mut self, mode: SendMode) -> Result<(), Refusal> {
         self.ready()?;
+        self.drafts_ready()?;
         let thread = self.thread.as_ref().ok_or(Refusal::NoThread)?;
         thread.check_write()?;
         if thread.option_change.is_some() || thread.ops.restoring() {
@@ -2514,6 +2564,7 @@ impl Session {
     /// was meant for, under a new `clientMessageId`. The user confirmed the duplicate risk.
     pub fn resend_unknown(&mut self, key: &str) -> Result<(), Refusal> {
         self.ready()?;
+        self.drafts_ready()?;
         // Like a first send, it waits for an edit or a file rewind of its conversation.
         if self
             .thread
@@ -2601,42 +2652,14 @@ impl Session {
     /// the host may have taken them out of the conversation, so they go back into their drafts
     /// with a note to check, and nothing is sent again.
     pub fn import_drafts(&mut self, mut drafts: BTreeMap<String, Draft>) {
+        self.drafts_held = false;
         self.return_unanswered(&mut drafts);
         self.drafts.extend(drafts);
         if self.link == Link::Ready {
             self.recover_attempts();
         }
         self.drafts_changed();
-    }
-
-    /// Adds saved drafts that could only be read after this session began, so the user may
-    /// have typed into some of them meanwhile. Nothing is dropped: what was saved goes ahead of
-    /// what was typed since, like a message taken back, a saved receipt still waits for its
-    /// check, and messages saved on their way back return as after a restart.
-    pub fn merge_drafts(&mut self, mut drafts: BTreeMap<String, Draft>) {
-        self.return_unanswered(&mut drafts);
-        let mut dropped = 0;
-        for (key, saved) in drafts {
-            match self.drafts.get_mut(&key) {
-                Some(draft) => dropped += merge_saved(draft, saved),
-                None => {
-                    self.drafts.insert(key, saved);
-                }
-            }
-        }
-        if dropped > 0 {
-            self.notify(
-                NoticeKind::Info,
-                trf!(
-                    "读回的草稿里放不下 {dropped} 张后来添加的图片，请重新添加。",
-                    "{dropped} picture(s) added since did not fit beside the saved drafts. Add them again."
-                ),
-            );
-        }
-        if self.link == Link::Ready {
-            self.recover_attempts();
-        }
-        self.drafts_changed();
+        self.touch();
     }
 
     // --- controls -------------------------------------------------------------------------
@@ -3074,6 +3097,7 @@ impl Session {
     /// message. The receipt keeps the agent, folder and options it was sent with.
     pub fn start_thread(&mut self) -> Result<(), Refusal> {
         self.ready()?;
+        self.drafts_ready()?;
         let form = &self.new_thread;
         let (Some(cwd), Some(agent_id)) = (form.cwd.clone(), form.agent_id.clone()) else {
             return Err(Refusal::NoAgent);
@@ -3323,57 +3347,6 @@ fn rebase_edit(current: &str, shown: &str, text: &str) -> Option<String> {
         &current[..at],
         &current[at + shown.len()..]
     ))
-}
-
-/// Puts a saved draft that was read late into the draft typed meanwhile: the saved text first,
-/// then the files and pictures of both, the saved ones first and as many pictures as a draft
-/// holds, and the saved receipt when the typed draft has none. Returns how many of the typed
-/// draft's pictures did not fit.
-fn merge_saved(draft: &mut Draft, saved: Draft) -> usize {
-    let Draft {
-        text,
-        files,
-        inserted,
-        images,
-        attempt,
-        returning,
-    } = saved;
-    if draft.text != text {
-        draft.text = [text.as_str(), draft.text.as_str()]
-            .into_iter()
-            .filter(|part| !part.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-    }
-    let union = |first: Vec<String>, then: &mut Vec<String>| {
-        let mut all = first;
-        for item in then.drain(..) {
-            if !all.contains(&item) {
-                all.push(item);
-            }
-        }
-        all
-    };
-    draft.files = union(files, &mut draft.files);
-    draft.inserted = union(inserted, &mut draft.inserted);
-    let mut all = images;
-    let mut dropped = 0;
-    for image in draft.images.drain(..) {
-        if all.iter().any(|kept| kept.id == image.id) {
-            continue;
-        }
-        if all.len() < MAX_IMAGES {
-            all.push(image);
-        } else {
-            dropped += 1;
-        }
-    }
-    draft.images = all;
-    if draft.attempt.is_none() {
-        draft.attempt = attempt;
-    }
-    draft.returning.extend(returning);
-    dropped
 }
 
 fn without_mention(text: &str, mention: &str) -> String {

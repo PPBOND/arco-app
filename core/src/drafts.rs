@@ -172,9 +172,8 @@ impl DraftStore {
         match serde_json::from_slice(&bytes) {
             Ok(drafts) => (drafts, None),
             Err(error) => {
-                let kept = self.path.with_extension("json.unreadable");
-                let problem = match self.keep_aside(&kept) {
-                    Ok(()) => trf!(
+                let problem = match self.keep_aside() {
+                    Ok(kept) => trf!(
                         "保存的草稿无法识别（{error}），已另存为 {}。",
                         "The saved drafts were unreadable ({error}) and were kept as {}.",
                         kept.display()
@@ -192,22 +191,37 @@ impl DraftStore {
         }
     }
 
-    /// Moves an unreadable drafts file to `kept` and its pictures' folder beside it, so that
-    /// neither the next save nor the clean-up after it touches them.
-    fn keep_aside(&self, kept: &Path) -> io::Result<()> {
-        fs::rename(&self.path, kept)?;
-        let mut folder = self.images.with_extension("images.unreadable");
+    /// Moves an unreadable drafts file and its pictures' folder aside, as a pair under one
+    /// unused name, so that neither the next save nor the clean-up after it touches them and an
+    /// earlier pair stays as it was. The pictures go first and come back if the file cannot
+    /// follow them: nothing is left half moved. Returns where the file went.
+    fn keep_aside(&self) -> io::Result<PathBuf> {
         let mut tries = 1;
-        while folder.exists() {
+        let (kept, folder) = loop {
+            let suffix = if tries == 1 {
+                "unreadable".to_owned()
+            } else {
+                format!("unreadable-{tries}")
+            };
+            let kept = self.path.with_extension(format!("json.{suffix}"));
+            let folder = self.images.with_extension(format!("images.{suffix}"));
+            if !kept.exists() && !folder.exists() {
+                break (kept, folder);
+            }
             tries += 1;
-            folder = self
-                .images
-                .with_extension(format!("images.unreadable-{tries}"));
+        };
+        let moved = match fs::rename(&self.images, &folder) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = fs::rename(&self.path, &kept) {
+            if moved {
+                let _ = fs::rename(&folder, &self.images);
+            }
+            return Err(error);
         }
-        match fs::rename(&self.images, &folder) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
+        Ok(kept)
     }
 
     fn read_image(&self, id: &str) -> io::Result<String> {
@@ -265,7 +279,8 @@ impl DraftStore {
                 self.synced.insert(id.to_owned());
             }
         } else if durable && !self.synced.contains(id) {
-            fs::File::open(&path)?.sync_all()?;
+            // Windows flushes only through a handle that may write; this one truncates nothing.
+            fs::OpenOptions::new().write(true).open(&path)?.sync_all()?;
             self.synced.insert(id.to_owned());
         }
         Ok(())
@@ -649,5 +664,46 @@ mod tests {
         assert_eq!(fs::read_to_string(kept.join("cc33")).unwrap(), "Qw==");
         later.save(&drafts("New"), false).unwrap();
         assert!(kept.join("cc33").exists());
+    }
+
+    /// Pictures read back from disk are flushed again through a handle that may write: on
+    /// Windows a read-only one refuses, which stopped every durable save after a restart.
+    #[test]
+    fn a_durable_save_flushes_pictures_read_back_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DraftStore::new(dir.path(), "abc");
+        let mut saved = drafts("Again");
+        saved.get_mut("fake:a").unwrap().images = vec![image("dd44", "RA==")];
+        store.save(&saved, false).unwrap();
+        let mut later = DraftStore::new(dir.path(), "abc");
+        let (mut loaded, _) = later.load();
+        loaded.get_mut("fake:a").unwrap().text = "Again!".into();
+        later.save(&loaded, true).unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("drafts-abc.images").join("dd44")).unwrap(), "RA==");
+    }
+
+    /// Each unreadable file is kept aside with its pictures under a name of its own, so a second
+    /// one never takes the place of the first.
+    #[test]
+    fn unreadable_files_are_kept_aside_in_pairs_that_never_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        for (round, data) in [(1, "QQ=="), (2, "Qg==")] {
+            let mut store = DraftStore::new(dir.path(), "abc");
+            let mut saved = drafts("Pair");
+            saved.get_mut("fake:a").unwrap().images = vec![image("ee55", data)];
+            store.save(&saved, false).unwrap();
+            fs::write(store.path(), format!("{{ broken {round}")).unwrap();
+            let (_, problem) = DraftStore::new(dir.path(), "abc").load();
+            assert!(problem.unwrap().contains("另存"));
+        }
+        let first = dir.path().join("drafts-abc.json.unreadable");
+        let second = dir.path().join("drafts-abc.json.unreadable-2");
+        assert_eq!(fs::read_to_string(first).unwrap(), "{ broken 1");
+        assert_eq!(fs::read_to_string(second).unwrap(), "{ broken 2");
+        let pictures = |suffix: &str| {
+            fs::read_to_string(dir.path().join(format!("drafts-abc.images.{suffix}")).join("ee55")).unwrap()
+        };
+        assert_eq!(pictures("unreadable"), "QQ==");
+        assert_eq!(pictures("unreadable-2"), "Qg==");
     }
 }

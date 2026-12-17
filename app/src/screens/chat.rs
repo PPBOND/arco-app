@@ -15,7 +15,8 @@ use arco_mobile_core::{
     options,
     proto::{ContentBlock, RequestBody, ThreadStatus, ThreadUsage},
     session::{
-        Delivery, Draft, OpenThread, SendMode, Session, Suggestion, accept_mention, mention_at,
+        Delivery, Draft, OpenThread, Refusal, SendMode, Session, Suggestion, accept_mention,
+        mention_at,
     },
     tr, trf,
 };
@@ -376,10 +377,10 @@ pub struct ChatScreen {
     /// Where the `@` word of the suggestions sits in the composer text: its `@` and the caret.
     #[rust]
     mention_span: Option<(usize, usize)>,
-    /// The conversation whose draft the composer shows and the text it last showed: an edit
-    /// reported before the composer caught up with a changed draft is made on that text.
+    /// What the composer last showed of the conversation's draft; `None` until it shows the
+    /// draft again after an edit it reported could not be made.
     #[rust]
-    composer: Option<(String, String)>,
+    composer: Option<super::Shown>,
     /// The find bar was open when last filled, so opening it focuses the field once.
     #[rust]
     find_open: bool,
@@ -627,15 +628,16 @@ impl Widget for ChatScreen {
                 if thread.ops.mentions.query != query {
                     intents.push(AppAction::Chat(ChatAction::Mention(query)));
                 }
-                let shown = match self.composer.take() {
-                    Some((key, shown)) if key == thread_id => shown,
-                    _ => session
-                        .draft(&thread_id)
-                        .map(|draft| draft.text.clone())
-                        .unwrap_or_default(),
-                };
-                session.edit_draft_text(&thread_id, &shown, &text);
-                self.composer = Some((thread_id, text));
+                // An edit is made on what the composer showed; one that cannot be, or comes
+                // before the composer showed this draft, is dropped, and the composer shows the
+                // draft again before it takes more.
+                self.composer =
+                    super::composer_edit(self.composer.take(), &thread_id, text, |shown, text| {
+                        session.edit_draft_text(&thread_id, shown, text)
+                    });
+                if self.composer.is_none() {
+                    self.filled = None;
+                }
                 // The send button follows the text.
                 self.redraw(cx);
             }
@@ -757,6 +759,21 @@ impl Widget for ChatScreen {
                     label: (*label).to_owned(),
                 });
             }
+        }
+        // A send takes the draft as the composer showed it: a draft that changed in the
+        // meantime is shown first, and the user sends again.
+        if intents
+            .iter()
+            .any(|intent| matches!(intent, AppAction::Send(_)))
+            && !thread_id.as_deref().is_some_and(|key| {
+                self.composer
+                    .as_ref()
+                    .is_some_and(|shown| shown.shows(key, state.session().and_then(|s| s.draft(key))))
+            })
+        {
+            intents.retain(|intent| !matches!(intent, AppAction::Send(_)));
+            self.filled = None;
+            self.redraw(cx);
         }
         for intent in intents {
             cx.widget_action(uid, &scope.path, intent);
@@ -991,15 +1008,24 @@ impl ChatScreen {
         let text = prompt.text();
         // The text moved on since the menu was drawn: leave it alone.
         text.get(at..caret).filter(|word| word.starts_with('@'))?;
-        let (text, caret) = accept_mention(&text, at, caret, &suggestion.insert);
         let session = state.session_mut()?;
         let thread_id = session.thread.as_ref()?.id.clone();
-        session.set_draft_text(&thread_id, &text);
+        // Like typing, the entry goes in where the composer showed the `@` word.
+        let shown = self
+            .composer
+            .take()
+            .filter(|shown| shown.key == thread_id && shown.text == text);
+        let (chosen, caret) = accept_mention(&text, at, caret, &suggestion.insert);
+        if !shown.is_some_and(|shown| session.edit_draft_text(&thread_id, &shown.text, &chosen)) {
+            self.filled = None;
+            self.redraw(cx);
+            return None;
+        }
         if let Some(path) = &suggestion.path {
             session.attach_file(&thread_id, path);
         }
-        prompt.set_text_at(cx, &text, caret);
-        self.composer = Some((thread_id, text));
+        prompt.set_text_at(cx, &chosen, caret);
+        self.composer = Some(super::Shown::of(&thread_id, session.draft(&thread_id)).typed(chosen));
         self.redraw(cx);
         Some(AppAction::Chat(ChatAction::Mention(None)))
     }
@@ -1189,21 +1215,32 @@ impl ChatScreen {
                         && !thread.ops.restoring()
                 }
             };
+        // Saved drafts that cannot be read yet take no input; stopping a turn still works.
+        let held = session.drafts_held();
+        let enabled = enabled && (task == Task::Stop || !held);
         let prompt = self.prompt_input(ids!(prompt));
-        prompt.configure(cx, task, enabled, draft.is_locked(), in_flight(draft));
+        prompt.configure(
+            cx,
+            task,
+            enabled,
+            draft.is_locked() || held,
+            in_flight(draft),
+        );
         prompt.set_stop(
             cx,
             active && task != Task::Stop,
             ready && !thread.interrupting,
         );
-        prompt.set_placeholder(
-            cx,
-            placeholder(session, thread, state.is_ready(), resumable),
-        );
+        let hint = if held {
+            Refusal::DraftsUnread.to_string()
+        } else {
+            placeholder(session, thread, state.is_ready(), resumable).to_string()
+        };
+        prompt.set_placeholder(cx, &hint);
         if prompt.text() != draft.text {
             prompt.set_text(cx, &draft.text);
         }
-        self.composer = Some((thread.id.clone(), draft.text.clone()));
+        self.composer = Some(super::Shown::of(&thread.id, Some(draft)));
         prompt.set_attachments(cx, &draft.files, &draft.images);
         let cwd_known = summary.and_then(|summary| summary.cwd.as_ref()).is_some();
         let images = state.phone && summary.is_some_and(|s| session.accepts_images(&s.agent_id));

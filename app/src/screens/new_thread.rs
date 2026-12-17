@@ -4,7 +4,7 @@
 use arco_mobile_core::{
     options,
     proto::AuthState,
-    session::{Delivery, Draft},
+    session::{Delivery, Draft, Refusal},
     tr, trf,
 };
 use makepad_widgets::*;
@@ -302,10 +302,10 @@ pub struct NewThreadScreen {
     /// The screen's width the one-line texts were last shortened to.
     #[rust]
     width: f64,
-    /// The draft the composer shows and the text it last showed: an edit reported before the
-    /// composer caught up with a changed draft is made on that text.
+    /// What the composer last showed of the form's draft; `None` until it shows the draft
+    /// again after an edit it reported could not be made.
     #[rust]
-    composer: Option<(String, String)>,
+    composer: Option<super::Shown>,
     /// The sheet's rows and what each does, built with the form.
     #[rust]
     sheet_rows: Vec<SheetRow>,
@@ -437,15 +437,15 @@ impl Widget for NewThreadScreen {
                 .and_then(AppState::session_mut)
             && let Some(key) = session.new_thread_draft_key()
         {
-            let shown = match self.composer.take() {
-                Some((shown_key, shown)) if shown_key == key => shown,
-                _ => session
-                    .draft(&key)
-                    .map(|draft| draft.text.clone())
-                    .unwrap_or_default(),
-            };
-            session.edit_draft_text(&key, &shown, &text);
-            self.composer = Some((key, text));
+            // As in a conversation: an edit is made on what the composer showed, or dropped
+            // until the composer shows the draft again.
+            self.composer =
+                super::composer_edit(self.composer.take(), &key, text, |shown, text| {
+                    session.edit_draft_text(&key, shown, text)
+                });
+            if self.composer.is_none() {
+                self.filled = None;
+            }
             self.redraw(cx);
         }
         let Some(state) = scope.data.get::<AppState>() else {
@@ -519,6 +519,24 @@ impl Widget for NewThreadScreen {
         if state.picker.as_ref().is_some_and(Picker::on_new_thread) {
             let list = self.portal_list(ids!(picker.list));
             intents.extend(sheet::tapped_hits(&list, actions, &self.sheet_hits));
+        }
+        // A start takes the draft as the composer showed it, as a send does.
+        if intents
+            .iter()
+            .any(|intent| matches!(intent, AppAction::StartThread))
+        {
+            let session = state.session();
+            let key = session.and_then(|session| session.new_thread_draft_key());
+            let as_shown = key.is_some_and(|key| {
+                self.composer.as_ref().is_some_and(|shown| {
+                    shown.shows(&key, session.and_then(|session| session.draft(&key)))
+                })
+            });
+            if !as_shown {
+                intents.retain(|intent| !matches!(intent, AppAction::StartThread));
+                self.filled = None;
+                self.redraw(cx);
+            }
         }
         for intent in intents {
             cx.widget_action(uid, &scope.path, intent);
@@ -794,15 +812,28 @@ impl NewThreadScreen {
             && !draft.is_locked()
             && (!form.loading || form.selected.is_empty());
         let busy = matches!(delivery, Some(Delivery::Sending | Delivery::Checking));
-        prompt.configure(cx, Task::Send, enabled, draft.is_locked(), busy);
+        // Saved drafts that cannot be read yet take no input.
+        let held = session.drafts_held();
+        prompt.configure(
+            cx,
+            Task::Send,
+            enabled && !held,
+            draft.is_locked() || held,
+            busy,
+        );
         prompt.set_stop(cx, false, false);
-        prompt.set_placeholder(cx, tr!("描述你要智能体做的事", "Tell the agent what to do"));
+        let hint = if held {
+            Refusal::DraftsUnread.to_string()
+        } else {
+            tr!("描述你要智能体做的事", "Tell the agent what to do").to_owned()
+        };
+        prompt.set_placeholder(cx, &hint);
         if prompt.text() != draft.text {
             prompt.set_text(cx, &draft.text);
         }
         self.composer = session
             .new_thread_draft_key()
-            .map(|key| (key, draft.text.clone()));
+            .map(|key| super::Shown::of(&key, form_draft(state)));
         prompt.set_attachments(cx, &draft.files, &draft.images);
         prompt.set_plus_visible(cx, form.cwd.is_some() && !draft.is_locked());
         let fallback = chosen.map(|agent| agent.name.as_str());

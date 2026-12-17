@@ -1,6 +1,7 @@
 //! One widget per screen. Each reads [`AppState`](crate::state::AppState) through `Scope` when it
 //! draws and reports what the user asked for as an [`AppAction`](crate::state::AppAction).
 
+use arco_mobile_core::session::Draft;
 use makepad_widgets::*;
 
 pub mod chat;
@@ -59,6 +60,55 @@ pub fn tapped_rows(list: &PortalListRef, actions: &Actions) -> Vec<(usize, Widge
         .collect()
 }
 
+/// What a composer last showed of its draft. An edit it reports is made on this text, and a
+/// send leaves only while the draft is still what was shown, so nothing the user has not seen
+/// goes out with it, such as a message that came back into the draft a moment before.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Shown {
+    pub key: String,
+    pub text: String,
+    files: Vec<String>,
+    images: Vec<String>,
+}
+
+impl Shown {
+    /// The draft `key` as the composer shows it now; no draft shows as an empty one.
+    pub fn of(key: &str, draft: Option<&Draft>) -> Self {
+        Self {
+            key: key.to_owned(),
+            text: draft.map(|draft| draft.text.clone()).unwrap_or_default(),
+            files: draft.map(|draft| draft.files.clone()).unwrap_or_default(),
+            images: draft
+                .map(|draft| draft.images.iter().map(|image| image.id.clone()).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The draft `key` is still what was shown.
+    pub fn shows(&self, key: &str, draft: Option<&Draft>) -> bool {
+        *self == Self::of(key, draft)
+    }
+
+    /// What the composer shows after the user typed `text` into it.
+    pub fn typed(self, text: String) -> Self {
+        Self { text, ..self }
+    }
+}
+
+/// Makes the composer's edit, from what it showed of the draft `key` to `text`, with `edit`
+/// (the session's `edit_draft_text`), and returns what the composer shows next. `None` when the
+/// edit had no place in the draft or came before the composer showed this draft: no later edit
+/// is then made on a text the draft does not hold, until the composer shows the draft again.
+pub fn composer_edit(
+    shown: Option<Shown>,
+    key: &str,
+    text: String,
+    edit: impl FnOnce(&str, &str) -> bool,
+) -> Option<Shown> {
+    let shown = shown.filter(|shown| shown.key == key)?;
+    edit(&shown.text, &text).then(|| shown.typed(text))
+}
+
 /// `path` shortened from the left to at most `max` characters, so the end of a deep project
 /// path stays readable on one line.
 pub fn tail(path: &str, max: usize) -> String {
@@ -104,5 +154,44 @@ pub fn ago(ms: i64) -> String {
         60..3600 => trf!("{} 分钟前", "{} min ago", seconds / 60),
         3600..86_400 => trf!("{} 小时前", "{} h ago", seconds / 3600),
         _ => trf!("{} 天前", "{} d ago", seconds / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use arco_mobile_core::session::Session;
+
+    use super::{Shown, composer_edit};
+
+    /// A message came back ahead of "a" while the composer still showed "a". Two late edits in
+    /// a row must not reach it: the first has no single place, and the second comes before the
+    /// composer showed the draft again.
+    #[test]
+    fn late_edits_in_a_row_never_reach_what_came_back() {
+        let mut session = Session::new("device");
+        session.set_draft_text("t", "a");
+        let shown = Some(Shown::of("t", session.draft("t")));
+        session.set_draft_text("t", "ab\n\na");
+        let shown = composer_edit(shown, "t", "ab".into(), |shown, text| {
+            session.edit_draft_text("t", shown, text)
+        });
+        assert!(shown.is_none());
+        let shown = composer_edit(shown, "t", String::new(), |shown, text| {
+            session.edit_draft_text("t", shown, text)
+        });
+        assert!(shown.is_none());
+        assert_eq!(session.draft("t").unwrap().text, "ab\n\na");
+        // Shown again, the composer edits the draft as usual, and a draft that changes after
+        // that is no longer what it shows.
+        let shown = Some(Shown::of("t", session.draft("t")));
+        let shown = composer_edit(shown, "t", "ab\n\nax".into(), |shown, text| {
+            session.edit_draft_text("t", shown, text)
+        })
+        .unwrap();
+        assert!(shown.shows("t", session.draft("t")));
+        session.set_draft_text("t", "changed");
+        assert!(!shown.shows("t", session.draft("t")));
+        // An edit for another draft than the one shown is dropped.
+        assert!(composer_edit(Some(shown), "u", "x".into(), |_, _| true).is_none());
     }
 }

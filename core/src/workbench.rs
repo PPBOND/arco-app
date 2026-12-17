@@ -102,6 +102,8 @@ pub struct Workbench {
     /// Removed conversations, each with the first request ID sent after its removal arrived.
     /// Answers to earlier requests may list it from before the removal.
     pub(crate) removals: HashMap<String, u64>,
+    /// Deletions this phone asked for that a removal event settled before their answer came.
+    pub(crate) settled_deletes: HashSet<String>,
 }
 
 impl Workbench {

@@ -368,7 +368,10 @@ fn a_removal_on_the_host_is_announced_while_another_change_waits() {
     // The computer deletes it while the rename waits: only a deletion of this phone is quiet.
     removed_on_host(&mut session, "t");
     assert!(session.thread.is_none(), "the open conversation closes");
-    assert!(sent(&mut session).is_empty(), "the host already dropped it");
+    // The host dropped it already: no `threads.close`. The home's first lists, still on
+    // their way, are asked for again.
+    let methods: Vec<String> = sent(&mut session).into_iter().map(|(_, m, _)| m).collect();
+    assert!(!methods.iter().any(|m| m == "threads.close"), "{methods:?}");
     assert_eq!(notice_texts(&mut session), ["这个会话已在电脑上删除。"]);
     let mut renamed = summary("t", "/w");
     renamed.title = "New".into();
@@ -398,6 +401,8 @@ fn answers_from_before_a_removal_do_not_bring_the_conversation_back() {
         .unwrap()
         .0;
     removed_on_host(&mut session, "t");
+    // The lists on their way are asked for again.
+    sent(&mut session);
 
     reply(
         &mut session,
@@ -457,6 +462,88 @@ fn answers_from_before_a_removal_do_not_bring_the_conversation_back() {
         reply(&mut session, id, Err(Failure::Disconnected));
     }
     assert!(session.workbench.removals.is_empty());
+}
+
+/// The ID of the newest request for the home's recent conversations among `requests`.
+fn recent_request(requests: &[(u64, String, Value)]) -> u64 {
+    requests
+        .iter()
+        .filter(|(_, method, params)| method == "threads.list" && params["limit"] == RECENT_PAGE)
+        .map(|(id, _, _)| *id)
+        .next_back()
+        .unwrap()
+}
+
+#[test]
+fn lists_overtaken_by_a_removal_and_a_restore_are_asked_for_again() {
+    let mut session = ready();
+    session.recent = vec![summary("t", "/w"), summary("u", "/w")];
+    session.refresh();
+    let old = recent_request(&sent(&mut session));
+    // Removed, then restored under a new title, while the page is on its way.
+    removed_on_host(&mut session, "t");
+    let mut restored = summary("t", "/w");
+    restored.title = "Restored".into();
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
+        threads: vec![restored.clone()],
+    })));
+    let fresh = recent_request(&sent(&mut session));
+    assert!(fresh > old, "the lists are asked for again");
+    // The stale page, made before both, changes nothing.
+    reply(
+        &mut session,
+        old,
+        Ok(Reply::ThreadsList(ThreadsListResult {
+            threads: vec![summary("u", "/w")],
+            next_cursor: None,
+        })),
+    );
+    let titles: Vec<_> = session.recent.iter().map(|t| t.title.as_str()).collect();
+    assert!(titles.contains(&"Restored") && titles.contains(&"u"), "{titles:?}");
+    // The fresh page is the host's present lists.
+    reply(
+        &mut session,
+        fresh,
+        Ok(Reply::ThreadsList(ThreadsListResult {
+            threads: vec![restored, summary("u", "/w")],
+            next_cursor: None,
+        })),
+    );
+    let titles: Vec<_> = session.recent.iter().map(|t| t.title.as_str()).collect();
+    assert!(titles.contains(&"Restored") && titles.contains(&"u"), "{titles:?}");
+}
+
+#[test]
+fn a_late_answer_to_a_deletion_leaves_a_restored_conversation_alone() {
+    let mut session = ready();
+    session.recent = vec![summary("t", "/w")];
+    session.delete_thread("t").unwrap();
+    let (id, _) = only(&mut session, "threads.setDeleted");
+    removed_on_host(&mut session, "t");
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
+        threads: vec![summary("t", "/w")],
+    })));
+    session.take_notices();
+    reply(&mut session, id, Ok(Reply::Empty));
+    assert!(session.recent.iter().any(|t| t.id == "t"), "restored stays");
+    assert!(session.take_notices().is_empty(), "no word of a deletion undone");
+    assert!(session.workbench.settled_deletes.is_empty());
+
+    // Without a restore the answer reports the deletion once.
+    let mut session = ready();
+    session.recent = vec![summary("t", "/w")];
+    session.delete_thread("t").unwrap();
+    let (id, _) = only(&mut session, "threads.setDeleted");
+    removed_on_host(&mut session, "t");
+    session.take_notices();
+    reply(&mut session, id, Ok(Reply::Empty));
+    let notices: Vec<_> = session
+        .take_notices()
+        .into_iter()
+        .map(|notice| notice.text)
+        .collect();
+    assert_eq!(notices, ["已删除。"]);
+    assert!(session.recent.is_empty());
 }
 
 #[test]

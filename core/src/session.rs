@@ -1043,6 +1043,21 @@ impl Session {
         );
     }
 
+    /// A removal or a restore overtook the lists on their way: each page replaces a whole list,
+    /// so one the host made before would drop or bring back the conversation again. Asks for
+    /// them anew; the pages on their way then count as stale.
+    fn reload_overtaken_lists(&mut self) {
+        let waiting = self.pending.values().any(|pending| {
+            matches!(
+                pending,
+                Pending::Active(_) | Pending::Recent(_) | Pending::Threads { .. }
+            )
+        });
+        if waiting {
+            self.refresh();
+        }
+    }
+
     /// A root conversation the lists show: not a linked child, not automated, not archived and
     /// not in a hidden project.
     fn is_visible_root(&self, summary: &ThreadSummary) -> bool {
@@ -1159,10 +1174,12 @@ impl Session {
     }
 
     fn merge_summaries(&mut self, summaries: Vec<ThreadSummary>) {
+        let mut restored = false;
         for summary in summaries {
             // A conversation restored after a removal comes back here. Its removal mark stays
             // until every request sent before the removal is answered: `on_reply` strips those
             // answers, which could otherwise put an older state over the restored one.
+            restored |= self.workbench.removals.contains_key(&summary.id);
             self.workbench.upserted(&summary);
             if let Some(thread) = self.thread.as_mut()
                 && thread.id == summary.id
@@ -1203,6 +1220,9 @@ impl Session {
             .sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
         self.sort_active();
         self.sort_recent();
+        if restored {
+            self.reload_overtaken_lists();
+        }
         self.touch();
     }
 
@@ -1510,8 +1530,15 @@ impl Session {
                 let announce = self.thread.as_ref().is_some_and(|thread| {
                     thread_ids.contains(&thread.id) && !self.is_deleting(&thread.id)
                 });
+                // This phone's own deletions are settled now; their answers only end the wait.
+                for id in &thread_ids {
+                    if self.is_deleting(id) {
+                        self.workbench.settled_deletes.insert(id.clone());
+                    }
+                }
                 // Closes the open conversation too; the app then returns to the list.
                 self.forget_threads(&thread_ids);
+                self.reload_overtaken_lists();
                 if announce {
                     self.notify(
                         NoticeKind::Info,

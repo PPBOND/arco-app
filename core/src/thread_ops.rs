@@ -1699,6 +1699,14 @@ impl Session {
         (!told).then_some(failure_id)
     }
 
+    /// Tells the host the user has seen the failure `failure_id`, if it is still the open
+    /// conversation's failure the host waits to hear about: the one the chat screen drew.
+    pub fn acknowledge_failure_seen(&mut self, failure_id: &str) {
+        if self.unacknowledged_failure() == Some(failure_id) {
+            self.acknowledge_seen_failure();
+        }
+    }
+
     /// Tells the host the user has seen the failed turn of the open conversation. The chat
     /// screen calls it once it drew the conversation in the foreground: a failure that arrives
     /// while another screen covers the conversation waits until it is in view.

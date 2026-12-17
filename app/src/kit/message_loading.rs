@@ -163,16 +163,17 @@ impl MessageLoading {
 }
 
 impl MessageLoadingRef {
-    pub fn animate(&mut self, cx: &mut Cx) {
+    /// Keeps the bars moving. `rebound`: the row came back from the list's reuse pool, where
+    /// no events reach it, so its timer may have fired unseen.
+    pub fn animate(&mut self, cx: &mut Cx, rebound: bool) {
         let Some(mut inner) = self.borrow_mut() else {
             return;
         };
-        // The timers here run for at most 0.33 s; one older than a second fired while the row
-        // waited for reuse, out of reach of events.
+        // The timers here run for at most 0.33 s; one older than a second fired unseen too.
         let stale = inner
             .timer_started
             .is_some_and(|started| started.elapsed() > std::time::Duration::from_secs(1));
-        if inner.timer.is_empty() || stale {
+        if inner.timer.is_empty() || rebound || stale {
             cx.stop_timer(inner.timer);
             inner.timer = cx.start_timeout(0.2);
             inner.timer_started = Some(std::time::Instant::now());

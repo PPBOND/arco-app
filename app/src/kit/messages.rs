@@ -128,9 +128,10 @@ const WARM_CHECK: usize = 64;
 /// Lines around the viewport looked at, nearest first.
 const WARM_LINES: usize = 160;
 
-/// What a warming scan belongs to: the conversation, its rows' revision, the line count and the
-/// first visible line.
-type WarmPlace = (Option<(String, String)>, Option<u64>, usize, usize);
+/// What a warming scan belongs to: the conversation shown (counted up at each change), the
+/// timeline revision and the expanded steps its rows were made from, the line count and the
+/// first visible line. All copied, so comparing it each frame allocates nothing.
+type WarmPlace = (u64, Option<u64>, usize, usize, usize);
 
 /// Rasterizing glyphs ahead while the list is still.
 #[derive(Default)]
@@ -139,10 +140,16 @@ struct Warming {
     warmed: HashSet<char>,
     /// The atlas resets those glyphs came after.
     resets: u64,
-    /// What `scanned` and `done` belong to.
+    /// What the progress below belongs to.
     place: Option<WarmPlace>,
-    /// Lines of the warming order already looked at for `place`.
+    /// Lines of the warming order fully looked at for `place`.
     scanned: usize,
+    /// Byte offset in the next line where looking goes on.
+    offset: usize,
+    /// Characters taken but not rasterized yet, when a frame ran out of time.
+    batch: String,
+    /// How many characters `batch` holds.
+    batched: usize,
     /// Nothing is left to warm for `place`.
     done: bool,
     /// The next frame, asked for to go on.
@@ -480,6 +487,9 @@ pub struct Messages {
     /// Glyphs rasterized ahead while the list is still.
     #[rust]
     warming: Warming,
+    /// Counts the conversations the list showed, for `warming`.
+    #[rust]
+    shown_serial: u64,
 
     /// Rows of the last draw, by list index.
     #[rust]
@@ -611,6 +621,7 @@ impl Messages {
             .is_some_and(|(host, id)| *host == active.record.id && *id == thread.id);
         if !same_thread {
             self.drawn_for = Some((active.record.id.clone(), thread.id.clone()));
+            self.shown_serial += 1;
             self.rows = Rows::default();
             self.thumbs.clear();
         }
@@ -713,8 +724,9 @@ impl Messages {
                         continue;
                     }
                     Line::Working => {
-                        let row = list.item(cx, index, live_id!(LoadingLine));
-                        row.message_loading(ids!(loading)).animate(cx);
+                        let (row, kept) = list.item_with_existed(cx, index, live_id!(LoadingLine));
+                        // A row from the reuse pool missed its timer while it waited there.
+                        row.message_loading(ids!(loading)).animate(cx, !kept);
                         row.draw_all(cx, &mut Scope::empty());
                         continue;
                     }
@@ -783,11 +795,22 @@ impl Messages {
         // theirs. A frame that moved asks for one more, which finds the list still once the
         // movement ends; each still frame does a share and asks for the next.
         let still = self.last_position == Some((first, scroll));
-        let place = (self.drawn_for.clone(), self.rows.revision, count, start);
+        let expanded = Rc::as_ptr(&self.rows.expanded) as usize;
+        let place = (self.shown_serial, self.rows.revision, expanded, count, start);
         let warming = &mut self.warming;
-        if warming.place.as_ref() != Some(&place) {
+        // A reset of the atlas dropped every glyph warmed before it.
+        let resets = atlas_state(cx).1;
+        if resets != warming.resets {
+            warming.resets = resets;
+            warming.warmed.clear();
+            warming.batch.clear();
+            warming.batched = 0;
+            warming.place = None;
+        }
+        if warming.place != Some(place) {
             warming.place = Some(place);
             warming.scanned = 0;
+            warming.offset = 0;
             warming.done = false;
         }
         if !working && !warming.done {
@@ -1278,10 +1301,22 @@ fn atlas_state(cx: &Cx2d) -> (f32, u64) {
     (atlas.filled(), atlas.resets())
 }
 
+/// Whether rasterizing ahead takes this character: CJK ideographs, kana, CJK punctuation and
+/// full-width forms, whose glyphs are many and costly. Everything else, emoji in the color atlas
+/// among it, is left to the frames that draw it.
+fn warmable(ch: char) -> bool {
+    matches!(ch, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}')
+}
+
+/// Whether rasterizing ahead must stop: the atlas is [`WARM_FILL_LIMIT`] full, or
+/// [`WARM_LIMIT`] characters are done.
+fn warm_full(cx: &Cx2d, warming: &Warming) -> bool {
+    warming.warmed.len() >= WARM_LIMIT || atlas_state(cx).0 >= WARM_FILL_LIMIT
+}
+
 /// Rasterizes the glyphs of characters not seen yet in the [`WARM_LINES`] lines nearest
-/// `start`, going on from where the last frame stopped, until [`WARM_BUDGET`] is spent, the
-/// atlas is [`WARM_FILL_LIMIT`] full or [`WARM_LIMIT`] characters are done. ASCII is left to
-/// the frames that draw it: it is a small set. Returns whether to go on in another frame.
+/// `start`, going on exactly where the last frame stopped, until [`WARM_BUDGET`] is spent or
+/// [`warm_full`] says to stop. Returns whether to go on in another frame.
 fn warm_glyphs(
     cx: &mut Cx2d,
     draw: &DrawText,
@@ -1291,54 +1326,59 @@ fn warm_glyphs(
     start: usize,
 ) -> bool {
     let started = Instant::now();
-    let (filled, resets) = atlas_state(cx);
-    // A reset dropped the glyphs rasterized before it.
-    if resets != warming.resets {
-        warming.resets = resets;
-        warming.warmed.clear();
+    let dpi = cx.current_dpi_factor() as f32;
+    // What the last frame took goes first, so every frame makes progress.
+    if warming.batched > 0 {
+        rasterize_ahead(cx, draw, &warming.batch, dpi);
+        warming.batch.clear();
+        warming.batched = 0;
+        if started.elapsed() >= WARM_BUDGET {
+            return true;
+        }
     }
-    let full = |filled: f32, warming: &Warming| {
-        filled >= WARM_FILL_LIMIT || warming.warmed.len() >= WARM_LIMIT
-    };
-    if full(filled, warming) {
+    if warm_full(cx, warming) {
         return false;
     }
-    let dpi = cx.current_dpi_factor() as f32;
     let lines: Vec<usize> = warm_order(start, rows.lines.len()).take(WARM_LINES).collect();
-    let mut batch = String::new();
-    let mut batched = 0;
     let mut looked = 0;
     while let Some(&index) = lines.get(warming.scanned) {
-        if let Some(text) = line_text(rows, items, &rows.lines[index]) {
-            for ch in text.chars() {
-                looked += 1;
-                // A line stopped in is looked at again from its start next time; what it
-                // already gave is in `warmed` by then.
-                if looked % WARM_CHECK == 0 && started.elapsed() >= WARM_BUDGET {
-                    rasterize_ahead(cx, draw, &batch, dpi);
+        let text = line_text(rows, items, &rows.lines[index]).unwrap_or("");
+        let rest = text.get(warming.offset..).unwrap_or("");
+        for (at, ch) in rest.char_indices() {
+            looked += 1;
+            if looked % WARM_CHECK == 0 && started.elapsed() >= WARM_BUDGET {
+                // This character is next; what the batch holds goes first then.
+                warming.offset += at;
+                return true;
+            }
+            if !warmable(ch) || warming.warmed.contains(&ch) {
+                continue;
+            }
+            if warming.warmed.len() >= WARM_LIMIT {
+                break;
+            }
+            warming.warmed.insert(ch);
+            warming.batch.push(ch);
+            warming.batched += 1;
+            if warming.batched == WARM_BATCH {
+                rasterize_ahead(cx, draw, &warming.batch, dpi);
+                warming.batch.clear();
+                warming.batched = 0;
+                if warm_full(cx, warming) {
+                    return false;
+                }
+                if started.elapsed() >= WARM_BUDGET {
+                    warming.offset += at + ch.len_utf8();
                     return true;
-                }
-                if ch.is_ascii() || ch.is_whitespace() || !warming.warmed.insert(ch) {
-                    continue;
-                }
-                batch.push(ch);
-                batched += 1;
-                if batched == WARM_BATCH {
-                    rasterize_ahead(cx, draw, &batch, dpi);
-                    batch.clear();
-                    batched = 0;
-                    if full(atlas_state(cx).0, warming) {
-                        return false;
-                    }
-                    if started.elapsed() >= WARM_BUDGET {
-                        return true;
-                    }
                 }
             }
         }
         warming.scanned += 1;
+        warming.offset = 0;
     }
-    rasterize_ahead(cx, draw, &batch, dpi);
+    rasterize_ahead(cx, draw, &warming.batch, dpi);
+    warming.batch.clear();
+    warming.batched = 0;
     false
 }
 
@@ -1418,9 +1458,18 @@ fn set_writing(cx: &mut Cx2d, row: &WidgetRef, writing: bool) {
 /// would otherwise keep alive.
 fn hide_pictures(cx: &mut Cx, row: &WidgetRef, slots: usize) {
     for slot in PICTURE_SLOTS.iter().take(slots) {
-        row.view(slot).image(ids!(image)).set_texture(cx, None);
+        release_picture(cx, &row.view(slot).image(ids!(image)));
     }
     row.view(ids!(images)).set_visible(cx, false);
+}
+
+/// Lets go of a picture's texture: the image's own and the one its last draw handed to the
+/// shader, which a hidden image never draws again to clear.
+fn release_picture(cx: &mut Cx, image: &ImageRef) {
+    image.set_texture(cx, None);
+    if let Some(mut inner) = image.borrow_mut() {
+        inner.draw_bg.draw_vars.empty_texture(0);
+    }
 }
 
 /// Shows the item's pictures in the row's slots, decoding them in the background, and returns
@@ -1453,7 +1502,7 @@ fn fill_pictures(
         view.set_visible(cx, decoded.is_some());
         let Some(decoded) = decoded else {
             // A reused row lets go of the picture it showed for another line.
-            view.image(ids!(image)).set_texture(cx, None);
+            release_picture(cx, &view.image(ids!(image)));
             continue;
         };
         visible += 1;
@@ -1626,6 +1675,17 @@ mod tests {
     use arco_mobile_core::proto::{
         ContentBlock, PermissionOption, PermissionOptionKind, ThreadEvent,
     };
+
+    #[test]
+    fn only_cjk_glyphs_are_rasterized_ahead() {
+        for ch in ['汉', '。', 'か', '，', '你'] {
+            assert!(warmable(ch), "{ch}");
+        }
+        // ASCII is a small set, and emoji would fill the color atlas.
+        for ch in ['a', ' ', '😀', '✅', 'é'] {
+            assert!(!warmable(ch), "{ch}");
+        }
+    }
 
     #[test]
     fn glyphs_are_warmed_nearest_the_viewport_first_in_both_directions() {

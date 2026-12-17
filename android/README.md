@@ -81,7 +81,7 @@ build writes
 Makepad bundles LXGW WenKai in two weights and Noto Color Emoji, about 48 MB before
 compression. `fonts.py` replaces them in the APK with subsets: the common Chinese characters of
 GB2312 and Big5 level 1, punctuation, symbols and kana, every character of the app's own text,
-and about 330 common emoji. The package shrinks from about 40 MB to about 12 MB. It needs
+and about 330 common emoji. The package shrinks from about 40 MB to about 13 MB. It needs
 fontTools.
 
 From a staging directory, subset the fonts, add the license files under `assets/licenses/`,

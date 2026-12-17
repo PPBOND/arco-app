@@ -26,19 +26,12 @@ serde_json = { version = "1", features = ["raw_value"] }
 makepad-draw = { path = "third_party/makepad-draw" }
 
 [profile.release]
-opt-level = "s"
-# One codegen unit and full LTO keep the phone library small; only release builds pay the time.
+# Speed first: scrolling a conversation lays out text, rasterizes glyphs and parses Markdown on
+# the UI thread. Full LTO runs its last optimization over all crates at the app crate's level,
+# so this one level covers them all. One codegen unit and full LTO still keep the library lean;
+# only release builds pay the time.
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
-
-# Makepad's shader compiler and text layout dominate frame time on phones.
-[profile.release.package.makepad-widgets]
-opt-level = 2
-
-[profile.release.package.makepad-platform]
-opt-level = 2
-
-[profile.release.package.makepad-draw]
-opt-level = 2

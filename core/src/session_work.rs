@@ -345,13 +345,22 @@ impl Session {
                     self.merge_summaries(vec![result.thread]);
                 }
                 if change == Change::Delete {
-                    self.forget_threads(&[thread_id.to_owned()]);
+                    // A removal event that came first took the conversation out already. If the
+                    // computer restored it since, the late answer must not take it out again.
+                    if !self.workbench.settled_deletes.remove(thread_id) {
+                        self.forget_threads(&[thread_id.to_owned()]);
+                    } else if self.find_summary(thread_id).is_some() {
+                        return;
+                    }
                 }
                 if let Some(text) = change.done() {
                     self.notify(NoticeKind::Info, text);
                 }
             }
             Err(failure) => {
+                if change == Change::Delete {
+                    self.workbench.settled_deletes.remove(thread_id);
+                }
                 let text = change.failed(&failure);
                 self.notify(NoticeKind::Error, text);
             }

@@ -284,7 +284,8 @@ pub enum ChatAction {
     /// The `@` word at the composer's caret changed.
     Mention(Option<String>),
     /// The chat screen drew a failed turn in the foreground.
-    SeenFailure,
+    /// The failure the chat screen drew, by its ID.
+    SeenFailure(String),
 }
 
 /// The sheets of the chat screen this module fills.
@@ -599,7 +600,7 @@ fn run(session: &mut Session, action: ChatAction) -> Result<(), Refusal> {
         ChatAction::ClearSide => session.clear_side(),
         ChatAction::MoreChildren => session.more_children(),
         ChatAction::Mention(query) => session.mention_query(query.as_deref()),
-        ChatAction::SeenFailure => session.acknowledge_seen_failure(),
+        ChatAction::SeenFailure(failure_id) => session.acknowledge_failure_seen(&failure_id),
         ChatAction::Copy(_) | ChatAction::AskEdit(_) | ChatAction::Children => {}
     }
     Ok(())
@@ -676,15 +677,26 @@ pub fn apply_outcomes(state: &mut AppState) {
 pub fn failure_in_view(state: &AppState) -> bool {
     state.screen == Screen::Chat
         && state.viewer.is_none()
+        // A sheet, a question or a dialog over the end of the conversation hides it too.
+        && state.picker.is_none()
+        && state.questions.is_none()
+        && state.confirm.is_none()
+        && !crate::workbench::has_overlay(state)
         && state
             .session()
             .is_some_and(|session| session.unacknowledged_failure().is_some())
 }
 
-/// The failed turn counts as seen once it is in view and the end of the conversation, where
-/// it is drawn, was on screen in the last draw.
-pub fn failure_seen(state: &AppState, tail_in_view: bool) -> bool {
-    tail_in_view && failure_in_view(state)
+/// The failure counted as seen: in view, with the end of the conversation, where it is drawn,
+/// on screen in the last draw. Its ID goes with the acknowledgement.
+pub fn failure_seen(state: &AppState, tail_in_view: bool) -> Option<String> {
+    if !tail_in_view || !failure_in_view(state) {
+        return None;
+    }
+    state
+        .session()
+        .and_then(|session| session.unacknowledged_failure())
+        .map(str::to_owned)
 }
 
 /// Back closes the topmost panel of the chat screen first. `false` when none was open.
@@ -1504,18 +1516,24 @@ mod tests {
         // On the file page the conversation is open but out of view.
         state.screen = Screen::Files;
         assert!(!failure_in_view(&state));
-        // A picture over the conversation hides it too.
+        // A picture over the conversation hides it too, and so does a sheet.
         state.screen = Screen::Chat;
         state.viewer = Some(crate::state::ImageKey::Preview);
         assert!(!failure_in_view(&state));
-        // Back on the conversation, read higher up, the failure at the end is not seen yet.
         state.viewer = None;
+        state.picker = Some(Picker::Chat(ChatSheet::Menu));
+        assert!(!failure_in_view(&state));
+        state.picker = None;
+        // Back on the conversation, read higher up, the failure at the end is not seen yet.
         assert!(failure_in_view(&state));
-        assert!(!failure_seen(&state, false));
-        // At the end it is seen, once.
-        assert!(failure_seen(&state, true));
-        dispatch(&mut state, ChatAction::SeenFailure);
-        dispatch(&mut state, ChatAction::SeenFailure);
+        assert_eq!(failure_seen(&state, false), None);
+        // At the end it is seen, once; an acknowledgement for another failure does nothing.
+        let seen = failure_seen(&state, true).unwrap();
+        assert_eq!(seen, "failure-1");
+        dispatch(&mut state, ChatAction::SeenFailure("failure-0".into()));
+        assert!(session_in(&mut state).take_outbox().is_empty());
+        dispatch(&mut state, ChatAction::SeenFailure(seen.clone()));
+        dispatch(&mut state, ChatAction::SeenFailure(seen));
         let outbox = session_in(&mut state).take_outbox();
         assert_eq!(methods(&outbox), ["threads.acknowledgeFailure"]);
         assert!(!failure_in_view(&state));

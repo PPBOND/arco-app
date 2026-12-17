@@ -1369,14 +1369,12 @@ impl App {
         let mut session = Session::new(&record.device_id);
         let mut store = DraftStore::new(&runtime.data_dir, &record.id);
         let (drafts, problem) = store.load();
-        session.import_drafts(drafts);
-        // The file already holds what was just read, unless drafts left over from a failed
-        // write come on top: those are newer, and the next save writes them.
+        // Drafts a failed write left in memory are all of this host's drafts as they were at
+        // that disconnect: the file is older and may still hold drafts cleared since. They are
+        // what the next save writes.
         let unsaved = runtime.unsaved.remove(&record.id);
         let leftover = unsaved.is_some();
-        if let Some(unsaved) = unsaved {
-            session.import_drafts(unsaved);
-        }
+        session.import_drafts(unsaved.unwrap_or(drafts));
         runtime.saved_revision =
             (problem.is_none() && !leftover).then(|| session.drafts_revision());
         runtime.drafts = Some(store);

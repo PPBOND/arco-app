@@ -6,7 +6,8 @@
 // a soft bubble with their pictures, the agent's answer as plain text with its pictures, runs of
 // reasoning and tool steps folded into one work line that expands into step lines, plans and
 // requests as cards; approval lines carry the request's own options; the edit and delete menu is
-// replaced by copy on long press; steps expand on tap and pictures open on tap.
+// replaced by the line's own menu on long press (copy and Arco's conversation operations); steps
+// expand on tap and pictures open on tap.
 
 use makepad_widgets::*;
 
@@ -248,7 +249,8 @@ live_design! {
                     }
                 }
             }
-            thought = <View> {
+            thought = <CachedView> {
+                dpi_factor: 1.9
                 width: Fill, height: Fit
                 text = <MutedMarkdown> {}
             }
@@ -280,7 +282,8 @@ live_design! {
                 }
             }
         }
-        thought = <View> {
+        thought = <CachedView> {
+            dpi_factor: 1.9
             width: Fill, height: Fit
             text = <MutedMarkdown> {}
         }
@@ -467,8 +470,8 @@ live_design! {
 
 #[derive(Debug, Clone, Copy, PartialEq, DefaultNone)]
 pub enum ChatLineAction {
-    /// Long press or secondary click: copy the line's text.
-    Copy,
+    /// Long press or secondary click: the line's menu, with copy and what its item offers.
+    Menu,
     /// The collapsible header was tapped.
     Toggle,
     /// One of the request's own options, by position.
@@ -522,7 +525,7 @@ impl Widget for ChatLine {
             }
         }
         match event.hits(cx, self.area()) {
-            Hit::FingerLongPress(_) => cx.widget_action(uid, &scope.path, ChatLineAction::Copy),
+            Hit::FingerLongPress(_) => cx.widget_action(uid, &scope.path, ChatLineAction::Menu),
             Hit::FingerUp(up)
                 if up.was_tap()
                     && up.is_mouse()
@@ -530,7 +533,7 @@ impl Widget for ChatLine {
                         .mouse_button()
                         .is_some_and(|button| button.is_secondary()) =>
             {
-                cx.widget_action(uid, &scope.path, ChatLineAction::Copy)
+                cx.widget_action(uid, &scope.path, ChatLineAction::Menu)
             }
             _ => {}
         }

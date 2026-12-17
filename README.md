@@ -55,14 +55,18 @@ flowchart LR
 | `core/src/i18n.rs` | The interface language and the `tr!` / `trf!` translations |
 | `core/src/rpc.rs` | Frames, typed replies, tolerant decoding of unknown timeline items |
 | `core/src/session.rs` | Lists, running and waiting conversations, the open thread, drafts and delivery receipts, send modes, the queue, approvals, options, workspace previews |
+| `core/src/thread_ops.rs` | Operations on the open conversation: fork, edit from a message, file rewind, side questions, find, taking a queued message back, `@` suggestions, sub-conversations, failure acknowledgement |
 | `core/src/options.rs` | Which option is the model, the reasoning effort and the access mode; effort levels as segments |
 | `core/src/media.rs` | Inline images of messages, tool results and Markdown `data:` links |
 | `core/src/timeline.rs` | Ordered items, `seq` checks, streaming deltas in place, older pages |
 | `core/src/drafts.rs` | Drafts and send receipts on disk, written before a submit leaves |
 | `core/src/hosts.rs` | Paired hosts on disk and the secret-store interface |
+| `core/src/workbench.rs` | Search hits, the archived list, folders, Git history and this phone's pairing as the host lists it; their replies |
+| `core/src/session_work.rs` | The session's requests for search, conversation and project changes, folders, Git history and the device view |
 | `core/tests/real_core.rs` | End-to-end checks against a real Arco core |
 | `app/src/app.rs` | Shell, navigation, pairing, connection lifecycle, persistence |
-| `app/src/screens/` | Hosts, pairing, projects, threads, chat, new conversation, files and preview, the option sheets, the picture viewer |
+| `app/src/screens/` | Hosts, pairing, projects, threads, chat with its menus and panels (`chat_actions.rs`), new conversation, files and preview, the option sheets, the picture viewer, search, archived conversations, settings, Git history, the folder picker, the long-press menus |
+| `app/src/workbench.rs` | What the search, management, Git and settings screens ask for, and the saved interface language |
 | `app/src/kit/` | Chat widgets adapted from Moly Kit (Apache-2.0, see [NOTICE](NOTICE)) |
 | `app/src/render.rs` | Timeline grouping, step and work summaries, Markdown reshaped for the Markdown view |
 | `app/src/images.rs` | JPEG and PNG pictures decoded into textures, scaled down for thumbnails |
@@ -121,7 +125,8 @@ flowchart LR
   text stays. If the answer is lost, the phone asks again with `recoverOnly: true` once the host is
   reachable and never resubmits on its own. When the host cannot confirm, only an explicit "Send as
   a new message" sends the same content again, to the conversation or project, agent and options it
-  was meant for. Drafts are saved on every change, and the new-conversation draft belongs to its
+  was meant for. Typing is saved in batches up to 250 ms apart, with an immediate flush on
+  background, disconnect and submit. The new-conversation draft belongs to its
   project. A confirmed start opens the new conversation only if the user is still on its form.
 - **A running turn.** Like Kettu's composer, the send button stops the turn while nothing is
   typed. Once something is typed it steers the turn (`threads.send` with `mode: steer`) for agents
@@ -130,11 +135,28 @@ flowchart LR
   cannot take input, for example while it waits for an approval, queues the message. Only the
   first submit names a mode; a `recoverOnly` check never does.
 - **Stop and the queue.** Stop stays available while the user types. Messages waiting for the
-  current turn can be sent into it now (`threads.steerQueued`) or taken back one by one
-  (`threads.cancelQueued`); the host decides who may, and a refused steer keeps the message
-  queued. Stopping with messages queued asks first, since ordinary conversations clear the queue
+  current turn can be sent into it now (`threads.steerQueued`), taken back one by one
+  (`threads.cancelQueued`) or moved back into the composer for editing (`threads.editQueued`);
+  the host decides who may, and a refused steer keeps the message queued. Stopping with messages
+  queued asks first, since ordinary conversations clear the queue
   on Stop. A new turn or a changed queue invalidates the previous confirmation. A successful
   queue operation stays locked until the updated queue arrives.
+- **Conversation operations.** A long press on a line opens what it offers, like Kettu's message
+  menu: copy; fork from here (`threads.fork` at the turn, once the turn ended), which opens the new
+  conversation; edit from here (`threads.rollback`), which asks first and takes the message and every
+  later turn out of the conversation, while `lastSeenUserMessageId` lets the host refuse if a newer
+  message arrived; and rewind files to the message (`threads.rewindFiles`), which lists what would
+  change first when the agent can check (`dryRun`). Only what the agent reports (`fork`,
+  `historyEdit`) is offered, and only while no turn runs. A message taken back from the queue or edited
+  from goes into the draft ahead of what the user typed, and sending waits until it is there; when
+  the answer is lost the text stays in the draft and the user is told to check. Tapping the title
+  opens the conversation menu: find (`threads.find`, history not loaded yet included; a match on an
+  older page loads the pages up to it before the list jumps there), side questions
+  (`threads.sideQuestion`, answered beside the conversation without interrupting a turn), forking the
+  whole conversation, the parent conversation and the sub-conversations (`threads.list` with
+  `parentId`). Typing `@` in the composer offers the agent's own entries (`agents.mentions`) and
+  project files (`fs.find`, one search at a time); a file goes along as a `file` block. A failed turn
+  is acknowledged (`threads.acknowledgeFailure`) once the user sees it on screen.
 - **Model, effort and other options.** The composer shows the model with its reasoning effort,
   and the access mode, found by the category the agent reports (`model`, `thought_level`, `mode`).
   The model sheet lists the first four models (the chosen one always among them) with "More
@@ -174,6 +196,35 @@ flowchart LR
 - **Phone images.** For agents that accept images (`imageInput`), the composer offers the system
   image picker. The picked image is scaled to at most 1568 px on its long side, encoded as JPEG
   and sent inline as an `image` block, up to four per message. The draft keeps it until sent.
+- **Search.** The home and a project's page open search (`search.threads`, `interactive`): the
+  host searches titles and messages a quarter second after typing stops, each request supersedes
+  the previous one, and leaving cancels it there. A hit shows the matching words in context. A
+  search opened on a project's page asks for more hits and keeps that project's, until widened.
+- **Managing conversations.** A long press on a conversation (home tree, project page, search,
+  archived list) opens its menu: pin, rename, mark a failure as viewed, archive or restore
+  (`threads.update`), and delete after a confirmation (`threads.setDeleted`, never `purge`).
+  Nothing changes on the phone before the host confirms; a second change to the same
+  conversation waits for the first answer. Archived conversations, of all projects or one, list
+  newest first from `threads.list` with `includeArchived`, reading a few pages on their own
+  until a screenful is found. Rows say "Failed" only for a failure nobody has viewed yet
+  (`unseenFailureId`), like the desktop's sidebar; a folded project counts them.
+- **Managing projects.** A long press on a project of the home, or the menu of its page, renames,
+  pins, hides or shows it again (`projects.update`), archives its idle conversations
+  (`projects.archiveThreads`, after a confirmation) and opens its files, Git history and archived
+  conversations. Hidden projects are listed in Settings to show them again.
+- **Folders for a new conversation.** The new-conversation form opens a folder picker
+  (`fs.list`) at its project: subfolders, the repository's worktrees (`workspace.worktrees`) and
+  the other projects. A paired phone stays inside known projects; the draft belongs to the folder.
+- **Git history.** From a project's menu or its files: commits of HEAD or of every branch and
+  tag in pages (`workspace.gitLog`, starting over when the snapshot moves), local branches
+  (`workspace.gitBranches`), a commit with its message and files (`workspace.gitCommit`) and one
+  file's changes in it (`workspace.gitCommitDiff`). A text file's preview shows which commit
+  last changed each of its first 2000 lines (`workspace.gitBlame`). Long lines are cut into
+  parts, as in messages.
+- **Settings.** The interface language (system, Chinese or English) applies at once and is kept
+  in `prefs.json` in the data directory. The phone's own pairing comes from `remote.status`; a
+  paired device sees and revokes only itself. The page also lists archived conversations,
+  hidden projects and the versions in use.
 
 ## Pinned upstream
 
@@ -213,7 +264,14 @@ roots must refuse it), history paging to the first item with a constant `snapsho
 listing, Git status, a diff and a refused path, a new conversation with streaming and approval,
 a model change, active conversations, queue cancellation, promoting a queued message, steering
 and stopping a desktop turn, receipt recovery without resending, the refusal of a desktop-only method
-for a paired device, and revocation.
+for a paired device, and revocation. A second test searches, renames, pins, archives, restores and
+deletes a conversation, renames, hides and shows a project and archives its idle conversations,
+browses folders and worktrees (and is refused above a project's root), reads the Git history, a
+commit, its diff and blame, shows this phone's pairing, and checks that adding and removing
+projects and creating worktrees are refused to a paired device. A third test covers the
+conversation operations: a side question, find, `@` suggestions, taking a queued message back into
+the composer, sub-conversations, acknowledging a failure, the host refusing a history edit while
+the agent's background work runs, and the phone refusing what the agent does not offer.
 
 ## Run on the desktop
 
@@ -256,8 +314,15 @@ Rust executable, application bundle resources, license notices and outstanding r
   the full fonts.
 - Revoking this phone from the phone while a relay pairing still waits for the computer; remove it
   on the computer instead.
-- Editing queued messages (sending one into the turn and taking one back work), forks, rollback,
-  search and usage views.
+- Usage views, and side chats (`threads.sideChat` serves only the desktop's own connection; side
+  questions work). Back from a fork or a sub-conversation returns to the list, not to the
+  conversation it came from.
+- Adding or removing projects, creating worktrees and committing: the host refuses
+  `projects.add`, `projects.remove` and `workspace.createWorktree` to a paired device, and the
+  protocol has no method that commits (`workspace.gitCommit` reads one commit).
+- A text size setting: Makepad 1aa19396 scales text per widget only (`DrawText::font_scale`), and
+  a window's `dpi_override` scales the whole interface, read on Android only when the surface
+  changes and not at all on iOS.
 - Pictures the host only names by path or address in a message, and GIF or WebP pictures, which
   show as markers.
 - Long press is the phone's way to choose between steering and queueing; desktop builds only

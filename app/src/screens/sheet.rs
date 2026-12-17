@@ -1,7 +1,9 @@
 //! The bottom sheet of the conversation screens, a floating card like Kettu's composer menus. It
 //! lists option values, the model sheet (models, reasoning effort and every other option),
-//! request choices, agents, the send modes of a running turn and the attachment sources. Screens
-//! with room for a few controls open it for the rest, so no entry is cut off.
+//! request choices, agents, the send modes of a running turn, the attachment sources, and the
+//! menus of [`chat_actions`](super::chat_actions): a line's, the conversation's and its
+//! sub-conversations. Screens with room for a few controls open it for the rest, so no entry is
+//! cut off.
 
 use arco_mobile_core::{
     options::{self, Roles},
@@ -268,6 +270,7 @@ pub fn picker_rows(state: &AppState) -> (String, Vec<SheetRow>) {
         Picker::Agents => agent_rows(state),
         Picker::SendMode => send_rows(state),
         Picker::Attach { new_thread } => attach_rows(state, *new_thread),
+        Picker::Chat(sheet) => super::chat_actions::sheet_rows(state, sheet),
     }
 }
 
@@ -428,32 +431,37 @@ fn request_rows(state: &AppState, request_id: &str) -> (String, Vec<SheetRow>) {
     else {
         return (String::new(), Vec::new());
     };
-    let rows = options
-        .iter()
-        .map(|option| {
-            let reject = matches!(
-                option.kind,
-                PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
-            );
-            SheetRow::Choice {
-                title: option.label.clone(),
-                detail: if reject {
-                    tr!("拒绝这个请求", "Declines the request").into()
-                } else {
-                    String::new()
+    let mut rows = Vec::new();
+    for option in options {
+        let parts = crate::text::plain_parts(&option.label);
+        let label = if parts.len() > 1 {
+            rows.extend(parts.into_iter().map(SheetRow::Header));
+            crate::text::one_line(&option.label, 56)
+        } else {
+            option.label.clone()
+        };
+        let reject = matches!(
+            option.kind,
+            PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
+        );
+        rows.push(SheetRow::Choice {
+            title: label,
+            detail: if reject {
+                tr!("拒绝这个请求", "Declines the request").into()
+            } else {
+                String::new()
+            },
+            chosen: false,
+            danger: reject,
+            action: AppAction::Respond {
+                request_id: request_id.to_owned(),
+                resolution: RequestResolution::Selected {
+                    option_id: option.id.clone(),
                 },
-                chosen: false,
-                danger: reject,
-                action: AppAction::Respond {
-                    request_id: request_id.to_owned(),
-                    resolution: RequestResolution::Selected {
-                        option_id: option.id.clone(),
-                    },
-                },
-            }
-        })
-        .collect();
-    (title.clone(), rows)
+            },
+        });
+    }
+    (crate::text::one_line(title, 56), rows)
 }
 
 fn agent_rows(state: &AppState) -> (String, Vec<SheetRow>) {

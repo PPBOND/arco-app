@@ -37,6 +37,7 @@ fn next_revision() -> u64 {
 #[derive(Debug, Clone, Copy)]
 enum Change {
     Item(usize),
+    Append(usize, usize),
     Prepend(usize),
 }
 
@@ -120,13 +121,35 @@ impl Timeline {
         }
         for &(previous, change) in self.recent.iter().rev() {
             match change {
-                Change::Item(index) => changes.updated.push(index + changes.prepended),
+                Change::Item(index) | Change::Append(index, _) => {
+                    changes.updated.push(index + changes.prepended);
+                }
                 Change::Prepend(count) => changes.prepended += count,
             }
             if previous == revision {
                 changes.updated.sort_unstable();
                 changes.updated.dedup();
                 return Some(changes);
+            }
+        }
+        None
+    }
+
+    /// The only edit since this draw was appending to one reply. Return its
+    /// index and the byte length of the unchanged prefix, even across a burst.
+    pub fn appended_since(&self, revision: u64) -> Option<(usize, usize)> {
+        let (_, Change::Append(index, _)) = *self.recent.back()? else {
+            return None;
+        };
+        for &(previous, change) in self.recent.iter().rev() {
+            let Change::Append(at, len) = change else {
+                return None;
+            };
+            if at != index {
+                return None;
+            }
+            if previous == revision {
+                return Some((index, len));
             }
         }
         None
@@ -152,6 +175,14 @@ impl Timeline {
             ItemKind::Request(request) if request.resolution.is_none() => Some(request),
             _ => None,
         })
+    }
+
+    /// A button carries a request ID. If two pending cards share it, neither
+    /// card can safely authorize an answer on behalf of the other.
+    pub fn pending_request(&self, id: &str) -> Option<&InteractionRequest> {
+        let mut matching = self.pending_requests().filter(|r| r.request_id == id);
+        let request = matching.next()?;
+        matching.next().is_none().then_some(request)
     }
 
     /// Orders one event against the last applied `seq` and applies the item changes it carries.
@@ -242,6 +273,9 @@ impl Timeline {
     /// Appends streamed text where `docs/API.md` puts it: the text of an agent message or
     /// reasoning item, or the output of a tool call.
     fn append_text(&mut self, item_id: &str, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
         let index = self.index_of(item_id);
         let item = match index {
             Some(index) => &mut self.items[index],
@@ -251,7 +285,15 @@ impl Timeline {
             },
         };
         match &mut item.kind {
-            ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => {
+            ItemKind::AgentMessage { text, .. } => {
+                let len = text.len();
+                text.push_str(delta);
+                if let Some(index) = index {
+                    self.record(Change::Append(index, len));
+                }
+                return;
+            }
+            ItemKind::Reasoning { text, .. } => {
                 text.push_str(delta);
             }
             ItemKind::ToolCall(call) => {
@@ -366,6 +408,24 @@ pub(crate) mod tests {
         assert_eq!(timeline.apply(13, &delta("!")), Applied::Gap);
         assert_eq!(timeline.seq(), 11);
         assert_eq!(text_of(&timeline, "a"), "Hello world");
+    }
+
+    #[test]
+    fn append_cursor_stops_at_replacements_and_page_changes() {
+        let mut t = Timeline::from_snapshot(vec![message("a", 2, "你好")], 1, true);
+        let delta = ThreadEvent::TextDelta { item_id: "a".into(), delta: "x".into() };
+        let initial = t.revision();
+        t.apply(2, &delta);
+        t.apply(3, &delta);
+        assert_eq!(t.appended_since(initial), Some((0, 6)));
+        let before_page = t.revision();
+        t.prepend(vec![message("b", 1, "old")], false);
+        t.apply(4, &delta);
+        assert_eq!(t.appended_since(before_page), None);
+        let before_update = t.revision();
+        t.apply(5, &ThreadEvent::ItemUpdated { item: message("a", 2, "new") });
+        t.apply(6, &delta);
+        assert_eq!(t.appended_since(before_update), None);
     }
 
     #[test]

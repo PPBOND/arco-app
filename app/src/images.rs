@@ -205,7 +205,7 @@ fn decode(data: &str) -> Option<ImageBuffer> {
     } else {
         ImageBuffer::from_jpg(&bytes).ok()?
     };
-    // An animated PNG keeps every frame: its pixels count together.
+    // Bound the decoded output as well as the declared dimensions.
     (buffer.data.len() <= MAX_PIXELS && buffer.width > 0 && buffer.height > 0).then_some(buffer)
 }
 
@@ -217,7 +217,7 @@ fn dimensions(bytes: &[u8]) -> Option<(usize, usize)> {
     let be32 = |at: usize| -> Option<usize> {
         Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
     };
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
         return Some((be32(16)?, be32(20)?));
     }
     if !bytes.starts_with(&[0xFF, 0xD8]) {
@@ -365,6 +365,22 @@ mod tests {
         png[12..16].copy_from_slice(b"acTL");
         assert!(!static_png(&png));
         assert!(!static_png(&png[..15]));
+    }
+
+    #[test]
+    fn wide_animated_png_and_unsupported_images_never_reach_texture_upload() {
+        let still = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        assert!(decode(still).is_some());
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&4097u32.to_be_bytes());
+        png.extend_from_slice(&1u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        png.extend_from_slice(b"\0\0\0\x08acTL\xff\xff\xff\xff\0\0\0\0aaaa\0\0\0\0IENDaaaa");
+        assert_eq!(dimensions(&png), Some((4097, 1)));
+        assert!(!static_png(&png));
+        for data in ["R0lGODlh", "UklGRg==", "AAAA", "not-base64"] {
+            assert!(decode(data).is_none());
+        }
     }
 
     #[test]

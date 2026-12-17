@@ -155,6 +155,14 @@ pub enum Refusal {
     /// Through the relay, the host lists no action for this request, so it can only be handled
     /// on the computer.
     OnHost,
+    /// The conversation's agent does not offer this operation.
+    Unsupported,
+    /// The operation needs the running turn to end first.
+    Running,
+    /// The message left the conversation.
+    Gone,
+    /// An image of the queued message could not come back into the composer.
+    ImageLost,
 }
 
 impl std::fmt::Display for Refusal {
@@ -208,6 +216,22 @@ impl std::fmt::Display for Refusal {
             Self::OnHost => tr!(
                 "这个请求只能在电脑上处理。",
                 "This request can only be handled on the computer."
+            ),
+            Self::Unsupported => tr!(
+                "这个智能体不支持这项操作。",
+                "The agent does not support this."
+            ),
+            Self::Running => tr!(
+                "请等当前回合结束后再试。",
+                "Wait for the current turn to end."
+            ),
+            Self::Gone => tr!(
+                "这条消息已不在会话里。",
+                "This message is no longer in the conversation."
+            ),
+            Self::ImageLost => tr!(
+                "这条消息的图片无法放回输入框，它仍留在队列中。",
+                "An image of this message cannot go back to the composer, so it stays queued."
             ),
         })
     }
@@ -338,6 +362,8 @@ pub struct OpenThread {
     /// Set on a relay connection once a snapshot arrived.
     pub relay: Option<RelayGuards>,
     generation: u64,
+    /// Forks, history edits, side questions, find and the other operations of [`thread_ops`].
+    pub ops: ThreadOps,
 }
 
 impl OpenThread {
@@ -364,6 +390,7 @@ impl OpenThread {
             prepended: 0,
             relay: None,
             generation,
+            ops: ThreadOps::default(),
         }
     }
 
@@ -645,6 +672,10 @@ enum Pending {
     },
     Presence,
     Revoke,
+    /// Search, conversation and project changes, folders, Git history, see `session_work.rs`.
+    Work(work::WorkPending),
+    /// An operation of [`thread_ops`].
+    Ops(thread_ops::OpsPending),
 }
 
 /// Everything the phone knows about one host while connected to it.
@@ -669,6 +700,8 @@ pub struct Session {
     pub thread: Option<OpenThread>,
     pub new_thread: NewThread,
     pub files: Files,
+    /// Search, archived conversations, folders, Git history and this phone's pairing.
+    pub workbench: crate::workbench::Workbench,
     drafts: HashMap<String, Draft>,
     /// Bumped whenever a draft or receipt changes, so the app writes the drafts file only then.
     drafts_revision: u64,
@@ -677,6 +710,7 @@ pub struct Session {
     revoked: bool,
     generation: u64,
     revision: u64,
+    controls_revision: u64,
 }
 
 impl Session {
@@ -699,6 +733,7 @@ impl Session {
             thread: None,
             new_thread: NewThread::default(),
             files: Files::default(),
+            workbench: Default::default(),
             drafts: HashMap::new(),
             drafts_revision: 0,
             notices: Vec::new(),
@@ -706,6 +741,7 @@ impl Session {
             revoked: false,
             generation: 0,
             revision: 0,
+            controls_revision: 0,
         }
     }
 
@@ -731,6 +767,11 @@ impl Session {
     /// Bumped on every visible change.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Changes that can affect controls, excluding appended timeline text.
+    pub fn controls_revision(&self) -> u64 {
+        self.controls_revision
     }
 
     pub fn take_outbox(&mut self) -> Vec<Outgoing> {
@@ -789,6 +830,7 @@ impl Session {
 
     fn touch(&mut self) {
         self.revision += 1;
+        self.controls_revision = self.revision;
     }
 
     fn notify(&mut self, kind: NoticeKind, text: impl Into<String>) {
@@ -866,6 +908,7 @@ impl Session {
                 );
             }
         }
+        self.after_net();
     }
 
     /// Applies everything the connection queued since the UI last ran, in order. When more than
@@ -1109,6 +1152,7 @@ impl Session {
 
     fn merge_summaries(&mut self, summaries: Vec<ThreadSummary>) {
         for summary in summaries {
+            self.workbench.upserted(&summary);
             if let Some(thread) = self.thread.as_mut()
                 && thread.id == summary.id
             {
@@ -1330,6 +1374,10 @@ impl Session {
             }
             Applied::Changed => {}
         }
+        if matches!(event, Some(ThreadEvent::TextDelta { .. })) {
+            self.revision += 1;
+            return;
+        }
         // A new or settled request, a new turn or a status change can change which answers and
         // stops the relay host accepts.
         let guards_changed = match &event {
@@ -1414,16 +1462,16 @@ impl Session {
         if thread.is_syncing() || thread.timeline.is_none() {
             return Answerable::Syncing;
         }
-        if !self.on_relay() {
-            return Answerable::Yes;
-        }
         let Some(request) = thread
             .timeline
             .as_ref()
-            .and_then(|t| t.pending_requests().find(|r| r.request_id == request_id))
+            .and_then(|t| t.pending_request(request_id))
         else {
             return Answerable::OnHost;
         };
+        if !self.on_relay() {
+            return Answerable::Yes;
+        }
         thread
             .relay
             .as_ref()
@@ -1453,12 +1501,13 @@ impl Session {
                     .retain(|summary| !thread_ids.contains(&summary.id));
                 self.recent
                     .retain(|summary| !thread_ids.contains(&summary.id));
-                if self
+                self.workbench.removed(&thread_ids);
+                if let Some(thread) = self
                     .thread
-                    .as_ref()
-                    .is_some_and(|thread| thread_ids.contains(&thread.id))
+                    .take_if(|thread| thread_ids.contains(&thread.id))
+                    // A deletion this phone asked for is reported when the host answers it.
+                    && !self.workbench.changing.contains(&thread.id)
                 {
-                    self.thread = None;
                     self.notify(
                         NoticeKind::Info,
                         tr!(
@@ -1778,6 +1827,8 @@ impl Session {
                 }
             },
             Pending::Close | Pending::Presence => {}
+            Pending::Work(pending) => self.on_work(pending, result),
+            Pending::Ops(pending) => self.on_ops_reply(pending, result),
         }
         self.touch();
     }
@@ -2038,7 +2089,7 @@ impl Session {
         self.ready()?;
         let thread = self.thread.as_ref().ok_or(Refusal::NoThread)?;
         thread.check_write()?;
-        if thread.option_change.is_some() {
+        if thread.option_change.is_some() || thread.ops.restoring() {
             return Err(Refusal::Busy);
         }
         let thread_id = thread.id.clone();
@@ -2066,11 +2117,6 @@ impl Session {
         draft.attempt = Some(attempt.clone());
         let key = attempt_key(&attempt.target);
         self.drafts_changed();
-        if let Some(t) = self.thread.as_mut()
-            && t.is_active()
-        {
-            t.sent_during_turn = true;
-        }
         self.submit(&key, &attempt, false, mode);
         Ok(())
     }
@@ -2084,6 +2130,12 @@ impl Session {
         };
         match &attempt.target {
             Target::Send { thread_id } => {
+                // An explicit send-as-new can also queue before the queue event arrives.
+                if !recover && let Some(t) = self.thread.as_mut()
+                    && t.id == *thread_id && t.is_active()
+                {
+                    t.sent_during_turn = true;
+                }
                 let params = ThreadSendParams {
                     thread_id: thread_id.clone(),
                     content: attempt.content.clone(),
@@ -2455,11 +2507,7 @@ impl Session {
         let request = thread
             .timeline
             .as_ref()
-            .and_then(|timeline| {
-                timeline
-                    .pending_requests()
-                    .find(|request| request.request_id == request_id)
-            })
+            .and_then(|timeline| timeline.pending_request(request_id))
             .ok_or(Refusal::NotPending)?;
         if thread.responding.contains(request_id) {
             return Err(Refusal::Busy);
@@ -2913,6 +2961,15 @@ impl Session {
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+#[path = "session_work.rs"]
+mod work;
+#[path = "thread_ops.rs"]
+mod thread_ops;
+pub use thread_ops::{
+    Children, Find, ItemActions, MENTION_FILES, Mentions, Rewind, RewindPhase, Side, SideEntry,
+    Suggestion, ThreadOps, accept_mention, mention_at,
+};
 
 fn attempt_key(target: &Target) -> String {
     match target {

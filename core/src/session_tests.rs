@@ -1527,7 +1527,11 @@ fn a_backlog_past_the_limit_reloads_the_thread_and_keeps_replies() {
         }))
     };
     // A short batch applies in order.
+    let controls = session.controls_revision();
+    let revision = session.revision();
     session.on_net_batch(vec![delta(6), delta(7)]);
+    assert_eq!(session.controls_revision(), controls);
+    assert!(session.revision() > revision);
     let text = |session: &Session| match &session
         .thread
         .as_ref()
@@ -2104,4 +2108,53 @@ fn reload_releases_locks_from_previous_generation() {
     s.cancel_queued("q").unwrap();
     reply(&mut s, id, Err(rpc_error(ErrorCode::Busy)));
     assert_eq!(s.cancel_queued("q"), Err(Refusal::Busy));
+}
+
+#[test]
+fn stop_after_explicit_resend_waits_for_confirmation() {
+    let mut s = viewing("fake:a", vec![], 1);
+    s.set_draft_text("fake:a", "follow-up");
+    s.send().unwrap();
+    for _ in 0..2 {
+        let (id, _) = find(&sent(&mut s), "threads.send");
+        reply(&mut s, id, Err(rpc_error(ErrorCode::DeliveryUnknown)));
+    }
+    s.thread.as_mut().unwrap().summary.as_mut().unwrap().status = ThreadStatus::Running;
+    assert!(!s.thread.as_ref().unwrap().confirm_stop());
+    s.resend_unknown("fake:a").unwrap();
+    assert!(s.thread.as_ref().unwrap().confirm_stop());
+}
+
+#[test]
+fn duplicate_pending_request_ids_cannot_select_the_wrong_card() {
+    let mut s = relay_viewing(&[("req", "new", false)]);
+    let mut other = permission("req", 3);
+    other.id = "other".into();
+    event(&mut s, "t", 5, ThreadEvent::ItemAdded { item: other });
+    assert_eq!(s.answerable("req"), Answerable::OnHost);
+    assert_eq!(s.respond("req", RequestResolution::Cancelled), Err(Refusal::NotPending));
+    assert!(sent(&mut s).iter().all(|(_, method, _)| method != "threads.respond"));
+}
+
+#[test]
+fn reload_releases_answer_and_steer_without_unlocking_new_attempts() {
+    let mut s = running_thread(true, vec![queued("q")]);
+    event(&mut s, "fake:a", 3, ThreadEvent::ItemAdded { item: permission("req", 3) });
+    let answer = RequestResolution::Selected { option_id: "allow".into() };
+    s.respond("req", answer.clone()).unwrap();
+    s.steer_queued("q").unwrap();
+    let old = sent(&mut s);
+    s.reopen_thread();
+    let (open, _) = find(&sent(&mut s), "threads.open");
+    let mut fresh = snapshot("fake:a", vec![permission("req", 3)], 4, false);
+    fresh.thread.status = ThreadStatus::Running;
+    fresh.queue = vec![queued("q")];
+    reply(&mut s, open, Ok(Reply::ThreadOpen(Box::new(fresh))));
+    s.respond("req", answer.clone()).unwrap();
+    s.steer_queued("q").unwrap();
+    for method in ["threads.respond", "threads.steerQueued"] {
+        reply(&mut s, find(&old, method).0, Err(rpc_error(ErrorCode::Busy)));
+    }
+    assert_eq!(s.respond("req", answer), Err(Refusal::Busy));
+    assert_eq!(s.steer_queued("q"), Err(Refusal::Busy));
 }

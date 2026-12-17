@@ -885,6 +885,7 @@ pub fn first_line(text: &str) -> &str {
 }
 
 /// Cuts at a character boundary and says so.
+#[cfg(test)]
 pub fn truncate(mut text: String, limit: usize) -> String {
     if text.len() <= limit {
         return text;

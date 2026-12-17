@@ -2,6 +2,7 @@
 //! `main.rs` runs the same app on desktop for development.
 
 pub use makepad_widgets;
+pub use kit::messages::{MessagesRef, MessagesWidgetRefExt};
 
 pub mod app;
 mod images;
@@ -14,3 +15,4 @@ pub mod secrets;
 mod state;
 mod style;
 mod text;
+mod workbench;

@@ -4,19 +4,32 @@
 //! Like Kettu's phone app, the composer carries the controls of a running turn: its button
 //! stops the turn while nothing is typed, and once something is typed it steers the turn (or
 //! queues, for agents that take no input mid-turn) with a separate Stop beside it. Holding the
-//! button offers both ways. Waiting messages can be sent into the turn or taken back one by one.
+//! button offers both ways. Waiting messages can be sent into the turn, taken back into the
+//! composer for editing, or removed one by one.
+//!
+//! A long press on a line opens what it offers (see [`chat_actions`]); the title opens the
+//! conversation menu. The find bar sits on top, the `@` menu over the composer, and side
+//! questions and the file rewind float over the conversation.
 
 use arco_mobile_core::{
     options,
     proto::{ContentBlock, RequestBody, ThreadStatus},
-    session::{Delivery, Draft, OpenThread, SendMode, Session},
+    session::{
+        Delivery, Draft, OpenThread, SendMode, Session, Suggestion, accept_mention, mention_at,
+    },
     tr, trf,
 };
 use makepad_widgets::*;
 
 use crate::{
-    kit::prompt_input::{PromptInputRef, PromptInputWidgetExt, Task},
-    screens::sheet::{self, SheetHit},
+    kit::{
+        messages::MessagesWidgetExt,
+        prompt_input::{PromptInputRef, PromptInputWidgetExt, Task},
+    },
+    screens::{
+        chat_actions::{self, ChatAction, FindRow, SideRow},
+        sheet::{self, SheetHit},
+    },
     state::{AppAction, AppState, ImageKey, Picker},
     style,
 };
@@ -29,6 +42,7 @@ live_design! {
     use crate::kit::messages::*;
     use crate::kit::prompt_input::*;
     use crate::screens::sheet::Sheet;
+    use crate::screens::chat_actions::*;
 
     QueueRow = <View> {
         width: Fill, height: 40
@@ -49,6 +63,7 @@ live_design! {
                 draw_icon: { svg_file: dep("crate://self/resources/icons/bolt.svg") }
             }
         }
+        edit = <MiniButton> {}
         cancel = <MiniButton> {}
     }
 
@@ -58,6 +73,7 @@ live_design! {
         main = <View> {
             width: Fill, height: Fill
             flow: Down
+            find = <FindBar> {}
             status = <View> {
                 visible: false
                 width: Fill, height: Fit
@@ -97,12 +113,15 @@ live_design! {
                     }
                 }
             }
+            mentions = <MentionList> {}
             composer = <ComposerTray> {}
         }
         picker = <Sheet> {
             holder = { panel = { buttons = { visible: false } } }
         }
         questions = <Sheet> {}
+        side = <SidePanel> {}
+        rewind = <RewindPanel> {}
     }
 }
 
@@ -122,11 +141,30 @@ pub struct ChatScreen {
     /// The queued message behind each queue row as last drawn.
     #[rust]
     queue_ids: Vec<String>,
+    /// The find matches, the side question rows and the `@` entries as last filled.
+    #[rust]
+    find_rows: Vec<FindRow>,
+    #[rust]
+    side_rows: Vec<SideRow>,
+    #[rust]
+    suggestions: Vec<Suggestion>,
+    /// Where the `@` word of the suggestions sits in the composer text: its `@` and the caret.
+    #[rust]
+    mention_span: Option<(usize, usize)>,
+    /// The find bar was open when last filled, so opening it focuses the field once.
+    #[rust]
+    find_open: bool,
+    /// The find field takes the keyboard once it has been drawn.
+    #[rust]
+    focus_find: bool,
+    /// The matches are folded away, after one was chosen or by a tap on their count.
+    #[rust]
+    find_folded: bool,
 }
 
 /// One row of the questions sheet.
 enum QuestionRow<'a> {
-    Header(&'a str),
+    Header(String),
     Choice {
         question: &'a str,
         label: &'a str,
@@ -157,13 +195,25 @@ fn question_rows(state: &AppState) -> Vec<QuestionRow<'_>> {
     };
     let mut rows = Vec::new();
     for question in questions {
-        rows.push(QuestionRow::Header(&question.text));
+        rows.extend(crate::text::plain_parts(&question.text).into_iter().map(QuestionRow::Header));
         let chosen = draft.chosen.get(&question.id);
         for choice in &question.choices {
+            let mut description = choice.description.as_deref();
+            let parts = crate::text::plain_parts(&choice.label);
+            if parts.len() > 1 {
+                rows.extend(parts.into_iter().map(QuestionRow::Header));
+            }
+            if let Some(detail) = description {
+                let parts = crate::text::plain_parts(detail);
+                if parts.len() > 1 {
+                    rows.extend(parts.into_iter().map(QuestionRow::Header));
+                    description = None;
+                }
+            }
             rows.push(QuestionRow::Choice {
                 question: &question.id,
                 label: &choice.label,
-                description: choice.description.as_deref(),
+                description,
                 chosen: chosen.is_some_and(|labels| labels.contains(&choice.label)),
             });
         }
@@ -281,7 +331,7 @@ fn delivery_text(draft: &Draft) -> Option<&'static str> {
     })
 }
 
-fn queued_text(content: &[ContentBlock]) -> String {
+fn queued_text(content: &[ContentBlock]) -> &str {
     let text = content
         .iter()
         .find_map(|block| match block {
@@ -289,7 +339,7 @@ fn queued_text(content: &[ContentBlock]) -> String {
             _ => None,
         })
         .unwrap_or(tr!("（附件）", "(attachment)"));
-    crate::render::first_line(text).to_owned()
+    crate::render::first_line(text)
 }
 
 /// The placeholder says what sending does now.
@@ -321,7 +371,9 @@ impl Widget for ChatScreen {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
         // Draft thumbnails arrive independently of session changes.
-        if matches!(event, Event::Signal) {
+        if matches!(event, Event::Signal)
+            && self.prompt_input(ids!(prompt)).take_thumbnails_changed()
+        {
             self.filled = None;
         }
         let Event::Actions(actions) = event else {
@@ -333,11 +385,23 @@ impl Widget for ChatScreen {
         if let Some(state) = scope.data.get_mut::<AppState>() {
             if let Some(text) = prompt.changed(actions)
                 && let Some(session) = state.session_mut()
-                && let Some(thread_id) = session.thread.as_ref().map(|thread| thread.id.clone())
+                && let Some(thread) = session.thread.as_ref()
             {
+                let thread_id = thread.id.clone();
+                // The `@` word at the caret asks for its menu; other typing asks for nothing.
+                let caret = prompt.caret();
+                let word = mention_at(&text, caret);
+                self.mention_span = word.map(|(at, _)| (at, caret));
+                let query = word.map(|(_, query)| query.to_owned());
+                if thread.ops.mentions.query != query {
+                    intents.push(AppAction::Chat(ChatAction::Mention(query)));
+                }
                 session.set_draft_text(&thread_id, &text);
                 // The send button follows the text.
                 self.redraw(cx);
+            }
+            if let Some(intent) = self.accept_mention(cx, &prompt, state, actions) {
+                intents.push(intent);
             }
             for (row, item) in self
                 .portal_list(ids!(questions.list))
@@ -410,7 +474,11 @@ impl Widget for ChatScreen {
             if item.button(ids!(steer)).clicked(actions) {
                 intents.push(AppAction::SteerQueued(queue_id.clone()));
             }
+            if item.button(ids!(edit)).clicked(actions) {
+                intents.push(AppAction::Chat(ChatAction::EditQueued(queue_id.clone())));
+            }
         }
+        intents.extend(self.panel_intents(cx, actions));
         // Option sheets: a tap acts on the row as it was drawn.
         if self.view(ids!(picker.scrim)).finger_up(actions).is_some() {
             intents.push(AppAction::ClosePicker);
@@ -458,40 +526,205 @@ impl Widget for ChatScreen {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // The message list keeps the line in view in place by itself when older history arrives.
         if let Some(state) = scope.data.get_mut::<AppState>()
-            && let Some(thread) = state
-                .session_mut()
-                .and_then(|session| session.thread.as_mut())
+            && let Some(session) = state.session_mut()
+            && let Some(thread) = session.thread.as_mut()
         {
             thread.prepended = 0;
+            // A find match that is loaded now comes into view.
+            if let Some(item_id) = session.take_jump() {
+                self.messages(ids!(messages)).jump_to_item(cx, &item_id);
+            }
         }
+        let mut controls_changed = false;
         if let Some(state) = scope.data.get::<AppState>()
             && let Some(session) = state.session()
-            && self.filled != Some((state.revision, session.revision()))
+            && self.filled != Some((state.revision, session.controls_revision()))
         {
+            controls_changed = true;
             self.fill(cx, state);
-            self.filled = Some((state.revision, session.revision()));
+            self.filled = Some((state.revision, session.controls_revision()));
         }
         let picker_uid = self.portal_list(ids!(picker.list)).widget_uid();
         let questions_uid = self.portal_list(ids!(questions.list)).widget_uid();
         let queue_uid = self.portal_list(ids!(queue.list)).widget_uid();
+        let find_uid = self.portal_list(ids!(find.results)).widget_uid();
+        let side_uid = self.portal_list(ids!(side.list)).widget_uid();
+        let mentions_uid = self.portal_list(ids!(mentions.list)).widget_uid();
         while let Some(widget) = self.view.draw_walk(cx, scope, walk).step() {
             let Some(state) = scope.data.get::<AppState>() else {
                 continue;
             };
-            if widget.widget_uid() == picker_uid {
+            let uid = widget.widget_uid();
+            if uid == picker_uid {
                 let (_, rows) = sheet::picker_rows(state);
                 self.sheet_hits = sheet::draw_rows(cx, &widget, &rows);
-            } else if widget.widget_uid() == questions_uid {
+            } else if uid == questions_uid {
                 draw_questions(cx, &widget, state);
-            } else if widget.widget_uid() == queue_uid {
-                self.queue_ids = draw_queue(cx, &widget, state);
+            } else if uid == queue_uid {
+                draw_queue(cx, &widget, state, controls_changed);
+            } else if uid == find_uid {
+                chat_actions::draw_find(cx, &widget, &self.find_rows);
+            } else if uid == side_uid {
+                chat_actions::draw_side(cx, &widget, &self.side_rows);
+            } else if uid == mentions_uid {
+                let columns = self.columns(cx, 56.0);
+                chat_actions::draw_mentions(cx, &widget, &self.suggestions, columns);
             }
+        }
+        // Focus needs the field's drawn area.
+        if std::mem::take(&mut self.focus_find) {
+            self.text_input(ids!(find.query)).set_key_focus(cx);
         }
         DrawStep::done()
     }
 }
 
 impl ChatScreen {
+    /// How many characters of 10-point text fit across the screen, less `margin`.
+    fn columns(&self, cx: &Cx, margin: f64) -> usize {
+        let width = self.view.area().rect(cx).size.x;
+        let width = if width > 0.0 { width } else { 360.0 };
+        crate::text::columns(width - margin, 10.0)
+    }
+
+    /// Replaces the `@` word with the tapped entry of the `@` menu. A project file goes along
+    /// as a `file` block too, like one attached from the file browser.
+    fn accept_mention(
+        &mut self,
+        cx: &mut Cx,
+        prompt: &PromptInputRef,
+        state: &mut AppState,
+        actions: &Actions,
+    ) -> Option<AppAction> {
+        let list = self.portal_list(ids!(mentions.list));
+        let (row, _) = super::tapped_rows(&list, actions).into_iter().next()?;
+        let suggestion = self.suggestions.get(row)?.clone();
+        let (at, caret) = self.mention_span.take()?;
+        let text = prompt.text();
+        // The text moved on since the menu was drawn: leave it alone.
+        text.get(at..caret).filter(|word| word.starts_with('@'))?;
+        let (text, caret) = accept_mention(&text, at, caret, &suggestion.insert);
+        let session = state.session_mut()?;
+        let thread_id = session.thread.as_ref()?.id.clone();
+        session.set_draft_text(&thread_id, &text);
+        if let Some(path) = &suggestion.path {
+            session.attach_file(&thread_id, path);
+        }
+        prompt.set_text_at(cx, &text, caret);
+        self.redraw(cx);
+        Some(AppAction::Chat(ChatAction::Mention(None)))
+    }
+
+    /// Taps in the find bar, the side question panel and the rewind dialog.
+    fn panel_intents(&mut self, cx: &mut Cx, actions: &Actions) -> Vec<AppAction> {
+        let mut intents = Vec::new();
+        let mut push = |action: ChatAction| intents.push(AppAction::Chat(action));
+        let folded = self.find_folded;
+        if let Some(text) = self.text_input(ids!(find.query)).changed(actions) {
+            self.find_folded = false;
+            push(ChatAction::FindText(text));
+        }
+        if self.button(ids!(find.count)).clicked(actions) {
+            self.find_folded = !self.find_folded;
+        }
+        if self.button(ids!(find.close)).clicked(actions) {
+            self.find_folded = false;
+            push(ChatAction::CloseFind);
+        }
+        let results = self.portal_list(ids!(find.results));
+        for (row, _) in super::tapped_rows(&results, actions) {
+            if let Some(found) = self.find_rows.get(row) {
+                // The list gives way to the conversation, where the match comes into view.
+                self.find_folded = true;
+                push(ChatAction::Jump {
+                    item_id: found.item_id.clone(),
+                    ordinal: found.ordinal,
+                });
+            }
+        }
+        if folded != self.find_folded {
+            self.filled = None;
+            self.redraw(cx);
+        }
+        if self.view(ids!(side.scrim)).finger_up(actions).is_some()
+            || self.button(ids!(side.close)).clicked(actions)
+        {
+            push(ChatAction::CloseSide);
+        }
+        if self.button(ids!(side.clear)).clicked(actions) {
+            push(ChatAction::ClearSide);
+        }
+        let input = self.text_input(ids!(side.input));
+        if self.button(ids!(side.ask)).clicked(actions) || input.returned(actions).is_some() {
+            let question = input.text();
+            if !question.trim().is_empty() {
+                input.set_text(cx, "");
+            }
+            push(ChatAction::AskSide(question));
+        }
+        if self.view(ids!(rewind.scrim)).finger_up(actions).is_some()
+            || self.button(ids!(rewind.cancel)).clicked(actions)
+        {
+            push(ChatAction::CloseRewind);
+        }
+        if self.button(ids!(rewind.confirm)).clicked(actions) {
+            push(ChatAction::ConfirmRewind);
+        }
+        intents
+    }
+
+    /// The find bar, the `@` menu, the side question panel and the rewind dialog of `thread`.
+    fn fill_panels(
+        &mut self,
+        cx: &mut Cx2d,
+        state: &AppState,
+        session: &Session,
+        thread: &OpenThread,
+    ) {
+        let ops = &thread.ops;
+        let find_open = ops.find.is_some();
+        if find_open && !self.find_open {
+            self.find_folded = false;
+        }
+        self.find_rows = if find_open {
+            chat_actions::find_rows(session, self.columns(cx, 70.0))
+        } else {
+            Vec::new()
+        };
+        chat_actions::fill_find(
+            cx,
+            &self.view(ids!(find)),
+            session,
+            self.find_rows.len(),
+            self.find_folded,
+        );
+        self.focus_find |= find_open && !self.find_open;
+        self.find_open = find_open;
+        // The `@` word must still be in the draft: sending or editing elsewhere replaces the
+        // text without a change from the field.
+        let text = session
+            .draft(&thread.id)
+            .map_or("", |draft| draft.text.as_str());
+        let live = self.mention_span.is_some_and(|(at, caret)| {
+            mention_at(text, caret).is_some_and(|(start, query)| {
+                start == at && ops.mentions.query.as_deref() == Some(query)
+            })
+        });
+        self.suggestions = if live && state.is_ready() && thread.writable() {
+            session.mention_suggestions()
+        } else {
+            Vec::new()
+        };
+        chat_actions::fill_mentions(cx, &self.view(ids!(mentions)), &self.suggestions);
+        self.side_rows = if ops.side.open {
+            chat_actions::side_rows(session)
+        } else {
+            Vec::new()
+        };
+        chat_actions::fill_side(cx, &self.view(ids!(side)), session, self.side_rows.len());
+        chat_actions::fill_rewind(cx, &self.view(ids!(rewind)), ops.rewind.as_ref());
+    }
+
     fn fill(&mut self, cx: &mut Cx2d, state: &AppState) {
         let Some(session) = state.session() else {
             return;
@@ -564,6 +797,7 @@ impl ChatScreen {
         );
 
         let queued = thread.queue.len();
+        self.queue_ids = thread.queue.iter().map(|message| message.id.clone()).collect();
         self.view(ids!(queue)).set_visible(cx, queued > 0);
         if queued > 0 {
             style::set_label(
@@ -587,8 +821,13 @@ impl ChatScreen {
         let enabled = ready
             && match task {
                 Task::Stop => !thread.interrupting,
+                // Content on its way back into the draft must arrive before it can be sent.
                 Task::Send | Task::Steer | Task::Queue => {
-                    typed && !draft.is_locked() && resumable && thread.option_change.is_none()
+                    typed
+                        && !draft.is_locked()
+                        && resumable
+                        && thread.option_change.is_none()
+                        && !thread.ops.restoring()
                 }
             };
         let prompt = self.prompt_input(ids!(prompt));
@@ -625,6 +864,7 @@ impl ChatScreen {
             .map(crate::app::project_name);
         let context = context_text(&thread.usage);
         fill_tray_footer(cx, &self.view, host, project, context.as_deref());
+        self.fill_panels(cx, state, session, thread);
 
         let picker = state
             .picker
@@ -659,17 +899,17 @@ impl ChatScreen {
     }
 }
 
-/// Fills the queue list and returns the queued message ID behind each row.
-fn draw_queue(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState) -> Vec<String> {
+/// Rebind only new rows or changed controls, even when the conversation scrolls.
+fn draw_queue(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState, changed: bool) {
     let Some(session) = state.session() else {
-        return Vec::new();
+        return;
     };
     let Some(thread) = session.thread.as_ref() else {
-        return Vec::new();
+        return;
     };
     let list = widget.as_portal_list();
     let Some(mut list) = list.borrow_mut() else {
-        return Vec::new();
+        return;
     };
     let can_steer = session.can_steer() && thread.is_active();
     list.set_item_range(cx, 0, thread.queue.len());
@@ -677,14 +917,30 @@ fn draw_queue(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState) -> Vec<String
         let Some(message) = thread.queue.get(index) else {
             continue;
         };
-        let row = list.item(cx, index, live_id!(QueueRow));
+        let (row, existed) = list.item_with_existed(cx, index, live_id!(QueueRow));
+        if existed && !changed {
+            row.draw_all(cx, &mut Scope::empty());
+            continue;
+        }
         row.label(ids!(text)).set_text(
             cx,
-            &crate::text::one_line(&queued_text(&message.content), 20),
+            &crate::text::one_line(queued_text(&message.content), 20),
         );
         let cancelling = thread.cancelling.contains(&message.id);
         let steering = thread.steering.contains(&message.id);
-        let idle = state.is_ready() && thread.writable() && !cancelling && !steering;
+        let editing = thread.ops.editing.contains(&message.id);
+        let idle = state.is_ready() && thread.writable() && !cancelling && !steering && !editing;
+        let edit = row.button(ids!(edit));
+        style::set_button(
+            cx,
+            &edit,
+            if editing {
+                tr!("退回中…", "Returning…")
+            } else {
+                tr!("编辑", "Edit")
+            },
+        );
+        edit.set_enabled(cx, idle && !thread.ops.rolling_back);
         row.view(ids!(steer_box)).set_visible(cx, can_steer);
         let steer = row.button(ids!(steer));
         style::set_button(
@@ -710,11 +966,6 @@ fn draw_queue(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState) -> Vec<String
         cancel.set_enabled(cx, idle);
         row.draw_all(cx, &mut Scope::empty());
     }
-    thread
-        .queue
-        .iter()
-        .map(|message| message.id.clone())
-        .collect()
 }
 
 fn draw_questions(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState) {
@@ -741,7 +992,7 @@ fn draw_questions(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState) {
                 ..
             } => {
                 let item = list.item(cx, index, live_id!(Choice));
-                item.label(ids!(name)).set_text(cx, label);
+                item.label(ids!(name)).set_text(cx, &crate::text::one_line(label, 384));
                 let description = description.unwrap_or_default();
                 item.view(ids!(detail_box))
                     .set_visible(cx, !description.is_empty());

@@ -16,6 +16,7 @@ use crate::{
     state::{AppAction, AppState},
     style::set_label,
     text,
+    workbench::WorkAction,
 };
 
 live_design! {
@@ -149,6 +150,32 @@ live_design! {
         }
     }
 
+    // "Archived conversations" under a list: a quiet row that opens them.
+    pub ArchivedFoot = <View> {
+        width: Fill, height: Fit
+        padding: {left: 20, right: 20, top: 14, bottom: 10}
+        spacing: 10
+        align: {y: 0.5}
+        cursor: Hand
+        <View> {
+            width: 20, height: 20
+            align: {x: 0.5, y: 0.5}
+            <Icon> {
+                icon_walk: { width: 16, height: 16 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/archive.svg"), color: (ARCO_FAINT) }
+            }
+        }
+        text = <Label> {
+            width: Fill
+            padding: 0
+            flow: Right, draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 10.1 } }
+        }
+        <Icon> {
+            icon_walk: { width: 10, height: 10 }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/next.svg"), color: (ARCO_FAINT) }
+        }
+    }
+
     pub ThreadsScreen = {{ThreadsScreen}} {
         width: Fill, height: Fill
         flow: Overlay
@@ -170,6 +197,7 @@ live_design! {
                     align: {x: 0.5}
                     text = <MutedText> {}
                 }
+                Archived = <ArchivedFoot> {}
                 // Room under the last row for the floating bar.
                 Tail = <View> { width: Fill, height: 84 }
             }
@@ -213,6 +241,9 @@ pub struct ThreadsScreen {
     /// The computer and project the list showed, to start another project's list at its top.
     #[rust]
     shown_for: Option<(String, Option<String>)>,
+    /// The row of the archived conversations' entry, when drawn.
+    #[rust]
+    archived_row: Option<usize>,
 }
 
 /// A time group of the project page.
@@ -234,7 +265,7 @@ impl Group {
     /// Where a conversation falls by the local calendar day it last changed on: today,
     /// yesterday, earlier in this week (weeks start on Monday) or its month. `offset_ms` is the
     /// phone's offset from UTC.
-    fn of(thread: &ThreadSummary, now_ms: i64, offset_ms: i64) -> Self {
+    pub(crate) fn of(thread: &ThreadSummary, now_ms: i64, offset_ms: i64) -> Self {
         if thread.pinned {
             return Self::Pinned;
         }
@@ -258,7 +289,7 @@ impl Group {
         }
     }
 
-    fn title(&self, now_ms: i64, offset_ms: i64) -> String {
+    pub(crate) fn title(&self, now_ms: i64, offset_ms: i64) -> String {
         match self {
             Self::Pinned => tr!("已置顶", "Pinned").to_owned(),
             Self::Today => tr!("今天", "Today").to_owned(),
@@ -307,15 +338,22 @@ fn civil_month(days: i64) -> (i64, u32) {
 
 /// One line of the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Line {
+pub(crate) enum Line {
     Header(Group),
     Thread(usize),
     More,
+    /// The project's archived conversations, under its list.
+    Archived,
     Tail,
 }
 
 /// The lines of the page: pinned conversations, then the rest in time groups, newest first.
-fn lines(threads: &[ThreadSummary], more: bool, now_ms: i64, offset_ms: i64) -> Vec<Line> {
+pub(crate) fn lines(
+    threads: &[ThreadSummary],
+    more: bool,
+    now_ms: i64,
+    offset_ms: i64,
+) -> Vec<Line> {
     let mut order: Vec<usize> = (0..threads.len()).collect();
     order.sort_by_key(|&index| {
         let thread = &threads[index];
@@ -356,12 +394,26 @@ impl Widget for ThreadsScreen {
             cx.widget_action(uid, &scope.path, AppAction::NewThread);
         }
         let list = self.portal_list(ids!(list));
-        let taps: Vec<String> = super::tapped_rows(&list, actions)
-            .into_iter()
-            .filter_map(|(row, _)| self.drawn.get(&row).cloned())
-            .collect();
-        for thread_id in taps {
-            cx.widget_action(uid, &scope.path, AppAction::OpenThread(thread_id));
+        let mut intents = Vec::new();
+        for (row, _) in super::tapped_rows(&list, actions) {
+            if let Some(thread_id) = self.drawn.get(&row) {
+                intents.push(AppAction::OpenThread(thread_id.clone()));
+            } else if Some(row) == self.archived_row {
+                let project = scope
+                    .data
+                    .get::<AppState>()
+                    .and_then(AppState::session)
+                    .and_then(|session| session.list.project.clone());
+                intents.push(AppAction::Work(WorkAction::OpenArchived(project)));
+            }
+        }
+        for (row, _) in super::menu::held_rows(&list, actions) {
+            if let Some(thread_id) = self.drawn.get(&row) {
+                intents.push(AppAction::Work(WorkAction::ThreadMenu(thread_id.clone())));
+            }
+        }
+        for intent in intents {
+            cx.widget_action(uid, &scope.path, intent);
         }
     }
 
@@ -406,7 +458,10 @@ impl Widget for ThreadsScreen {
             let now = arco_mobile_core::now_ms();
             let offset = local_offset_ms(now);
             let threads = &session.list.threads;
-            let lines = lines(threads, session.list.next_cursor.is_some(), now, offset);
+            let mut lines = lines(threads, session.list.next_cursor.is_some(), now, offset);
+            if session.list.project.is_some() && session.list.loaded {
+                lines.insert(lines.len() - 1, Line::Archived);
+            }
             let list_ref = widget.as_portal_list();
             let shown_for = Some((host, session.list.project.clone()));
             if self.shown_for != shown_for {
@@ -418,6 +473,7 @@ impl Widget for ThreadsScreen {
             };
             let width = cx.turtle().inner_rect().size.x;
             self.drawn.clear();
+            self.archived_row = None;
             list.set_item_range(cx, 0, lines.len());
             while let Some(index) = list.next_visible_item(cx) {
                 match lines.get(index) {
@@ -444,6 +500,16 @@ impl Widget for ThreadsScreen {
                         );
                         row.draw_all(cx, &mut Scope::empty());
                         self.want_more = !session.list.loading;
+                    }
+                    Some(Line::Archived) => {
+                        let row = list.item(cx, index, live_id!(Archived));
+                        set_label(
+                            cx,
+                            &row.label(ids!(text)),
+                            tr!("已归档会话", "Archived conversations"),
+                        );
+                        self.archived_row = Some(index);
+                        row.draw_all(cx, &mut Scope::empty());
                     }
                     Some(Line::Tail) => {
                         let row = list.item(cx, index, live_id!(Tail));
@@ -522,7 +588,8 @@ pub fn fill_session_row(
     fill_agent_mark(cx, &row.view(ids!(mark)), &thread.agent_id);
     let waiting = thread.status == ThreadStatus::AwaitingInput;
     let running = thread.status == ThreadStatus::Running;
-    let failed = thread.status == ThreadStatus::Error;
+    // Like the desktop's sidebar: a failure is marked until it was viewed.
+    let failed = super::menu::has_unseen_failure(thread);
     row.view(ids!(waiting)).set_visible(cx, waiting);
     if waiting {
         set_label(cx, &row.label(ids!(waiting_text)), tr!("等待中", "Waiting"));
@@ -539,7 +606,7 @@ pub fn fill_session_row(
 }
 
 #[cfg(unix)]
-fn local_offset_ms(now: i64) -> i64 {
+pub(crate) fn local_offset_ms(now: i64) -> i64 {
     let seconds = (now / 1000) as libc::time_t;
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: localtime_r writes the caller-owned tm on success.
@@ -551,7 +618,7 @@ fn local_offset_ms(now: i64) -> i64 {
     }
 }
 #[cfg(not(unix))]
-fn local_offset_ms(_: i64) -> i64 {
+pub(crate) fn local_offset_ms(_: i64) -> i64 {
     0
 }
 

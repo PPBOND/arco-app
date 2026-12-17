@@ -43,6 +43,9 @@ pub fn markdown_parts(text: &str) -> Vec<String> {
     if eighths(text) <= BUDGET {
         return vec![text.to_owned()];
     }
+    if simple_paragraph(text) {
+        return sentences(text, BUDGET);
+    }
     let mut packer = Packer::new("\n\n");
     for block in blocks(text) {
         match block {
@@ -65,6 +68,24 @@ pub fn markdown_parts(text: &str) -> Vec<String> {
         }
     }
     packer.finish()
+}
+
+/// A single paragraph without any of the markers rewritten by agent_markdown.
+/// A newline, image, table, heading or task list needs full block context.
+pub fn simple_paragraph(text: &str) -> bool {
+    !text.contains(['\r', '\n', '[', ']', '|', '#', '`', '~'])
+        && !text.starts_with([' ', '\t'])
+}
+
+/// Earlier cuts of a single long line are stable. Re-split the last part only,
+/// including a sentence boundary that was previously below the split threshold.
+pub fn append_paragraph(parts: &mut Vec<String>, delta: &str) {
+    let last = parts.last_mut().unwrap();
+    last.push_str(delta);
+    if eighths(last) > BUDGET || parts.len() > 1 {
+        let tail = parts.pop().unwrap();
+        parts.extend(sentences(&tail, BUDGET));
+    }
 }
 
 /// Plain text, as a user message or a tool's output reads, in parts that are each drawn as a
@@ -265,7 +286,11 @@ fn code_pieces(open: &str, close: Option<&str>, body: &[&str]) -> Vec<String> {
             .next()
             .unwrap_or("```")
     });
-    let room = BUDGET.saturating_sub(fences).max(BUDGET / 2);
+    // A pathological info string or fence must not be repeated on every row.
+    if fences > BUDGET / 2 {
+        return line_pieces(&whole().lines().collect::<Vec<_>>(), "\n");
+    }
+    let room = BUDGET - fences;
     let pieces = line_pieces_with_limit(body, "\n", room);
     let mut out = Vec::new();
     let mut lines: Vec<String> = Vec::new();
@@ -360,6 +385,19 @@ mod tests {
         (0..count)
             .map(|index| char::from_u32(0x4E00 + index as u32).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn incremental_cuts_match_a_complete_paragraph() {
+        let mut text = String::new();
+        let mut parts = vec![String::new()];
+        for delta in ["a", &chinese(150), "。", &chinese(42), "b", &chinese(500), "!", "c"] {
+            text.push_str(delta);
+            append_paragraph(&mut parts, delta);
+            assert_eq!(parts, markdown_parts(&text));
+        }
+        let fence = format!("```{}\nx\n```", chinese(800));
+        assert!(markdown_parts(&fence).iter().all(|part| weight(part) <= PART_WEIGHT));
     }
 
     #[test]

@@ -61,6 +61,9 @@ pub struct ImageSpan<'a> {
 /// plain `[link](data:…)` or an example inside a code block or a code span is no image. A
 /// `data:` target may run over line breaks; any other ends on its line.
 pub fn markdown_image_spans(text: &str) -> Vec<ImageSpan<'_>> {
+    if !text.contains("![") {
+        return Vec::new();
+    }
     let code = code_ranges(text);
     let in_code = |at: usize| {
         let next = code.partition_point(|range| range.end <= at);

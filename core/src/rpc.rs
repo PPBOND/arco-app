@@ -11,10 +11,11 @@ use arco_proto::{
     ConfigOption, Item, ItemKind, NoticeLevel, QueuedMessage, SlashCommand, ThreadEvent,
     ThreadSummary, ThreadUsage,
     rpc::{
-        AgentOptionsResult, AgentsResult, AppInfo, ErrorCode, FsEntry, GitDiffResult,
-        GitStatusResult, OptionsResult, ProjectsResult, RelayActions, RemoteStatus, RpcError,
-        ServerEvent, ThreadItemsResult, ThreadOpenResult, ThreadResult, ThreadsListResult,
-        WorkspaceFileResult,
+        AgentMentionsResult, AgentOptionsResult, AgentsResult, AppInfo, ErrorCode, FsEntry,
+        FsFindResult, GitDiffResult, GitStatusResult, OptionsResult, ProjectsResult, RelayActions,
+        RemoteStatus, RewindFilesResult, RpcError, ServerEvent, ThreadFindResult,
+        ThreadItemsResult, ThreadOpenResult, ThreadResult, ThreadSideQuestionResult,
+        ThreadsListResult, WorkspaceFileResult,
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -44,6 +45,18 @@ pub enum ReplyKind {
     GitStatus,
     GitDiff,
     Remote,
+    /// Search, project changes, folders and Git history, see [`crate::workbench`].
+    Work(crate::workbench::WorkKind),
+    /// `threads.rewindFiles`.
+    RewindFiles,
+    /// `threads.sideQuestion`.
+    SideAnswer,
+    /// `threads.find`.
+    Find,
+    /// `agents.mentions`.
+    Mentions,
+    /// `fs.find`.
+    FileMatches,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +78,12 @@ pub enum Reply {
     GitStatus(GitStatusResult),
     GitDiff(Box<GitDiffResult>),
     Remote(RemoteStatus),
+    Work(Box<crate::workbench::WorkReply>),
+    RewindFiles(RewindFilesResult),
+    SideAnswer(ThreadSideQuestionResult),
+    Find(ThreadFindResult),
+    Mentions(AgentMentionsResult),
+    FileMatches(FsFindResult),
 }
 
 /// Why a request has no result.
@@ -232,6 +251,12 @@ pub fn decode(kind: ReplyKind, raw: Option<&RawValue>) -> Result<Reply, Failure>
         ReplyKind::GitStatus => Reply::GitStatus(parse(raw)?),
         ReplyKind::GitDiff => Reply::GitDiff(Box::new(parse(raw)?)),
         ReplyKind::Remote => Reply::Remote(parse(raw)?),
+        ReplyKind::Work(kind) => Reply::Work(Box::new(crate::workbench::decode(kind, raw)?)),
+        ReplyKind::RewindFiles => Reply::RewindFiles(parse(raw)?),
+        ReplyKind::SideAnswer => Reply::SideAnswer(parse(raw)?),
+        ReplyKind::Find => Reply::Find(parse(raw)?),
+        ReplyKind::Mentions => Reply::Mentions(parse(raw)?),
+        ReplyKind::FileMatches => Reply::FileMatches(parse(raw)?),
     })
 }
 

@@ -21,9 +21,14 @@ use crate::{
     kit::messages::MessagesWidgetRefExt,
     platform::{self, CameraAccess, Lifecycle, Picked},
     scan::Scanner,
-    screens::{sheet, viewer::ImageViewerWidgetRefExt},
+    screens::{
+        chat_actions::{self, ChatAction},
+        sheet,
+        viewer::ImageViewerWidgetRefExt,
+    },
     state::{Active, AppAction, AppState, Confirm, PairForm, Picker, QuestionsDraft, Screen},
     style,
+    workbench::WorkAction,
 };
 
 fn scan_aim() -> &'static str {
@@ -47,9 +52,9 @@ fn scan_denied() -> &'static str {
     )
 }
 
-/// Network events redraw the screen at most this often. A streamed reply lays its Markdown out
-/// again on every draw, so the cap bounds that work; input from the user still redraws at once.
-const NET_REDRAW_SECONDS: f64 = 0.08;
+/// Coalesce network bursts independently of input and scrolling.
+const NET_REDRAW_SECONDS: f64 = 0.016;
+const TYPING_SAVE_SECONDS: f64 = 0.25;
 
 live_design! {
     use link::theme::*;
@@ -65,6 +70,12 @@ live_design! {
     use crate::screens::files::*;
     use crate::screens::scan::*;
     use crate::screens::viewer::*;
+    use crate::screens::menu::*;
+    use crate::screens::search::*;
+    use crate::screens::archived::*;
+    use crate::screens::settings::*;
+    use crate::screens::git::*;
+    use crate::screens::folders::*;
 
     App = {{App}} {
         ui: <Root> {
@@ -97,15 +108,39 @@ live_design! {
                                 back = <GlassButton> {
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/back.svg") }
                                 }
-                                <View> {
+                                // In a conversation the title opens its menu, marked by a chevron.
+                                title_box = <View> {
                                     width: Fill, height: Fit
                                     flow: Down, spacing: 1
                                     padding: {left: 6, right: 6}
-                                    title = <Label> {
-                                        width: Fill
-                                        padding: 0
-                                        align: {x: 0.5}
-                                        flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 11.6 } }
+                                    cursor: Hand
+                                    <View> {
+                                        width: Fill, height: Fit
+                                        spacing: 5
+                                        align: {x: 0.5, y: 0.5}
+                                        title = <Label> {
+                                            width: Fit
+                                            padding: 0
+                                            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 11.6 } }
+                                        }
+                                        title_mark = <View> {
+                                            visible: false
+                                            width: 16, height: 16
+                                            align: {x: 0.5, y: 0.5}
+                                            show_bg: true
+                                            draw_bg: {
+                                                fn pixel(self) -> vec4 {
+                                                    let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                                                    sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, self.rect_size.x * 0.5);
+                                                    sdf.fill(#F4F4F5);
+                                                    return sdf.result;
+                                                }
+                                            }
+                                            <Icon> {
+                                                icon_walk: { width: 9, height: 9 }
+                                                draw_icon: { svg_file: dep("crate://self/resources/icons/down.svg"), color: (ARCO_MUTED) }
+                                            }
+                                        }
                                     }
                                     subtitle = <Label> {
                                         width: Fill
@@ -115,6 +150,23 @@ live_design! {
                                     }
                                 }
                                 action = <ChipButton> {}
+                                // Search, settings and the project menu, see `crate::workbench`.
+                                search = <GlassButton> {
+                                    visible: false
+                                    icon_walk: { width: 17, height: 17 }
+                                    draw_icon: { svg_file: dep("crate://self/resources/icons/search.svg") }
+                                }
+                                settings = <GlassButton> {
+                                    visible: false
+                                    icon_walk: { width: 17, height: 17 }
+                                    draw_icon: { svg_file: dep("crate://self/resources/icons/settings.svg") }
+                                }
+                                more = <GlassButton> {
+                                    visible: false
+                                    // The icon scales to its dots' own bounds.
+                                    icon_walk: { width: 18, height: 4 }
+                                    draw_icon: { svg_file: dep("crate://self/resources/icons/more.svg") }
+                                }
                                 files = <GlassButton> {
                                     visible: false
                                     icon_walk: { width: 17, height: 17 }
@@ -141,8 +193,17 @@ live_design! {
                             files = <FilesScreen> { visible: false }
                             preview = <PreviewScreen> { visible: false }
                             scan = <ScanScreen> { visible: false }
+                            search = <SearchScreen> { visible: false }
+                            archived = <ArchivedScreen> { visible: false }
+                            settings = <SettingsScreen> { visible: false }
+                            git_log = <GitLogScreen> { visible: false }
+                            commit = <CommitScreen> { visible: false }
+                            commit_diff = <CommitDiffScreen> { visible: false }
+                            folders = <FoldersScreen> { visible: false }
                         }
                     }
+                    // Menus and the rename field over any screen.
+                    work_layer = <WorkLayer> {}
                     toast = <View> {
                         visible: false
                         width: Fill, height: Fill
@@ -261,6 +322,10 @@ pub struct App {
     #[rust]
     redraw_timer: Timer,
     #[rust]
+    draft_timer: Timer,
+    #[rust]
+    drawn_controls: Option<(u64, u64)>,
+    #[rust]
     scanner: Scanner,
     /// Polls the camera permission while the scan screen waits for it.
     #[rust]
@@ -289,7 +354,13 @@ impl AppMain for App {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
         let modal = self.state.confirm.is_some();
         if matches!(event, Event::Draw(_)) {
-            self.drawn_context = self.state.session().map(|s| s.action_context());
+            let controls = self.state.session().map(|s| {
+                (self.runtime.as_ref().map_or(0, |r| r.generation), s.controls_revision())
+            });
+            if controls != self.drawn_controls {
+                self.drawn_context = self.state.session().map(|s| s.action_context());
+                self.drawn_controls = controls;
+            }
         }
         if matches!(event, Event::MouseDown(_) | Event::KeyDown(_))
             || matches!(event,Event::TouchUpdate(update) if update.touches.iter().any(|t| matches!(t.state,makepad_platform::event::TouchState::Start)))
@@ -324,8 +395,15 @@ impl AppMain for App {
             return;
         }
         self.ui.handle_event(cx, event, &mut scope);
-        // The composers change drafts inside the screens; save every change as it happens.
-        if matches!(event, Event::Actions(_)) {
+        // Bound the loss window even if typing never pauses. Submit, background
+        // and disconnect still flush synchronously without waiting for this timer.
+        if matches!(event, Event::Actions(_)) && self.draft_timer.is_empty()
+            && let (Some(runtime), Some(session)) = (&self.runtime, self.state.session())
+            && runtime.saved_revision != Some(session.drafts_revision())
+        {
+            self.draft_timer = cx.start_timeout(TYPING_SAVE_SECONDS);
+        }
+        if matches!(event, Event::Shutdown) {
             self.save_typed_drafts();
         }
     }
@@ -338,6 +416,9 @@ impl MatchEvent for App {
         i18n::set_english(english);
         let data_dir = data_dir(cx);
         let _ = fs::create_dir_all(&data_dir);
+        // A language chosen in Settings wins over the phone's.
+        self.state.work.language = crate::workbench::load_language(&data_dir);
+        crate::workbench::apply_language(self.state.work.language);
         let book = match HostBook::open(&data_dir) {
             Ok(book) => book,
             Err(error) => {
@@ -429,13 +510,24 @@ impl MatchEvent for App {
             || !paired.is_empty()
             || !relay_codes.is_empty()
             || !relay_paired.is_empty();
+        let mut text_only = false;
         if !events.is_empty()
             && let Some(active) = self.state.active.as_mut()
         {
             // One batch: a long backlog reloads the thread instead of replaying every delta.
-            let previous = active.session.action_context();
+            let watching = self.state.confirm.is_some() || self.state.questions.is_some()
+                || matches!(self.state.picker, Some(Picker::Request { .. }));
+            let previous = watching.then(|| active.session.action_context());
+            let controls = active.session.controls_revision();
+            let streaming = events.iter().all(|e| matches!(e, NetEvent::Event(server)
+                if matches!(**server, arco_mobile_core::proto::rpc::ServerEvent::Thread {
+                    event: arco_mobile_core::proto::ThreadEvent::TextDelta { .. }, ..
+                })));
             active.session.on_net_batch(events);
-            if previous != active.session.action_context() {
+            // A gap or a backlog can enqueue a reopen even in a batch of deltas.
+            text_only = streaming && controls == active.session.controls_revision()
+                && paired.is_empty() && relay_codes.is_empty() && relay_paired.is_empty();
+            if !text_only && previous.is_some_and(|old| old != active.session.action_context()) {
                 if matches!(
                     self.state.confirm,
                     Some(Confirm::Stop { .. } | Confirm::DangerOption { .. })
@@ -467,10 +559,13 @@ impl MatchEvent for App {
         for (host_id, generation, result) in relay_paired {
             self.on_relay_paired(cx, &host_id, generation, result);
         }
-        if !self.collect_platform(cx) && !incoming {
+        let platform = self.collect_platform(cx);
+        if !platform && !incoming {
             return;
         }
-        self.settle(cx);
+        if platform || !text_only {
+            self.settle(cx);
+        }
         self.redraw_soon(cx);
     }
 
@@ -504,6 +599,31 @@ impl MatchEvent for App {
         if self.ui.button(ids!(header.files)).clicked(actions) {
             intents.push(AppAction::OpenFiles);
         }
+        let project = self
+            .state
+            .session()
+            .and_then(|session| session.list.project.clone())
+            .filter(|_| self.state.screen == Screen::Threads);
+        if self.ui.button(ids!(header.search)).clicked(actions) {
+            intents.push(AppAction::Work(WorkAction::OpenSearch(project.clone())));
+        }
+        if self.ui.button(ids!(header.settings)).clicked(actions) {
+            intents.push(AppAction::Work(WorkAction::OpenSettings));
+        }
+        if self.ui.button(ids!(header.more)).clicked(actions)
+            && let Some(project) = project
+        {
+            intents.push(AppAction::Work(WorkAction::ProjectMenu(project)));
+        }
+        if self.state.screen == Screen::Chat
+            && self
+                .ui
+                .view(ids!(header.title_box))
+                .finger_up(actions)
+                .is_some_and(|up| up.was_tap())
+        {
+            intents.push(chat_actions::conversation_menu());
+        }
         if self.ui.view(ids!(toast.card)).finger_up(actions).is_some() {
             intents.push(AppAction::DismissToast);
         }
@@ -525,6 +645,7 @@ impl MatchEvent for App {
                     | AppAction::OpenPicker(Picker::Request { .. })
                     | AppAction::CancelQueued(_)
                     | AppAction::SteerQueued(_)
+                    | AppAction::Chat(ChatAction::EditQueued(_))
                     | AppAction::Send(_)
                     | AppAction::StartThread
             ) && self.pressed_context != self.state.session().map(|s| s.action_context())
@@ -544,6 +665,14 @@ impl MatchEvent for App {
     }
 
     fn handle_timer(&mut self, cx: &mut Cx, event: &TimerEvent) {
+        if self.draft_timer.is_timer(event).is_some() {
+            self.draft_timer = Timer::default();
+            if let Err(error) = self.save_drafts(false) {
+                self.report_save_error(error);
+                self.update_shell(cx);
+                self.ui.redraw(cx);
+            }
+        }
         if self.toast_timer.is_timer(event).is_some() {
             self.state.toast = None;
             self.refresh(cx);
@@ -603,11 +732,16 @@ impl MatchEvent for App {
         let handled = if self.state.viewer.is_some() {
             self.dispatch(cx, AppAction::CloseViewer);
             true
+        } else if self.state.confirm.is_none() && crate::workbench::has_overlay(&self.state) {
+            self.dispatch(cx, AppAction::Work(WorkAction::CloseOverlay));
+            true
         } else if self.state.confirm.is_some()
             || self.state.picker.is_some()
             || self.state.questions.is_some()
         {
             self.dispatch(cx, AppAction::Cancelled);
+            true
+        } else if chat_actions::close_panel(&mut self.state) {
             true
         } else if self.state.back.is_empty() {
             false
@@ -683,6 +817,8 @@ impl App {
                 if let Some(session) = self.state.session_mut() {
                     session.open_thread(&thread_id);
                 }
+                // A conversation menu can open its parent or a sub-conversation.
+                self.state.picker = None;
                 self.state.expanded = Default::default();
                 self.state.show(Screen::Chat);
             }
@@ -784,6 +920,10 @@ impl App {
             AppAction::CopyText(text) => {
                 if !text.is_empty() {
                     cx.copy_to_clipboard(&text);
+                }
+                // Copy is an entry of a line's menu.
+                if matches!(self.state.picker, Some(Picker::Chat(_))) {
+                    self.state.picker = None;
                 }
                 self.state.toast(tr!("已复制", "Copied"), false);
             }
@@ -924,6 +1064,7 @@ impl App {
                     self.back(cx);
                 }
             }
+            AppAction::Chat(action) => chat_actions::dispatch(&mut self.state, action),
             AppAction::Confirmed => self.confirmed(),
             AppAction::Cancelled => {
                 self.state.confirm = None;
@@ -931,6 +1072,14 @@ impl App {
                 self.state.questions = None;
             }
             AppAction::DismissToast => self.state.toast = None,
+            AppAction::Work(action) => {
+                // The chat screen's conversation menu offers the management rows of the lists.
+                if matches!(self.state.picker, Some(Picker::Chat(_))) {
+                    self.state.picker = None;
+                }
+                let data_dir = self.runtime.as_ref().map(|runtime| runtime.data_dir.clone());
+                crate::workbench::dispatch(&mut self.state, action, data_dir.as_deref());
+            }
         }
         self.state.revision += 1;
     }
@@ -943,6 +1092,7 @@ impl App {
         if !self.state.go_back() {
             return;
         }
+        crate::workbench::left(&mut self.state, leaving);
         if leaving == Screen::Pair {
             // An answer still on its way belongs to a form the user left.
             self.state.pair_generation += 1;
@@ -1124,6 +1274,8 @@ impl App {
                 let result = self.state.session_mut().map(|session| session.interrupt());
                 self.report(result);
             }
+            Confirm::Work(confirm) => crate::workbench::confirmed(&mut self.state, confirm),
+            Confirm::Chat(confirm) => chat_actions::confirmed(&mut self.state, confirm),
         }
     }
 
@@ -1238,6 +1390,8 @@ impl App {
         self.state.questions = None;
         self.state.attach_to = None;
         self.state.image_for = None;
+        self.state.work.menu = None;
+        self.state.work.prompt = None;
     }
 
     fn remove_host(&mut self, host_id: &str) {
@@ -1762,6 +1916,7 @@ impl App {
     fn settle(&mut self, cx: &mut Cx) {
         self.commit();
         self.apply_outcomes();
+        self.leave_removed_chat(cx);
         self.commit();
         self.update_shell(cx);
     }
@@ -1855,6 +2010,7 @@ impl App {
         if let Some(started) = started {
             self.on_started(started);
         }
+        chat_actions::apply_outcomes(&mut self.state);
         self.close_settled_sheets();
         if revoked {
             self.disconnect();
@@ -1975,6 +2131,24 @@ impl App {
         }
     }
 
+    /// A conversation deleted on the computer or from this phone leaves its chat screen with
+    /// nothing to show, so the screen goes back to where the user came from.
+    fn leave_removed_chat(&mut self, cx: &mut Cx) {
+        let removed = self.state.screen == Screen::Chat
+            && self
+                .state
+                .session()
+                .is_some_and(|session| session.thread.is_none());
+        if !removed {
+            return;
+        }
+        // Sheets, questions and confirmations on this screen were all about the conversation.
+        self.state.picker = None;
+        self.state.questions = None;
+        self.state.confirm = None;
+        self.back(cx);
+    }
+
     /// Writes the active host's drafts if they changed since the last write. `durable` makes
     /// the data reach storage before the call returns.
     fn save_drafts(&mut self, durable: bool) -> Result<(), String> {
@@ -2031,6 +2205,13 @@ impl App {
             (Screen::Files, ids!(screens.files)),
             (Screen::Preview, ids!(screens.preview)),
             (Screen::Scan, ids!(screens.scan)),
+            (Screen::Search, ids!(screens.search)),
+            (Screen::Archived, ids!(screens.archived)),
+            (Screen::Settings, ids!(screens.settings)),
+            (Screen::GitLog, ids!(screens.git_log)),
+            (Screen::Commit, ids!(screens.commit)),
+            (Screen::CommitDiff, ids!(screens.commit_diff)),
+            (Screen::Folders, ids!(screens.folders)),
         ];
         for (candidate, id) in screens {
             self.ui.widget(id).set_visible(cx, candidate == screen);
@@ -2038,6 +2219,14 @@ impl App {
         let (title, subtitle) = self.titles();
         let width = self.ui.view(ids!(header)).area().rect(cx).size.x;
         let available = if width > 0. { width - 140. } else { 180. };
+        // The conversation's title opens its menu; the chevron takes room from the title.
+        let menu = screen == Screen::Chat
+            && self
+                .state
+                .session()
+                .is_some_and(|session| session.thread.is_some());
+        self.ui.view(ids!(header.title_mark)).set_visible(cx, menu);
+        let available = if menu { available - 21. } else { available };
         let title = crate::text::one_line(&title, crate::text::columns(available, 12.));
         let subtitle = crate::text::one_line(&subtitle, crate::text::columns(available, 10.));
         // The home screen draws its own top bar.
@@ -2070,10 +2259,15 @@ impl App {
             _ => false,
         };
         self.ui.button(ids!(header.files)).set_visible(cx, files);
+        let (search, settings, more) = crate::workbench::header_buttons(&self.state);
+        self.ui.button(ids!(header.search)).set_visible(cx, search);
+        self.ui.button(ids!(header.settings)).set_visible(cx, settings);
+        self.ui.button(ids!(header.more)).set_visible(cx, more);
         // Keeps the title centred when the right side has no action.
-        self.ui
-            .view(ids!(header.balance))
-            .set_visible(cx, back && !action && !files);
+        self.ui.view(ids!(header.balance)).set_visible(
+            cx,
+            back && !action && !files && !search && !settings && !more,
+        );
         self.ui
             .view(ids!(header.rule))
             .set_visible(cx, screen == Screen::Chat);
@@ -2216,6 +2410,13 @@ impl App {
                 tr!("扫描二维码", "Scan the QR code").to_owned(),
                 String::new(),
             ),
+            Screen::Search
+            | Screen::Archived
+            | Screen::Settings
+            | Screen::GitLog
+            | Screen::Commit
+            | Screen::CommitDiff
+            | Screen::Folders => crate::workbench::titles(&self.state, self.state.screen),
         }
     }
 }
@@ -2325,6 +2526,8 @@ fn confirm_text(confirm: &Confirm) -> (String, &'static str) {
             ),
             tr!("停止", "Stop"),
         ),
+        Confirm::Work(confirm) => crate::workbench::confirm_text(confirm),
+        Confirm::Chat(confirm) => chat_actions::confirm_text(confirm),
     }
 }
 

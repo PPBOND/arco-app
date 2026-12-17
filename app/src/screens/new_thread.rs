@@ -17,6 +17,7 @@ use crate::{
     },
     state::{AppAction, AppState, ImageKey, Picker},
     style::{self, set_label},
+    workbench::WorkAction,
 };
 
 live_design! {
@@ -63,10 +64,12 @@ live_design! {
                 width: Fill, height: Fill
                 flow: Down, spacing: 8
                 padding: {left: 18, right: 18, top: 10, bottom: 16}
-                <View> {
+                // The folder the conversation starts in; a tap chooses another.
+                folder = <View> {
                     width: Fill, height: Fit
                     flow: Right, spacing: 12
                     align: {y: 0.5}
+                    cursor: Hand
                     <IconBadge> {
                         width: 44, height: 44
                         draw_bg: { color: (ARCO_ACCENT_SOFT) }
@@ -80,6 +83,10 @@ live_design! {
                         flow: Down, spacing: 3
                         project = <TitleText> { width: Fill, flow: Right }
                         path = <MutedText> { width: Fill, flow: Right, draw_text: { text_style: { font_size: 9.0 } } }
+                    }
+                    change = <Label> {
+                        padding: 0
+                        draw_text: { color: (ARCO_PRIMARY), text_style: <THEME_FONT_REGULAR> { font_size: 9.5 } }
                     }
                 }
                 agent_title = <ArcoText> {
@@ -236,6 +243,16 @@ impl Widget for NewThreadScreen {
         if self.button(ids!(prepare)).clicked(actions) {
             intents.push(AppAction::PrepareOptions);
         }
+        // Another folder only while nothing is being started from this one.
+        if self
+            .view(ids!(folder))
+            .finger_up(actions)
+            .is_some_and(|up| up.was_tap())
+            && !form_draft(state).is_some_and(Draft::is_locked)
+            && let Some(cwd) = state.session().and_then(|s| s.new_thread.cwd.clone())
+        {
+            intents.push(AppAction::Work(WorkAction::OpenFolders(cwd)));
+        }
         if self.button(ids!(send_new)).clicked(actions) {
             intents.push(AppAction::CheckDelivery);
         }
@@ -285,6 +302,7 @@ impl NewThreadScreen {
             },
         );
         set_label(cx, &self.label(ids!(path)), &super::tail(cwd, 44));
+        set_label(cx, &self.label(ids!(change)), tr!("更换", "Change"));
         set_label(
             cx,
             &self.label(ids!(agent_title)),

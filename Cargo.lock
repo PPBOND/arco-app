@@ -49,6 +49,7 @@ dependencies = [
  "makepad-android-state",
  "makepad-code-editor",
  "makepad-widgets",
+ "pulldown-cmark",
  "qrcodegen",
  "rqrr",
  "security-framework",

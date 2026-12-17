@@ -25,6 +25,15 @@ pub enum Screen {
     Preview,
     /// The camera scanning the pairing QR code.
     Scan,
+    // Search, management, Git history and settings, see `crate::workbench`.
+    Search,
+    Archived,
+    Settings,
+    GitLog,
+    Commit,
+    CommitDiff,
+    /// The folder a new conversation starts in.
+    Folders,
 }
 
 /// The host the phone is connected to.
@@ -135,6 +144,10 @@ pub enum Confirm {
     Stop {
         queued: usize,
     },
+    /// Deleting a conversation, hiding a project or archiving its conversations.
+    Work(crate::workbench::WorkConfirm),
+    /// A conversation operation of the chat screen, see [`crate::screens::chat_actions`].
+    Chat(crate::screens::chat_actions::ChatConfirm),
 }
 
 /// Answers being assembled for a questions request.
@@ -163,6 +176,8 @@ pub enum Picker {
     SendMode,
     /// A project file or a phone image for the draft.
     Attach { new_thread: bool },
+    /// A menu of the open conversation, see [`crate::screens::chat_actions`].
+    Chat(crate::screens::chat_actions::ChatSheet),
 }
 
 impl Picker {
@@ -172,7 +187,7 @@ impl Picker {
             Self::Values { new_thread, .. }
             | Self::Model { new_thread }
             | Self::Attach { new_thread } => *new_thread,
-            Self::Request { .. } | Self::SendMode => false,
+            Self::Request { .. } | Self::SendMode | Self::Chat(_) => false,
             Self::Agents => true,
         }
     }
@@ -219,6 +234,8 @@ pub struct AppState {
     pub viewer: Option<ImageKey>,
     /// Bumped whenever something visible changed outside the session.
     pub revision: u64,
+    /// Menus, the rename field, the language and the Git tab, see `crate::workbench`.
+    pub work: crate::workbench::WorkUi,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -360,6 +377,9 @@ pub enum AppAction {
     CheckDelivery,
     ViewImage(ImageKey),
     CloseViewer,
+    /// Fork, edit, rewind, find, side questions and the other operations of the open
+    /// conversation, see [`crate::screens::chat_actions`].
+    Chat(crate::screens::chat_actions::ChatAction),
     // Files
     Browse(String),
     PreviewFile(String),
@@ -369,6 +389,8 @@ pub enum AppAction {
     Confirmed,
     Cancelled,
     DismissToast,
+    /// Search, management, Git history and settings, see `crate::workbench`.
+    Work(crate::workbench::WorkAction),
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 use makepad_widgets::*;
 
 pub mod chat;
+pub mod chat_actions;
 pub mod files;
 pub mod hosts;
 pub mod new_thread;
@@ -13,6 +14,13 @@ pub mod scan;
 pub mod sheet;
 pub mod threads;
 pub mod viewer;
+// Search, management, Git history and settings.
+pub mod archived;
+pub mod folders;
+pub mod git;
+pub mod menu;
+pub mod search;
+pub mod settings;
 
 pub fn live_design(cx: &mut Cx) {
     sheet::live_design(cx);
@@ -22,10 +30,18 @@ pub fn live_design(cx: &mut Cx) {
     // Projects reuse the conversation rows of the thread list.
     threads::live_design(cx);
     projects::live_design(cx);
+    // The chat screen uses the panels of its operations.
+    chat_actions::live_design(cx);
     chat::live_design(cx);
     new_thread::live_design(cx);
     files::live_design(cx);
     scan::live_design(cx);
+    menu::live_design(cx);
+    search::live_design(cx);
+    archived::live_design(cx);
+    settings::live_design(cx);
+    git::live_design(cx);
+    folders::live_design(cx);
 }
 
 /// Rows of `list` the user tapped (not dragged) in this batch of actions.

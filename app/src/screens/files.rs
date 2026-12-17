@@ -1,13 +1,18 @@
 //! Read-only workspace browsing: Git changes, folders, file previews and single-file diffs. The
 //! same list picks a host file to attach to a draft.
 
-use arco_mobile_core::{proto::rpc::FilePreviewContent, tr, trf};
+use arco_mobile_core::{
+    proto::rpc::FilePreviewContent,
+    tr, trf,
+    workbench::{BLAME_LINES, Blame, short_id},
+};
 use makepad_widgets::*;
 
 use crate::{
     images::Cache as ImageCache,
     state::{AppAction, AppState, ImageKey},
     style,
+    workbench::WorkAction,
 };
 
 live_design! {
@@ -37,7 +42,15 @@ live_design! {
             flow: Down, spacing: 6
             padding: {left: 18, right: 16, top: 4, bottom: 6}
             mode = <ArcoText> { width: Fill, draw_text: { color: (ARCO_PRIMARY), text_style: { font_size: 10.0 } } }
-            git = <MutedText> { width: Fill }
+            <View> {
+                width: Fill, height: Fit
+                spacing: 8, align: {y: 0.5}
+                git = <MutedText> { width: Fill }
+                history = <ChipButton> {
+                    visible: false
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/branch.svg") }
+                }
+            }
             location = <View> {
                 width: Fill, height: Fit
                 spacing: 8, align: {y: 0.5}
@@ -64,6 +77,17 @@ live_design! {
         padding: {left: 10, right: 10, top: 1, bottom: 1}
         show_bg: true
         draw_bg: { color: #FFFFFF }
+        // Which commit last changed the line, on the first line of each run.
+        who_box = <View> {
+            visible: false
+            width: 86, height: Fit
+            padding: {right: 6}
+            who = <Label> {
+                width: Fill
+                padding: 0
+                flow: Right, draw_text: { text_style: <THEME_FONT_REGULAR> { font_size: 8.0 }, color: (ARCO_PRIMARY) }
+            }
+        }
         number = <Label> {
             width: 40
             padding: 0
@@ -83,7 +107,12 @@ live_design! {
             width: Fill, height: Fit
             flow: Down, spacing: 4
             padding: {left: 18, right: 16, top: 2, bottom: 8}
-            path = <StrongText> { width: Fill }
+            <View> {
+                width: Fill, height: Fit
+                spacing: 8, align: {y: 0.5}
+                path = <StrongText> { width: Fill }
+                blame = <ChipButton> { visible: false }
+            }
             note = <MutedText> { width: Fill }
         }
         // An image file: the picture as wide as the screen, scrolling when it is tall; a tap
@@ -168,6 +197,11 @@ impl Widget for FilesScreen {
             return;
         };
         let mut intents = Vec::new();
+        if self.button(ids!(history)).clicked(actions)
+            && let Some(cwd) = state.session().and_then(|session| session.files.cwd.clone())
+        {
+            intents.push(AppAction::Work(WorkAction::OpenGit(cwd)));
+        }
         if self.button(ids!(up)).clicked(actions)
             && let Some(files) = state.session().map(|session| &session.files)
         {
@@ -235,6 +269,10 @@ impl Widget for FilesScreen {
                 None => String::new(),
             };
             self.label(ids!(git)).set_text(cx, &git);
+            let history = self.button(ids!(history));
+            let repo = files.status.as_ref().is_some_and(|status| status.is_repo);
+            history.set_visible(cx, repo && state.attach_to.is_none());
+            style::set_button(cx, &history, tr!("历史", "History"));
             let path = if files.dir.is_empty() {
                 "/"
             } else {
@@ -311,7 +349,7 @@ fn is_picture(path: &str) -> bool {
 }
 
 /// A Git change status as the host reports it, in the interface language when it is a known one.
-fn change_label(status: &str) -> &str {
+pub(crate) fn change_label(status: &str) -> &str {
     match status {
         "modified" => tr!("已修改", "modified"),
         "added" => tr!("新增", "added"),
@@ -357,6 +395,15 @@ impl Widget for PreviewScreen {
             self.redraw(cx);
         }
         if let Event::Actions(actions) = event
+            && self.button(ids!(blame)).clicked(actions)
+        {
+            cx.widget_action(
+                self.widget_uid(),
+                &scope.path,
+                AppAction::Work(WorkAction::ToggleBlame),
+            );
+        }
+        if let Event::Actions(actions) = event
             && self
                 .view(ids!(picture_box))
                 .finger_up(actions)
@@ -379,6 +426,12 @@ impl Widget for PreviewScreen {
             if widget.widget_uid() != list_uid {
                 continue;
             }
+            let blame = scope
+                .data
+                .get::<AppState>()
+                .filter(|state| state.work.blame && !self.lines.diff)
+                .and_then(AppState::session)
+                .map(|session| &session.workbench.git.blame);
             let list = widget.as_portal_list();
             let Some(mut list) = list.borrow_mut() else {
                 continue;
@@ -404,6 +457,10 @@ impl Widget for PreviewScreen {
                 row.apply_over(cx, live! { draw_bg: { color: (color) } });
                 row.label(ids!(number)).set_text(cx, &number);
                 row.label(ids!(text)).set_text(cx, text);
+                row.view(ids!(who_box)).set_visible(cx, blame.is_some());
+                if let Some(blame) = blame {
+                    style::set_label(cx, &row.label(ids!(who)), &blame_text(blame, index));
+                }
                 row.draw_all(cx, &mut Scope::empty());
             }
         }
@@ -476,6 +533,7 @@ impl PreviewScreen {
         } else {
             (String::new(), String::new(), false)
         };
+        let note = self.fill_blame(cx, state, note);
         self.label(ids!(note)).set_text(cx, &note);
         let picture = state
             .session()
@@ -556,5 +614,82 @@ impl PreviewScreen {
             self.portal_list(ids!(lines))
                 .set_first_id_and_scroll(0, 0.0);
         }
+    }
+}
+
+impl PreviewScreen {
+    /// Shows the blame button for text files of a repository, and adds what the note should say
+    /// about the commits shown beside the lines.
+    fn fill_blame(&mut self, cx: &mut Cx2d, state: &AppState, note: String) -> String {
+        let session = state.session();
+        let preview = session.and_then(|session| session.files.preview.as_ref());
+        let file = preview.and_then(|preview| preview.file.as_ref());
+        let text_file =
+            file.is_some_and(|file| matches!(file.content, FilePreviewContent::Text { .. }));
+        let repo = session
+            .and_then(|session| session.files.status.as_ref())
+            .is_some_and(|status| status.is_repo);
+        let button = self.button(ids!(blame));
+        button.set_visible(cx, text_file && repo);
+        style::set_button(
+            cx,
+            &button,
+            if state.work.blame {
+                tr!("隐藏提交", "Hide commits")
+            } else {
+                tr!("逐行提交", "Blame")
+            },
+        );
+        let Some(blame) = session
+            .map(|session| &session.workbench.git.blame)
+            .filter(|_| state.work.blame && text_file)
+        else {
+            return note;
+        };
+        let extra = if let Some(error) = &blame.error {
+            error.clone()
+        } else if blame.loading {
+            tr!("正在读取每一行的提交…", "Reading the commit of each line…").to_owned()
+        } else if let Some(result) = &blame.blame {
+            let shown = file
+                .and_then(|file| file.review.as_ref())
+                .map(|review| review.snapshot.as_str());
+            if result.file_snapshot.is_some() && shown.is_some() && result.file_snapshot.as_deref() != shown {
+                tr!(
+                    "文件在读取后有变化，提交信息可能对不上。请返回后重新打开。",
+                    "The file changed since it was read; the commits may not match. Go back and open it again."
+                )
+                .to_owned()
+            } else if result.line_count > BLAME_LINES {
+                trf!(
+                    "只标出前 {BLAME_LINES} 行的提交。",
+                    "Commits are shown for the first {BLAME_LINES} lines."
+                )
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        match (note.is_empty(), extra.is_empty()) {
+            (_, true) => note,
+            (true, false) => extra,
+            (false, false) => format!("{note} {extra}"),
+        }
+    }
+}
+
+/// Columns of the blame beside a line: the short ID and the start of the author's name.
+const BLAME_COLUMNS: usize = 15;
+
+/// The commit that last changed line `index` (0-based), on the first line of its run.
+fn blame_text(blame: &Blame, index: usize) -> String {
+    match blame.line(index as u32 + 1) {
+        Some((Some(commit), true)) => crate::text::one_line(
+            &format!("{} {}", short_id(&commit.id), commit.author_name),
+            BLAME_COLUMNS,
+        ),
+        Some((None, true)) => tr!("未提交", "Not committed").to_owned(),
+        _ => String::new(),
     }
 }

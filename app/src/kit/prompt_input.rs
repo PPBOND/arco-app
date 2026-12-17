@@ -7,7 +7,8 @@
 // phone images, the access mode, and the model with its reasoning effort, the way Kettu's phone
 // composer does; the send button becomes Stop, Steer or Queue while a turn runs, with a separate
 // Stop beside it once something is typed. No speech or realtime buttons. Colors, icons and the
-// placeholder follow Kettu's phone composer and the interface language.
+// placeholder follow Kettu's phone composer and the interface language. The caret is reported,
+// and the text can be replaced at it, for the `@` menu.
 
 use arco_mobile_core::{session::DraftImage, tr};
 use makepad_widgets::*;
@@ -386,6 +387,8 @@ pub struct PromptInput {
     file_paths: Vec<String>,
     #[rust]
     thumbs: ImageCache,
+    #[rust]
+    thumbnails_changed: bool,
 }
 
 const IMAGE_IDS: [&[LiveId]; IMAGE_SLOTS] = [ids!(img0), ids!(img1), ids!(img2), ids!(img3)];
@@ -409,6 +412,7 @@ impl Widget for PromptInput {
         if let Event::Signal = event
             && self.thumbs.poll(cx)
         {
+            self.thumbnails_changed = true;
             self.redraw(cx);
         }
     }
@@ -533,6 +537,24 @@ impl PromptInput {
     /// The text the user typed, when it changed.
     pub fn changed(&self, actions: &Actions) -> Option<String> {
         self.text_input(ids!(text_input)).changed(actions)
+    }
+
+    /// The caret's byte index in the text.
+    pub fn caret(&self) -> usize {
+        self.text_input(ids!(text_input)).cursor().index
+    }
+
+    /// Replaces the text, for example with an `@` entry chosen from the menu, and puts the caret
+    /// at the byte index `caret`, keeping the keyboard on the field so typing goes on.
+    pub fn set_text_at(&mut self, cx: &mut Cx, text: &str, caret: usize) {
+        let input = self.text_input(ids!(text_input));
+        input.set_text(cx, text);
+        let cursor = makepad_widgets::makepad_draw::text::selection::Cursor {
+            index: caret.min(text.len()),
+            prefer_next_row: false,
+        };
+        input.set_cursor(cx, cursor, false);
+        input.set_key_focus(cx);
     }
 
     pub fn task(&self) -> Task {
@@ -687,6 +709,10 @@ fn rgb(hex: u32) -> Vec4 {
 }
 
 impl PromptInputRef {
+    pub fn take_thumbnails_changed(&self) -> bool {
+        self.borrow_mut().is_some_and(|mut p| std::mem::take(&mut p.thumbnails_changed))
+    }
+
     /// See [`PromptInput::configure`].
     pub fn configure(&self, cx: &mut Cx, task: Task, enabled: bool, locked: bool) {
         if let Some(mut inner) = self.borrow_mut() {
@@ -774,6 +800,17 @@ impl PromptInputRef {
 
     pub fn changed(&self, actions: &Actions) -> Option<String> {
         self.borrow().and_then(|inner| inner.changed(actions))
+    }
+
+    pub fn caret(&self) -> usize {
+        self.borrow().map_or(0, |inner| inner.caret())
+    }
+
+    /// See [`PromptInput::set_text_at`].
+    pub fn set_text_at(&self, cx: &mut Cx, text: &str, caret: usize) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_text_at(cx, text, caret);
+        }
     }
 
     pub fn task(&self) -> Task {

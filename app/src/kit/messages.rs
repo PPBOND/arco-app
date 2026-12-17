@@ -24,7 +24,7 @@ use arco_mobile_core::{
         InteractionRequest, Item, ItemKind, NoticeLevel, RequestBody, RequestResolution,
         StopReason, ThreadStatus,
     },
-    session::{Answerable, OpenThread, Session},
+    session::{Answerable, Session},
     timeline::Timeline,
     tr, trf,
 };
@@ -45,8 +45,6 @@ const REQUEST_BUTTONS: usize = 4;
 const PICTURE_SIDE: f64 = 200.0;
 /// Pictures side by side are smaller.
 const PICTURE_SIDE_MANY: f64 = 104.0;
-/// A request's detail is shown up to this; the rest stays on the host.
-const REQUEST_DETAIL_LIMIT: usize = 512;
 
 /// Keep the first visible row at the top even after several input events were
 /// coalesced. Unknown heights are resolved by PortalList on this draw.
@@ -103,6 +101,7 @@ struct DrawnRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ItemView {
     joins_work: bool,
+    simple_stream: bool,
     /// The parts of a message's text, or of an expanded step's output.
     parts: Rc<Vec<String>>,
     /// The files a user message names.
@@ -120,9 +119,57 @@ struct Rows {
     lines: Vec<Line>,
     anchors: Vec<Option<Anchor>>,
     views: HashMap<String, ItemView>,
+    summaries: HashMap<usize, render::WorkSummary>,
 }
 
 impl Rows {
+    fn target(&self, timeline: &Timeline, id: &str) -> Option<usize> {
+        let index = timeline.index_of(id)?;
+        let start = render::row_start(&self.lines, index);
+        let end = render::row_start(&self.lines, index + 1);
+        if start < end {
+            // Prefer the actual step inside an expanded group.
+            return Some(if matches!(self.lines[start], Line::Work { .. }) {
+                (start + 1).min(end - 1)
+            } else {
+                start
+            });
+        }
+        let before = start.checked_sub(1)?;
+        matches!(self.lines[before], Line::Work { end, .. } if index < end).then_some(before)
+    }
+
+    fn append_reply(&mut self, timeline: &Timeline) -> Option<usize> {
+        let (index, len) = timeline.appended_since(self.revision?)?;
+        let item = &timeline.items()[index];
+        let ItemKind::AgentMessage { text, streaming: true } = &item.kind else {
+            return None;
+        };
+        let view = self.views.get_mut(&item.id)?;
+        let delta = text.get(len..)?;
+        let suffix = if len == 0 { delta } else { delta.trim_start_matches([' ', '\t']) };
+        if !view.simple_stream || !text::simple_paragraph(suffix) {
+            return None;
+        }
+        let parts = Rc::make_mut(&mut view.parts);
+        let old = parts.len();
+        text::append_paragraph(parts, delta);
+        let start = render::row_start(&self.lines, index);
+        let dirty = start + old - 1;
+        if parts.len() > old {
+            if let Line::Part { last, .. } = &mut self.lines[dirty] {
+                *last = false;
+            }
+            for part in old..parts.len() {
+                let at = start + part;
+                self.lines.insert(at, Line::Part { index, part, last: part + 1 == parts.len() });
+                self.anchors.insert(at, Some(Anchor { item_id: item.id.clone(), part, work: false }));
+            }
+        }
+        self.revision = Some(timeline.revision());
+        Some(dirty)
+    }
+
     fn locate(&self, timeline: &Timeline, anchor: &Anchor) -> Option<usize> {
         let index = timeline.index_of(&anchor.item_id)?;
         let start = render::row_start(&self.lines, index);
@@ -145,6 +192,12 @@ impl Rows {
         scope: &str,
     ) -> usize {
         let items = timeline.items();
+        if Rc::ptr_eq(&self.expanded, expanded)
+            && self.working == working
+            && let Some(dirty) = self.append_reply(timeline)
+        {
+            return dirty;
+        }
         let changes = self.revision.and_then(|rev| timeline.changes_since(rev));
         let mut updated;
         let rebuild;
@@ -193,8 +246,13 @@ impl Rows {
         self.expanded = expanded.clone();
         self.working = working;
         let parts = |i: usize| self.views[&items[i].id].parts.len().max(1);
+        let summarize = |line: &Line| match *line {
+            Line::Work { first, end } => Some((first, render::work_summary(items.range(first..end)))),
+            _ => None,
+        };
         if rebuild {
             self.lines = render::lines(items, timeline.has_more(), working, expanded, parts, parts);
+            self.summaries = self.lines.iter().filter_map(summarize).collect();
             self.anchors = (0..self.lines.len())
                 .map(|at| render::anchor(&self.lines, items, at))
                 .collect();
@@ -207,6 +265,12 @@ impl Rows {
             let end = render::row_start(&self.lines, range.end);
             let mut rows = Vec::new();
             render::append_lines(&mut rows, items, range, expanded, parts, parts);
+            for line in &self.lines[start..end] {
+                if let Line::Work { first, .. } = line {
+                    self.summaries.remove(first);
+                }
+            }
+            self.summaries.extend(rows.iter().filter_map(summarize));
             let anchors = (0..rows.len()).map(|i| render::anchor(&rows, items, i));
             self.anchors.splice(start..end, anchors);
             self.lines.splice(start..end, rows);
@@ -280,6 +344,7 @@ live_design! {
             StepPart = <StepPart> {}
             PlanLine = <PlanLine> {}
             RequestLine = <RequestLine> {}
+            RequestPart = <NoticeLine> {}
             NoticeLine = <NoticeLine> {}
             TurnLine = <TurnLine> {}
             LoadingLine = <LoadingLine> {}
@@ -369,6 +434,8 @@ pub struct Messages {
     /// Jump to the newest line on the next draw and keep following it.
     #[rust]
     follow: bool,
+    #[rust]
+    jump_item: Option<String>,
 
     /// Rows of the last draw, by list index.
     #[rust]
@@ -383,6 +450,8 @@ pub struct Messages {
     /// Thumbnails of the open thread's pictures.
     #[rust]
     thumbs: ImageCache,
+    #[rust]
+    thumbs_changed: bool,
 }
 
 const PICTURE_SLOTS: [&[LiveId]; 4] = [ids!(img0), ids!(img1), ids!(img2), ids!(img3)];
@@ -396,6 +465,7 @@ impl Widget for Messages {
         if let Event::Signal = event
             && self.thumbs.poll(cx)
         {
+            self.thumbs_changed = true;
             self.redraw(cx);
         }
         let uid = self.widget_uid();
@@ -453,11 +523,10 @@ impl Widget for Messages {
         if self.drawn_for.is_some() {
             self.last_position = Some((list.first_id(), list.scroll_position()));
             let end = self.rows.lines.len();
-            let at_end = end == 0
-                || list.is_at_end()
-                || list
-                    .position_of_item(cx, end)
-                    .is_some_and(|top| top + 4.0 <= list.area().rect(cx).size.y + 1.0);
+            let at_end = end == 0 || tail_visible(
+                list.position_of_item(cx, end),
+                list.area().rect(cx).size.y,
+            );
             if self.at_end != at_end {
                 self.at_end = at_end;
                 self.button(ids!(jump_to_bottom)).set_visible(cx, !at_end);
@@ -471,7 +540,15 @@ impl Widget for Messages {
 impl Messages {
     /// Shows the newest line and follows new output, for example after the user sends.
     pub fn follow_end(&mut self) {
+        self.jump_item = None;
         self.follow = true;
+    }
+
+    /// Resolve against the current projection on the next draw, after any prepend.
+    pub fn jump_to_item(&mut self, cx: &mut Cx, item_id: &str) {
+        self.follow = false;
+        self.jump_item = Some(item_id.to_owned());
+        self.redraw(cx);
     }
 
     fn draw_list(&mut self, cx: &mut Cx2d, list_ref: PortalListRef, state: &AppState) {
@@ -523,7 +600,9 @@ impl Messages {
         // when no timeline event arrived. Keep the end pinned until the user moves.
         let pinned = self.at_end && self.last_position == Some((first, scroll));
         list_ref.set_tail_range(false);
-        if !same_thread || jump || pinned {
+        if let Some(at) = self.jump_item.take().and_then(|id| self.rows.target(timeline, &id)) {
+            list_ref.set_first_id_and_scroll(at, 0.0);
+        } else if !same_thread || jump || pinned {
             // A small terminal row lets the list lay out even a screen-high reply from below.
             list_ref.set_first_id_and_scroll(count, 0.0);
         } else {
@@ -542,8 +621,8 @@ impl Messages {
         let mut list = list_ref.borrow_mut().unwrap();
         list.set_item_range(cx, 0, count + 1);
         let mut reached_tail = false;
-        let same_session_state = self.drawn_revision == active.session.revision();
-        self.drawn_revision = active.session.revision();
+        let same_session_state = self.drawn_revision == active.session.controls_revision();
+        self.drawn_revision = active.session.controls_revision();
 
         while let Some(index) = list.next_visible_item(cx) {
             // PortalList asks for a predecessor even when the first row already
@@ -566,7 +645,7 @@ impl Messages {
             let row = if !resized
                 && index < dirty
                 && let Some(previous) = self.drawn.get_mut(&index)
-                && previous.pictures == 0
+                && (previous.pictures == 0 || !self.thumbs_changed)
                 && let Some((template, _)) = list.get_item(index)
                 && (template != live_id!(RequestLine) || same_session_state)
             {
@@ -595,18 +674,23 @@ impl Messages {
                         continue;
                     }
                     Line::Item(at) => {
-                        self.draw_item(cx, &mut list, index, &items[at], &active.session, thread)
+                        self.draw_item(cx, &mut list, index, &items[at], &active.session, 0)
                     }
                     Line::Part {
                         index: at,
                         part,
                         last,
-                    } => self.draw_part(cx, &mut list, index, &items[at], part, last),
-                    Line::Work { first, end } => {
+                    } => match items[at].kind {
+                        ItemKind::UserMessage { .. } | ItemKind::AgentMessage { .. } => {
+                            self.draw_part(cx, &mut list, index, &items[at], part, last)
+                        }
+                        _ => self.draw_item(cx, &mut list, index, &items[at], &active.session, part),
+                    },
+                    Line::Work { first, .. } => {
                         let row = list.item(cx, index, live_id!(WorkLine));
                         let key = render::work_key(&items[first]);
                         let open = state.expanded.contains(&key);
-                        let summary = render::work_summary(items.range(first..end));
+                        let summary = &self.rows.summaries[&first];
                         let columns = text::columns(width - 110.0, 10.0);
                         row.label(ids!(summary))
                             .set_text(cx, &text::one_line(&summary.text, columns));
@@ -647,6 +731,7 @@ impl Messages {
             }
         }
         self.drawn.retain(|_, row| std::mem::take(&mut row.visible));
+        self.thumbs_changed = false;
     }
 
     fn view_of(&self, item: &Item) -> ItemView {
@@ -660,7 +745,7 @@ impl Messages {
         index: usize,
         item: &Item,
         session: &Session,
-        thread: &OpenThread,
+        part: usize,
     ) -> (WidgetRef, DrawnRow) {
         let mut drawn = DrawnRow {
             item_id: item.id.clone(),
@@ -705,16 +790,24 @@ impl Messages {
                 row.label(ids!(title)).set_text(cx, tr!("计划", "Plan"));
                 row.label(ids!(progress))
                     .set_text(cx, &render::plan_progress(entries));
-                row.label(ids!(text))
-                    .set_text(cx, &render::truncate(render::plan_text(entries), 640));
+                row.label(ids!(text)).set_text(cx, &self.rows.views[&item.id].parts[part]);
                 row
             }
             ItemKind::Request(request) => {
-                let row = list.item(cx, index, live_id!(RequestLine));
-                drawn.choices = self.fill_request(cx, &row, session, thread, request);
-                row
+                let parts = &self.rows.views[&item.id].parts;
+                if part + 1 < parts.len() {
+                    // Only the final part offers actions, after the full request.
+                    let row = list.item(cx, index, live_id!(RequestPart));
+                    row.label(ids!(text)).set_text(cx, &parts[part]);
+                    row
+                } else {
+                    let row = list.item(cx, index, live_id!(RequestLine));
+                    let tail = (parts.len() > 1).then(|| parts[part].as_str());
+                    drawn.choices = self.fill_request(cx, &row, session, request, tail);
+                    row
+                }
             }
-            ItemKind::Notice { level, text, .. } => {
+            ItemKind::Notice { level, .. } => {
                 let row = list.item(cx, index, live_id!(NoticeLine));
                 let (fill, ink) = match level {
                     NoticeLevel::Info => (rgb(0xF1F2F4), rgb(0x48525F)),
@@ -725,10 +818,7 @@ impl Messages {
                     .apply_over(cx, live! { draw_bg: { color: (fill) } });
                 row.label(ids!(text))
                     .apply_over(cx, live! { draw_text: { color: (ink) } });
-                row.label(ids!(text)).set_text(
-                    cx,
-                    &render::truncate(text.trim().to_owned(), REQUEST_DETAIL_LIMIT),
-                );
+                row.label(ids!(text)).set_text(cx, &self.rows.views[&item.id].parts[part]);
                 row
             }
             ItemKind::TurnEnd {
@@ -930,22 +1020,28 @@ impl Messages {
         cx: &mut Cx2d,
         row: &WidgetRef,
         session: &Session,
-        thread: &OpenThread,
         request: &InteractionRequest,
+        tail: Option<&str>,
     ) -> Vec<AppAction> {
-        row.label(ids!(title))
-            .set_text(cx, &text::one_line(&request.title, 160));
-        let detail = request.detail.as_deref().unwrap_or_default();
+        let title = if tail.is_some() {
+            text::one_line(&request.title, 56)
+        } else {
+            request.title.clone()
+        };
+        row.label(ids!(title)).set_text(cx, &title);
+        let detail = tail.or(request.detail.as_deref()).unwrap_or_default();
         row.view(ids!(detail)).set_visible(cx, !detail.is_empty());
-        row.label(ids!(detail.text)).set_text(
-            cx,
-            &render::truncate(detail.to_owned(), REQUEST_DETAIL_LIMIT),
-        );
+        row.label(ids!(detail.text)).set_text(cx, detail);
         let pending = request.resolution.is_none();
-        let busy = thread.responding.contains(&request.request_id);
+        let busy = session.thread.as_ref()
+            .is_some_and(|thread| thread.responding.contains(&request.request_id));
         // While a reload is on its way the request may already be settled elsewhere; through a
         // relay the host must also list this occurrence before it takes an answer.
-        let answerable = session.answerable(&request.request_id);
+        let answerable = if pending {
+            session.answerable(&request.request_id)
+        } else {
+            Answerable::OnHost
+        };
         let frozen = busy || answerable != Answerable::Yes;
         let buttons = if pending {
             request_buttons(request)
@@ -998,8 +1094,9 @@ impl Messages {
             }
         }
         row.view(ids!(actions)).set_visible(cx, pending);
-        let status = match render::resolution_label(request) {
-            Some(label) => label,
+        let status = match request.resolution.as_ref() {
+            Some(_) if tail.is_some() => String::new(),
+            Some(_) => render::resolution_label(request).unwrap_or_default(),
             None if busy => tr!("正在发送你的回答…", "Sending your answer…").to_owned(),
             None => match answerable {
                 Answerable::Yes => String::new(),
@@ -1020,8 +1117,7 @@ impl Messages {
         };
         row.view(ids!(status_box))
             .set_visible(cx, !status.is_empty());
-        row.label(ids!(status))
-            .set_text(cx, &text::one_line(&status, 200));
+        row.label(ids!(status)).set_text(cx, &status);
         let name = if pending {
             tr!("等待你处理", "Waiting for you")
         } else {
@@ -1052,7 +1148,7 @@ impl Messages {
         let drawn = self.drawn.get(&index)?;
         let item = thread.timeline.as_ref()?.item(&drawn.item_id)?;
         match line {
-            ChatLineAction::Copy => render::copy_text(item).map(AppAction::CopyText),
+            ChatLineAction::Menu => Some(crate::screens::chat_actions::item_menu(&item.id)),
             ChatLineAction::Toggle => drawn.toggle.clone().map(AppAction::ToggleItem),
             ChatLineAction::Option(position) => drawn.choices.get(position).cloned(),
             ChatLineAction::Image(position) if position < drawn.pictures => {
@@ -1218,7 +1314,21 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
             } else {
                 text::plain_parts(&body)
             };
-            (parts, files)
+            (parts, text::one_line(&files, 96))
+        }
+        ItemKind::Plan { entries } => (text::plain_parts(&render::plan_text(entries)), String::new()),
+        ItemKind::Notice { text, .. } => (text::plain_parts(text.trim()), String::new()),
+        ItemKind::Request(request) => {
+            let mut body = request.title.clone();
+            if let Some(detail) = &request.detail {
+                body.push('\n');
+                body.push_str(detail);
+            }
+            if let Some(status) = render::resolution_label(request) {
+                body.push('\n');
+                body.push_str(&status);
+            }
+            (text::plain_parts(&body), String::new())
         }
         ItemKind::AgentMessage { text, .. } => (
             text::markdown_parts(&render::agent_markdown(text)),
@@ -1236,6 +1346,8 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
     };
     ItemView {
         joins_work: render::joins_work(item),
+        simple_stream: matches!(&item.kind, ItemKind::AgentMessage { text, streaming: true }
+            if text::simple_paragraph(text)),
         parts: Rc::new(parts),
         files: files.into(),
         pictures: Rc::new(pictures),
@@ -1250,7 +1362,9 @@ fn request_buttons(request: &InteractionRequest) -> Vec<(String, bool, AppAction
         return Vec::new();
     };
     let labels = render::permission_options(request);
-    let direct = if options.len() > REQUEST_BUTTONS {
+    let direct = if options.iter().any(|o| text::one_line(&o.label, 36) != o.label) {
+        0
+    } else if options.len() > REQUEST_BUTTONS {
         REQUEST_BUTTONS - 1
     } else {
         options.len()
@@ -1294,7 +1408,18 @@ fn rgb(hex: u32) -> Vec4 {
     vec4(channel(16), channel(8), channel(0), 1.0)
 }
 
+fn tail_visible(top: Option<f64>, height: f64) -> bool {
+    top.is_some_and(|y| y >= -1.0 && y + 4.0 <= height + 1.0)
+}
+
 impl MessagesRef {
+    /// Jump to a loaded item, or its header if folded. Missing items are ignored.
+    pub fn jump_to_item(&self, cx: &mut Cx, item_id: &str) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.jump_to_item(cx, item_id);
+        }
+    }
+
     /// See [`Messages::follow_end`].
     pub fn follow_end(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
@@ -1350,13 +1475,18 @@ mod tests {
             assert_eq!(rows.lines, fresh.lines);
             assert_eq!(rows.anchors, fresh.anchors);
             assert_eq!(rows.views, fresh.views);
+            assert_eq!(rows.summaries, fresh.summaries);
             assert!(rows.current(timeline, open, working));
             first
         };
         check(&mut rows, &timeline, &open, true);
+        assert_eq!(rows.target(&timeline, "4"), Some(2));
+        assert_eq!(rows.target(&timeline, "missing"), None);
         let history = rows.views["1"].parts.clone();
         Rc::make_mut(&mut open).extend(["work:2".into(), "2".into()]);
         assert_eq!(check(&mut rows, &timeline, &open, true), 2);
+        assert_eq!(rows.target(&timeline, "2"), Some(3));
+        assert_eq!(rows.target(&timeline, "4"), Some(4));
         timeline.apply(
             1,
             &ThreadEvent::ItemUpdated {
@@ -1396,6 +1526,34 @@ mod tests {
         let reopened = Timeline::from_snapshot(vec![make(1, false, "new")], 0, false);
         check(&mut rows, &reopened, &open, false);
         assert_eq!(rows.views["1"].parts.concat(), "new");
+    }
+
+    #[test]
+    fn follow_requires_the_full_tail_after_alignment() {
+        assert!(!tail_visible(None, 400.));
+        assert!(!tail_visible(Some(399.), 400.));
+        assert!(tail_visible(Some(396.), 400.));
+        assert!(tail_visible(Some(104.), 400.));
+    }
+
+    #[test]
+    fn long_cards_keep_their_text_in_bounded_rows() {
+        use arco_mobile_core::proto::{PlanEntry, PlanStatus};
+        let long = "界".repeat(1900);
+        let mut req = request(1);
+        req.title = long.clone();
+        req.detail = Some(long.clone());
+        req.resolution = Some(RequestResolution::Answered {
+            answers: BTreeMap::from([("q".into(), vec![long.clone()])]),
+        });
+        let plan = ItemKind::Plan {
+            entries: vec![PlanEntry { content: long, status: PlanStatus::Pending }],
+        };
+        for (kind, expected) in [(plan, 1900), (ItemKind::Request(req), 5700)] {
+            let view = derive(&item(kind), false, "h/t");
+            assert_eq!(view.parts.concat().matches('界').count(), expected);
+            assert!(view.parts.iter().all(|s| text::weight(s) <= text::PART_WEIGHT));
+        }
     }
 
     #[test]
@@ -1458,6 +1616,25 @@ mod tests {
             ts: None,
             turn_id: None,
             kind,
+        }
+    }
+
+    #[test]
+    fn image_only_rows_always_have_a_text_marker() {
+        for (mime, data) in [("image/gif", "R0lGODlh"), ("image/webp", "UklGRg=="), ("image/png", "AAAA")] {
+            let user = item(ItemKind::UserMessage {
+                content: vec![ContentBlock::Image {
+                    mime_type: mime.into(), data: Some(data.into()), uri: None,
+                }],
+            });
+            let agent = item(ItemKind::AgentMessage {
+                text: format!("![](data:{mime};base64,{data})"), streaming: false,
+            });
+            for row in [user, agent] {
+                let view = derive(&row, false, "h/t");
+                assert_eq!(view.pictures.len(), 1);
+                assert!(view.parts[0].contains("图片"));
+            }
         }
     }
 
@@ -1528,7 +1705,7 @@ mod tests {
                 delta: "。".into(),
             },
         );
-        assert_eq!(rows.sync(&timeline, &expanded, true, "h/t"), 0);
+        assert_eq!(rows.sync(&timeline, &expanded, true, "h/t"), view.parts.len() - 1);
         assert_eq!(rows.views["i"].parts.concat(), format!("{long}。"));
     }
 }

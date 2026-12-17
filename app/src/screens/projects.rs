@@ -20,6 +20,7 @@ use crate::{
     },
     state::{AppAction, AppState},
     style::set_label,
+    workbench::WorkAction,
 };
 
 live_design! {
@@ -135,6 +136,17 @@ live_design! {
                 draw_text: { color: (ARCO_ATT), text_style: <THEME_FONT_BOLD> { font_size: 9.4 } }
             }
         }
+        failed = <View> {
+            visible: false
+            width: Fit, height: Fit
+            spacing: 5
+            align: {y: 0.5}
+            <StateDot> { draw_bg: { color: (ARCO_DANGER) } }
+            failed_count = <Label> {
+                padding: 0
+                draw_text: { color: (ARCO_DANGER), text_style: <THEME_FONT_BOLD> { font_size: 9.4 } }
+            }
+        }
         running = <View> {
             visible: false
             width: Fit, height: Fit
@@ -215,6 +227,7 @@ live_design! {
                 padding: {left: 20, right: 20, top: 8, bottom: 8}
                 text = <MutedText> { width: Fill }
             }
+            Archived = <ArchivedFoot> {}
             Tail = <View> { width: Fill, height: 24 }
         }
     }
@@ -233,6 +246,9 @@ pub struct ProjectsScreen {
     icon_closed: LiveValue,
     #[rust]
     drawn: HashMap<usize, Target>,
+    /// The menu each row opens on a long press, by row.
+    #[rust]
+    menus: HashMap<usize, WorkAction>,
     #[rust]
     host: String,
 }
@@ -273,6 +289,8 @@ enum Line {
     /// The footer of a folded-open node.
     Footer(usize),
     Note(&'static str),
+    /// The archived conversations of every project.
+    Archived,
     Tail,
 }
 
@@ -328,8 +346,14 @@ fn lines(session: &Session, nodes: &[Node]) -> Vec<Line> {
     lines.push(Line::All);
     lines.push(Line::ProjectsHeader(nodes.len()));
     if nodes.is_empty() {
+        let hidden = session.projects.iter().any(|project| project.hidden);
         lines.push(Line::Note(if session.info().is_none() {
             tr!("正在加载项目…", "Loading projects…")
+        } else if hidden {
+            tr!(
+                "项目都已隐藏。可在设置里重新显示。",
+                "Every project is hidden. Show them again in Settings."
+            )
         } else {
             tr!(
                 "电脑还没有向这台设备共享项目。",
@@ -349,6 +373,7 @@ fn lines(session: &Session, nodes: &[Node]) -> Vec<Line> {
             lines.push(Line::Footer(position));
         }
     }
+    lines.push(Line::Archived);
     lines.push(Line::Tail);
     lines
 }
@@ -378,6 +403,11 @@ impl Widget for ProjectsScreen {
             };
             intents.extend(intent);
         }
+        for (row, _) in super::menu::held_rows(&list, actions) {
+            if let Some(menu) = self.menus.get(&row) {
+                intents.push(AppAction::Work(menu.clone()));
+            }
+        }
         for intent in intents {
             cx.widget_action(self.widget_uid(), &scope.path, intent);
         }
@@ -404,6 +434,7 @@ impl Widget for ProjectsScreen {
                 self.host = host.to_owned();
             }
             self.drawn.clear();
+            self.menus.clear();
             let width = cx.turtle().inner_rect().size.x;
             let Some(mut list) = list.borrow_mut() else {
                 continue;
@@ -420,6 +451,7 @@ impl Widget for ProjectsScreen {
                         for view in [
                             row.view(ids!(chevron_box)),
                             row.view(ids!(waiting)),
+                            row.view(ids!(failed)),
                             row.view(ids!(running)),
                             row.view(ids!(count_box)),
                         ] {
@@ -446,6 +478,8 @@ impl Widget for ProjectsScreen {
                                 index,
                                 Target::Open(AppAction::OpenThread(thread.id.clone())),
                             );
+                            self.menus
+                                .insert(index, WorkAction::ThreadMenu(thread.id.clone()));
                             fill_need(cx, &row, thread, width);
                         }
                         row
@@ -466,6 +500,7 @@ impl Widget for ProjectsScreen {
                             row.widget(ids!(chevron))
                                 .apply_over(cx, live! { draw_icon: { svg_file: (chevron) } });
                             let path = node.project.path.clone();
+                            self.menus.insert(index, WorkAction::ProjectMenu(path.clone()));
                             self.drawn.insert(
                                 index,
                                 Target::Open(if node.sessions.is_empty() {
@@ -485,6 +520,8 @@ impl Widget for ProjectsScreen {
                                 index,
                                 Target::Open(AppAction::OpenThread(thread.id.clone())),
                             );
+                            self.menus
+                                .insert(index, WorkAction::ThreadMenu(thread.id.clone()));
                             fill_session_row(cx, &row, thread, 50.0, width);
                         }
                         row
@@ -501,6 +538,19 @@ impl Widget for ProjectsScreen {
                     Line::Note(text) => {
                         let row = list.item(cx, index, live_id!(Note));
                         set_label(cx, &row.label(ids!(text)), text);
+                        row
+                    }
+                    Line::Archived => {
+                        let row = list.item(cx, index, live_id!(Archived));
+                        set_label(
+                            cx,
+                            &row.label(ids!(text)),
+                            tr!("已归档会话", "Archived conversations"),
+                        );
+                        self.drawn.insert(
+                            index,
+                            Target::Open(AppAction::Work(WorkAction::OpenArchived(None))),
+                        );
                         row
                     }
                     Line::Tail => list.item(cx, index, live_id!(Tail)),
@@ -627,13 +677,22 @@ fn fill_project(cx: &mut Cx2d, row: &WidgetRef, node: &Node, session: &Session, 
     };
     let waiting = states(ThreadStatus::AwaitingInput);
     let running = states(ThreadStatus::Running);
-    // Folded open, the conversations say it all; folded, the row sums them up.
+    let failed = node
+        .sessions
+        .iter()
+        .filter(|&&index| super::menu::has_unseen_failure(&session.recent[index]))
+        .count();
+    // Folded open, the conversations say it all; folded, the row sums them up: waiting first,
+    // then failures nobody looked at, then running ones, like the desktop's sidebar.
     let folded = !node.expanded;
     row.view(ids!(waiting))
         .set_visible(cx, folded && waiting > 0);
+    row.view(ids!(failed))
+        .set_visible(cx, folded && waiting == 0 && failed > 0);
     row.view(ids!(running))
-        .set_visible(cx, folded && waiting == 0 && running > 0);
+        .set_visible(cx, folded && waiting == 0 && failed == 0 && running > 0);
     set_label(cx, &row.label(ids!(waiting_count)), &waiting.to_string());
+    set_label(cx, &row.label(ids!(failed_count)), &failed.to_string());
     set_label(cx, &row.label(ids!(running_count)), &running.to_string());
     let count = if node.total() == 0 {
         tr!("空", "Empty").to_owned()
@@ -641,7 +700,7 @@ fn fill_project(cx: &mut Cx2d, row: &WidgetRef, node: &Node, session: &Session, 
         node.total().to_string()
     };
     row.view(ids!(count_box))
-        .set_visible(cx, folded && waiting == 0 && running == 0);
+        .set_visible(cx, folded && waiting == 0 && failed == 0 && running == 0);
     set_label(cx, &row.label(ids!(count)), &count);
 }
 
@@ -719,6 +778,7 @@ mod tests {
                 Line::Project(2),
                 Line::Session(3),
                 Line::Footer(2),
+                Line::Archived,
                 Line::Tail,
             ]
         );

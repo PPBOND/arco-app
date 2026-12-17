@@ -31,7 +31,7 @@ use arco_mobile_core::{
     pairing::{self, HostOrigin, PairFailure, PairRequest},
     proto::{ItemKind, RequestResolution, StopReason},
     random,
-    session::{Delivery, Draft, Link, SendMode, Session, Target, new_thread_key},
+    session::{Delivery, Draft, Link, Refusal, SendMode, Session, Target, new_thread_key},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -934,5 +934,513 @@ fn pairing_over_https_verifies_the_certificate_and_reaches_the_core() {
         session.link() == &Link::Ready && !session.projects.is_empty()
     });
     assert!(phone.session.info().unwrap().remote_client);
+    phone.connection.shutdown();
+}
+
+/// A phone paired over the LAN listener and connected, with the fixture's agent signed in.
+fn paired_phone(fixture: &mut Fixture, desk: &mut Desk) -> (Phone, HostOrigin, String) {
+    desk.call("remote.set", json!({"enabled": true, "lan": true}))
+        .unwrap();
+    let link = pairing::parse_link(&desk.pairing_link()).unwrap();
+    let endpoint = Endpoint::new(link.origin.clone());
+    let credential = pair_with(
+        &endpoint,
+        &link.code.clone().unwrap(),
+        &random::proposed_session(),
+    )
+    .unwrap();
+    fixture.sign_in_agent();
+    let mut phone = Phone::connect(endpoint, &credential);
+    phone.until("hello, lists and the agent", |session| {
+        session.link() == &Link::Ready
+            && !session.projects.is_empty()
+            && session.list.loaded
+            && session.agents.iter().any(|agent| agent.id == "fake")
+    });
+    (phone, link.origin, credential)
+}
+
+/// Starts a conversation with `text`, approves the fake agent's request and waits for the turn
+/// to end, so the conversation is idle. Returns its ID.
+fn finished_conversation(phone: &mut Phone, workspace: &str, text: &str) -> String {
+    phone.session.begin_new_thread(workspace);
+    phone.until("agent options", |session| {
+        session.new_thread.agent_id.as_deref() == Some("fake") && !session.new_thread.loading
+    });
+    let key = new_thread_key(workspace);
+    phone.session.set_draft_text(&key, text);
+    phone.session.start_thread().unwrap();
+    phone.until("the started thread", |session| session.draft(&key).is_none());
+    let started = phone.session.take_started().expect("a started thread");
+    phone.session.open_started(&started);
+    phone.until("an approval request", |session| {
+        pending_request(session).is_some()
+    });
+    let request_id = pending_request(&phone.session).unwrap();
+    phone
+        .session
+        .respond(
+            &request_id,
+            RequestResolution::Selected {
+                option_id: "allow".into(),
+            },
+        )
+        .unwrap();
+    phone.until("the finished turn", |session| {
+        has_turn_end(session, StopReason::EndTurn)
+            && session.thread.as_ref().is_some_and(|thread| !thread.is_active())
+    });
+    phone.session.close_thread();
+    started.thread_id
+}
+
+#[test]
+#[ignore = "needs ARCO_CORE_FIXTURE; see the module docs"]
+fn a_paired_phone_searches_manages_and_reads_git_history() {
+    let mut fixture = Fixture::start();
+    let mut desk = Desk::connect(&fixture);
+    let (mut phone, origin, credential) = paired_phone(&mut fixture, &mut desk);
+    let workspace = phone
+        .session
+        .visible_projects()
+        .find(|project| project.name == "workspace")
+        .expect("the fixture workspace is a project")
+        .path
+        .clone();
+    let thread = finished_conversation(&mut phone, &workspace, "Parser cleanup from the phone");
+
+    // Search finds it by a word of its first message, as the user types.
+    phone.session.search_threads("Parser", None);
+    phone.until("a search hit", |session| {
+        let search = &session.workbench.search;
+        !search.loading && search.hits.iter().any(|hit| hit.thread.id == thread)
+    });
+    assert_eq!(phone.sent_params("search.threads")[0]["interactive"], true);
+    phone.session.search_threads("Parser", Some("/nowhere".into()));
+    phone.until("the narrowed search", |session| !session.workbench.search.loading);
+    assert_eq!(phone.session.workbench.search.shown().count(), 0);
+
+    // Rename, pin, archive, restore and delete, each confirmed by the host.
+    phone.session.rename_thread(&thread, "Renamed on the phone").unwrap();
+    // The list event may come before the answer; the next change waits for the answer.
+    phone.until("the new title", |session| {
+        session.workbench.changing.is_empty()
+            && session
+                .find_summary(&thread)
+            .is_some_and(|summary| summary.title == "Renamed on the phone")
+    });
+    phone.session.pin_thread(&thread, true).unwrap();
+    phone.until("the pin", |session| {
+        session.workbench.changing.is_empty()
+            && session.find_summary(&thread).is_some_and(|summary| summary.pinned)
+    });
+    phone.session.pin_thread(&thread, false).unwrap();
+    phone.until("no pin", |session| {
+        session.workbench.changing.is_empty()
+            && session.find_summary(&thread).is_some_and(|summary| !summary.pinned)
+    });
+    phone.session.archive_thread(&thread, true).unwrap();
+    phone.until("the archive", |session| {
+        session.workbench.changing.is_empty() && session.recent.iter().all(|t| t.id != thread)
+    });
+    phone.session.show_archived(Some(workspace.clone()));
+    phone.until("the archived list", |session| {
+        let archived = &session.workbench.archived;
+        archived.loaded && !archived.loading
+    });
+    assert!(
+        phone
+            .session
+            .workbench
+            .archived
+            .threads
+            .iter()
+            .any(|t| t.id == thread)
+    );
+    phone.session.archive_thread(&thread, false).unwrap();
+    phone.until("the restored conversation", |session| {
+        session.workbench.changing.is_empty()
+            && session.workbench.archived.threads.is_empty()
+            && session.recent.iter().any(|t| t.id == thread)
+    });
+    phone.session.delete_thread(&thread).unwrap();
+    phone.until("the deletion", |session| {
+        session.workbench.changing.is_empty()
+            && session.find_summary(&thread).is_none()
+    });
+    phone.session.end_search();
+    phone.session.search_threads("Renamed", None);
+    phone.until("the search after deleting", |session| {
+        !session.workbench.search.loading
+    });
+    assert!(
+        phone
+            .session
+            .workbench
+            .search
+            .hits
+            .iter()
+            .all(|hit| hit.thread.id != thread),
+        "a deleted conversation leaves search"
+    );
+
+    // Projects: renamed, pinned, hidden and shown again; their idle conversations archived.
+    phone.session.rename_project(&workspace, "Fixture").unwrap();
+    phone.until("the project name", |session| {
+        session.workbench.changing_projects.is_empty()
+            && session
+                .projects
+            .iter()
+            .any(|project| project.path == workspace && project.name == "Fixture")
+    });
+    phone.session.hide_project(&workspace, true).unwrap();
+    phone.until("the hidden project", |session| {
+        session.workbench.changing_projects.is_empty()
+            && session.visible_projects().all(|project| project.path != workspace)
+    });
+    phone.session.hide_project(&workspace, false).unwrap();
+    phone.until("the shown project", |session| {
+        session.workbench.changing_projects.is_empty()
+            && session.visible_projects().any(|project| project.path == workspace)
+    });
+    // Archiving a project's idle conversations keeps one whose agent is still attached.
+    let other = finished_conversation(&mut phone, &workspace, "Second conversation");
+    phone.session.archive_project_threads(&workspace).unwrap();
+    phone.until("the archived project", |session| {
+        session.workbench.changing_projects.is_empty()
+    });
+    assert!(phone.session.recent.iter().any(|t| t.id == other));
+    phone.session.show_archived(Some(workspace.clone()));
+    phone.until("the project's archived list", |session| {
+        let archived = &session.workbench.archived;
+        archived.loaded && !archived.loading
+    });
+    let archived = &phone.session.workbench.archived.threads;
+    assert!(!archived.is_empty());
+    assert!(archived.iter().all(|t| t.archived && t.id != thread));
+
+    // Folders inside the project, its worktrees, and nothing above the project's root.
+    phone.session.open_folders(&workspace);
+    phone.until("the project's folders", |session| {
+        let folders = &session.workbench.folders;
+        folders.listing.is_some() && folders.worktrees.is_some() && !folders.loading
+    });
+    let folders = &phone.session.workbench.folders;
+    let names: Vec<_> = folders.folders().map(|entry| entry.name.clone()).collect();
+    assert!(names.contains(&"nested".to_owned()) && names.contains(&"sub".to_owned()));
+    assert!(folders.listing.as_ref().unwrap().parent.is_none());
+    let worktrees = folders.worktrees.as_ref().unwrap();
+    assert!(worktrees.is_repo && worktrees.worktrees.iter().any(|w| w.is_main));
+    let sub = folders
+        .folders()
+        .find(|entry| entry.name == "sub")
+        .unwrap()
+        .path
+        .clone();
+    phone.session.browse_folders(&sub);
+    phone.until("a subfolder", |session| {
+        session
+            .workbench
+            .folders
+            .listing
+            .as_ref()
+            .is_some_and(|listing| listing.path == sub)
+    });
+    assert!(
+        phone
+            .session
+            .workbench
+            .folders
+            .listing
+            .as_ref()
+            .unwrap()
+            .parent
+            .is_some()
+    );
+    let home = phone.session.info().unwrap().home_dir.clone();
+    phone.session.browse_folders(&home);
+    phone.until("the refused folder", |session| {
+        session.workbench.folders.error.is_some()
+    });
+
+    // Git history: the fixture's commit, its files and one file's changes, and blame.
+    phone.session.open_git(&workspace);
+    phone.until("the history and branches", |session| {
+        let git = &session.workbench.git;
+        !git.log.loading && !git.log.commits.is_empty() && git.branches.result.is_some()
+    });
+    let git = &phone.session.workbench.git;
+    assert_eq!(git.log.commits[0].subject, "Review fixture");
+    assert!(git.branches.result.as_ref().unwrap().is_repo);
+    let id = git.log.commits[0].id.clone();
+    phone.session.open_commit(&id[..8]);
+    phone.until("the commit", |session| {
+        session.workbench.git.commit.commit.is_some()
+    });
+    let commit = phone.session.workbench.git.commit.commit.clone().unwrap();
+    assert_eq!(commit.id, id);
+    assert!(commit.files.iter().any(|file| file.path == "file.rs"));
+    phone.session.open_commit_diff("file.rs", None);
+    phone.until("the commit's diff", |session| {
+        session.workbench.git.diff.diff.is_some()
+    });
+    assert!(
+        !phone
+            .session
+            .workbench
+            .git
+            .diff
+            .diff
+            .as_ref()
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    phone.session.browse(&workspace, "");
+    phone.session.load_blame("file.rs", 650);
+    phone.until("the blame", |session| session.workbench.git.blame.blame.is_some());
+    let blame = &phone.session.workbench.git.blame;
+    assert_eq!(blame.line(1).and_then(|(commit, _)| commit).unwrap().id, id);
+
+    // This phone as the host lists it.
+    phone.session.load_device();
+    phone.until("this phone", |session| session.workbench.device.device.is_some());
+    let device = phone.session.workbench.device.device.clone().unwrap();
+    assert!(device.current);
+    assert_eq!(device.name, "Test phone");
+
+    // What the phone leaves out is refused to a paired device by the host itself.
+    let mut probe = Desk::connect_paired(&origin, &credential);
+    for (method, params) in [
+        ("projects.add", json!({"path": workspace})),
+        ("projects.remove", json!({"path": workspace})),
+        ("workspace.createWorktree", json!({"cwd": workspace})),
+    ] {
+        let refused = probe.call(method, params).unwrap_err();
+        assert_eq!(refused["code"], "unauthorized", "{method}");
+    }
+    let revoke_other = probe
+        .call("remote.revokeDevice", json!({"deviceId": "local"}))
+        .unwrap_err();
+    assert_eq!(revoke_other["code"], "bad_request");
+    phone.connection.shutdown();
+}
+
+/// Side questions, find, `@` suggestions, taking a queued message back, sub-conversations and
+/// failure acknowledgement against the real core, plus what this host refuses.
+#[test]
+#[ignore = "needs ARCO_CORE_FIXTURE; see the module docs"]
+fn conversation_operations_reach_a_real_core() {
+    let mut fixture = Fixture::start();
+    let mut desk = Desk::connect(&fixture);
+    desk.call("remote.set", json!({"enabled": true, "lan": true}))
+        .unwrap();
+    let link = pairing::parse_link(&desk.pairing_link()).unwrap();
+    let endpoint = Endpoint::new(link.origin.clone());
+    let credential = pair_with(
+        &endpoint,
+        &link.code.clone().unwrap(),
+        &random::proposed_session(),
+    )
+    .unwrap();
+    fixture.sign_in_agent();
+    let mut phone = Phone::connect(endpoint, &credential);
+    phone.until("hello, lists and the agent", |session| {
+        session.link() == &Link::Ready
+            && !session.projects.is_empty()
+            && session.agents.iter().any(|agent| agent.id == "fake")
+    });
+    let workspace = phone
+        .session
+        .visible_projects()
+        .find(|project| project.name == "workspace")
+        .unwrap()
+        .path
+        .clone();
+
+    // A conversation with one finished turn.
+    phone.session.begin_new_thread(&workspace);
+    phone.until("agent options", |session| {
+        session.new_thread.agent_id.as_deref() == Some("fake") && !session.new_thread.loading
+    });
+    let key = new_thread_key(&workspace);
+    phone.session.set_draft_text(&key, "Hello from the phone");
+    phone.session.start_thread().unwrap();
+    phone.until("the started thread", |session| {
+        session.draft(&key).is_none()
+    });
+    let started = phone.session.take_started().unwrap();
+    phone.session.open_started(&started);
+    let thread = started.thread_id;
+    phone.until("an approval request", |session| {
+        pending_request(session).is_some()
+    });
+    let approve = |phone: &mut Phone| {
+        let request_id = pending_request(&phone.session).unwrap();
+        phone
+            .session
+            .respond(
+                &request_id,
+                RequestResolution::Selected {
+                    option_id: "allow".into(),
+                },
+            )
+            .unwrap();
+        phone.until("the finished turn", |session| {
+            pending_request(session).is_none()
+                && session
+                    .thread
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_active())
+        });
+    };
+    approve(&mut phone);
+    fn ops(session: &Session) -> &arco_mobile_core::session::ThreadOps {
+        &session.thread.as_ref().unwrap().ops
+    }
+
+    // A side question is answered beside the conversation.
+    phone.session.ask_side("What happened?").unwrap();
+    phone.until("the side answer", |session| {
+        ops(session).side.entries[0].answer.is_some()
+    });
+    assert_eq!(
+        ops(&phone.session).side.entries[0].answer,
+        Some(Ok("Side answer: What happened?".into()))
+    );
+
+    // Find covers the user's own words.
+    phone.session.open_find();
+    phone.session.find_text("FROM THE PHONE");
+    phone.until("the matches", |session| {
+        ops(session)
+            .find
+            .as_ref()
+            .is_some_and(|find| !find.searching() && find.matched == "FROM THE PHONE")
+    });
+    let found = ops(&phone.session).find.as_ref().unwrap().matches.clone();
+    assert_eq!(found.len(), 1);
+    let timeline = phone
+        .session
+        .thread
+        .as_ref()
+        .unwrap()
+        .timeline
+        .as_ref()
+        .unwrap();
+    let user_item = timeline.item(&found[0].item_id).unwrap();
+    assert!(matches!(user_item.kind, ItemKind::UserMessage { .. }));
+    let user_item = user_item.id.clone();
+
+    // The `@` menu offers the agent's entries and project files.
+    phone.session.mention_query(Some("re"));
+    phone.until("the @ entries", |session| {
+        let mentions = &ops(session).mentions;
+        mentions.targets.is_some() && mentions.files_query.as_deref() == Some("re")
+    });
+    let suggestions = phone.session.mention_suggestions();
+    assert!(
+        suggestions.iter().any(|entry| entry.insert == "$review "),
+        "{suggestions:?}"
+    );
+    assert!(
+        suggestions
+            .iter()
+            .any(|entry| entry.path.as_deref() == Some("README.md")),
+        "{suggestions:?}"
+    );
+    phone.session.mention_query(None);
+
+    // This host refuses to edit history while the agent's background work runs. The draft
+    // stays as it was.
+    phone.session.set_draft_text(&thread, "kept");
+    phone.session.edit_from(&user_item).unwrap();
+    phone.until("the refused edit", |session| !ops(session).rolling_back);
+    assert_eq!(phone.session.draft(&thread).unwrap().text, "kept");
+    phone.session.set_draft_text(&thread, "");
+
+    // A queued message goes back into the composer.
+    phone
+        .session
+        .set_draft_text(&thread, "Request approval before stop");
+    phone.session.send().unwrap();
+    phone.until("a turn waiting for approval", |session| {
+        session.draft(&thread).is_none() && pending_request(session).is_some()
+    });
+    phone.session.set_draft_text(&thread, "Take me back");
+    phone.session.send_as(SendMode::Queue).unwrap();
+    phone.until("the queued message", |session| {
+        session.draft(&thread).is_none()
+            && session
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.queue.len() == 1)
+    });
+    let queue_id = phone.session.thread.as_ref().unwrap().queue[0].id.clone();
+    phone.session.edit_queued(&queue_id).unwrap();
+    phone.until("the message back in the composer", |session| {
+        session
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.queue.is_empty())
+            && session
+                .draft(&thread)
+                .is_some_and(|draft| draft.text == "Take me back")
+    });
+    approve(&mut phone);
+    phone.session.set_draft_text(&thread, "");
+
+    // The fixture links its external child through the tool output of this conversation.
+    std::fs::write(
+        fixture._root.path().join(".claude/fake-child"),
+        "Child line one\n",
+    )
+    .unwrap();
+    desk.call("agents.refresh", json!({})).unwrap();
+    phone.until("the linked child", |session| {
+        session
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.summary.as_ref())
+            .is_some_and(|summary| summary.child_count == 1)
+    });
+    phone.session.show_children();
+    phone.until("the sub-conversations", |session| {
+        ops(session)
+            .children
+            .as_ref()
+            .is_some_and(|children| !children.loading)
+    });
+    let children = ops(&phone.session).children.clone().unwrap();
+    assert_eq!(children.error, None);
+    assert_eq!(children.threads.len(), 1);
+    assert_eq!(
+        children.threads[0].parent.as_ref().unwrap().thread_id,
+        thread
+    );
+
+    // A failed turn the user is looking at is acknowledged once.
+    phone
+        .session
+        .set_draft_text(&thread, "Show a reviewable failure");
+    phone.session.send().unwrap();
+    phone.until("the acknowledged failure", |session| {
+        session
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.summary.as_ref())
+            .is_some_and(|summary| {
+                summary.status == arco_mobile_core::proto::ThreadStatus::Error
+                    && summary.unseen_failure_id.is_none()
+            })
+    });
+    assert_eq!(phone.sent_params("threads.acknowledgeFailure").len(), 1);
+
+    // What the fake agent does not offer is refused on the phone.
+    assert_eq!(phone.session.fork(None), Err(Refusal::Unsupported));
+    assert_eq!(
+        phone.session.begin_rewind(&user_item),
+        Err(Refusal::Unsupported)
+    );
     phone.connection.shutdown();
 }

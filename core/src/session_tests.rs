@@ -817,6 +817,47 @@ fn removed_threads_close_and_upserts_update_the_list() {
 }
 
 #[test]
+fn the_round_trip_shows_in_whole_milliseconds_while_connected() {
+    let mut session = Session::new("device-1");
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
+    assert_eq!(session.latency_ms(), None);
+    let ready = session.controls_revision();
+    session.on_net(NetEvent::Latency {
+        round_trip: Duration::from_micros(41_600),
+    });
+    assert_eq!(session.latency_ms(), Some(42));
+    assert!(session.controls_revision() > ready);
+    // The same whole milliseconds change nothing on screen.
+    let shown = session.revision();
+    session.on_net(NetEvent::Latency {
+        round_trip: Duration::from_micros(42_400),
+    });
+    assert_eq!(session.revision(), shown);
+    session.on_net(NetEvent::Latency {
+        round_trip: Duration::from_micros(300),
+    });
+    assert_eq!(session.latency_ms(), Some(0));
+    session.on_net(NetEvent::Offline {
+        reason: "gone".into(),
+        retry_in: Duration::from_secs(1),
+    });
+    assert_eq!(session.latency_ms(), None);
+    session.on_net(NetEvent::Latency {
+        round_trip: Duration::from_millis(9),
+    });
+    session.on_net(NetEvent::Connecting { attempt: 1 });
+    assert_eq!(session.latency_ms(), None);
+    session.on_net(NetEvent::Latency {
+        round_trip: Duration::from_millis(9),
+    });
+    session.on_net(NetEvent::CredentialRejected);
+    assert_eq!(session.latency_ms(), None);
+}
+
+#[test]
 fn a_rejected_credential_fails_everything_in_flight() {
     let mut session = viewing("fake:a", Vec::new(), 1);
     session.load_older();
@@ -2157,4 +2198,130 @@ fn reload_releases_answer_and_steer_without_unlocking_new_attempts() {
     }
     assert_eq!(s.respond("req", answer), Err(Refusal::Busy));
     assert_eq!(s.steer_queued("q"), Err(Refusal::Busy));
+}
+
+#[test]
+fn refreshing_the_agents_asks_once_and_replaces_them_with_the_answer() {
+    let mut session = ready();
+    let requests = sent(&mut session);
+    assert!(session.loading_agents());
+    let (list, _) = find(&requests, "agents.list");
+    reply(
+        &mut session,
+        list,
+        Ok(Reply::Agents(AgentsResult {
+            agents: vec![agent("fake", AuthState::Required)],
+        })),
+    );
+    assert!(!session.loading_agents());
+
+    let before = session.revision();
+    session.refresh_agents().unwrap();
+    assert!(
+        session.revision() > before,
+        "the screen shows the refresh at once"
+    );
+    let requests = sent(&mut session);
+    let (refresh, params) = find(&requests, "agents.refresh");
+    assert_eq!(params, serde_json::json!({}));
+    assert!(session.refreshing_agents());
+    // A second tap while the host detects sends nothing more.
+    session.refresh_agents().unwrap();
+    assert!(sent(&mut session).is_empty());
+
+    let mut fresh = agent("fake", AuthState::Ok);
+    fresh.rate_limits = vec![arco_proto::RateLimit {
+        label: "five_hour".into(),
+        used_percent: 42.0,
+        resets_at: Some(1_800_000_000_000),
+        detail: None,
+    }];
+    fresh.rate_limits_updated_at = Some(1_700_000_000_000);
+    reply(
+        &mut session,
+        refresh,
+        Ok(Reply::Agents(AgentsResult {
+            agents: vec![fresh.clone()],
+        })),
+    );
+    assert!(!session.refreshing_agents());
+    assert_eq!(session.agents, vec![fresh]);
+    assert!(
+        session
+            .take_notices()
+            .iter()
+            .any(|notice| notice.kind == NoticeKind::Info)
+    );
+}
+
+#[test]
+fn an_agents_refresh_needs_a_connection_and_ends_when_it_drops() {
+    let mut offline = Session::new("device-1");
+    assert_eq!(offline.refresh_agents(), Err(Refusal::Offline));
+    assert!(sent(&mut offline).is_empty());
+    assert!(!offline.refreshing_agents());
+
+    let mut session = ready();
+    sent(&mut session);
+    session.agents = vec![agent("fake", AuthState::Ok)];
+    session.refresh_agents().unwrap();
+    assert!(session.refreshing_agents());
+    // The connection fails what is in flight: nothing keeps waiting, and what was known stays.
+    session.on_net(NetEvent::Offline {
+        reason: "gone".into(),
+        retry_in: std::time::Duration::from_secs(1),
+    });
+    assert!(!session.refreshing_agents());
+    assert!(!session.loading_agents());
+    assert_eq!(session.agents.len(), 1);
+    assert!(
+        session
+            .take_notices()
+            .iter()
+            .any(|notice| notice.kind == NoticeKind::Error)
+    );
+    assert_eq!(session.refresh_agents(), Err(Refusal::Offline));
+
+    // A host that refuses keeps the agents as they were.
+    let mut refused = ready();
+    sent(&mut refused);
+    refused.agents = vec![agent("fake", AuthState::Ok)];
+    refused.refresh_agents().unwrap();
+    let (id, _) = find(&sent(&mut refused), "agents.refresh");
+    reply(&mut refused, id, Err(rpc_error(ErrorCode::Unauthorized)));
+    assert!(!refused.refreshing_agents());
+    assert_eq!(refused.agents, vec![agent("fake", AuthState::Ok)]);
+}
+
+#[test]
+fn the_new_conversation_form_reads_its_folders_branch_and_changes() {
+    let mut session = ready();
+    sent(&mut session);
+    session.begin_new_thread("/work");
+    let (id, params) = find(&sent(&mut session), "workspace.gitStatus");
+    assert_eq!(params["cwd"], "/work");
+    // Another folder chosen meanwhile: the late answer is for a form no longer shown.
+    session.begin_new_thread("/other");
+    let (other, _) = find(&sent(&mut session), "workspace.gitStatus");
+    let status = |branch: &str, files: usize| arco_proto::rpc::GitStatusResult {
+        is_repo: true,
+        root: Some("/repo".into()),
+        branch: Some(branch.into()),
+        dirty: files > 0,
+        files: (0..files)
+            .map(|index| arco_proto::rpc::GitFileChange {
+                path: format!("f{index}"),
+                status: "modified".into(),
+                additions: None,
+                deletions: None,
+                old_path: None,
+            })
+            .collect(),
+    };
+    reply(&mut session, id, Ok(Reply::GitStatus(status("main", 3))));
+    assert!(session.new_thread.git.is_none());
+    reply(&mut session, other, Ok(Reply::GitStatus(status("dev", 2))));
+    let git = session.new_thread.git.as_ref().unwrap();
+    assert_eq!(git.branch.as_deref(), Some("dev"));
+    assert_eq!(git.files.len(), 2);
 }

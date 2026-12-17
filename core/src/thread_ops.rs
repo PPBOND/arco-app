@@ -25,7 +25,9 @@ use arco_proto::{
     },
 };
 
-use super::{DraftImage, LIST_PAGE, MAX_IMAGES, NoticeKind, Pending, Refusal, Session};
+use super::{
+    Draft, DraftImage, LIST_PAGE, MAX_IMAGES, NoticeKind, Pending, Refusal, Returning, Session,
+};
 use crate::{
     random,
     rpc::{Failure, Reply, ReplyKind},
@@ -248,10 +250,11 @@ pub(super) enum OpsPending {
     Fork {
         opened: u64,
     },
+    /// The message comes back as the draft's [`Returning`] with `token`.
     Edit {
         thread_id: String,
         opened: u64,
-        content: Vec<ContentBlock>,
+        token: String,
     },
     Rewind {
         thread_id: String,
@@ -269,11 +272,12 @@ pub(super) enum OpsPending {
         serial: u64,
         query: String,
     },
+    /// Like [`Self::Edit`].
     EditQueued {
         thread_id: String,
         opened: u64,
         queue_id: String,
-        content: Vec<ContentBlock>,
+        token: String,
     },
     Targets {
         opened: u64,
@@ -400,6 +404,71 @@ fn inline_images(content: &[ContentBlock]) -> usize {
         .iter()
         .filter(|block| matches!(block, ContentBlock::Image { data: Some(_), .. }))
         .count()
+}
+
+/// `content` as a message on its way back into a draft, under a new token: its text, its
+/// files, its inline pictures under IDs for their files, and how many pictures the host only
+/// links to.
+fn returning(content: &[ContentBlock]) -> Returning {
+    let mut texts = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut images = Vec::new();
+    let mut lost = 0;
+    for block in content {
+        match block {
+            ContentBlock::Text { text } => texts.push(text.as_str()),
+            ContentBlock::File { path, .. } => {
+                if !files.contains(path) {
+                    files.push(path.clone());
+                }
+            }
+            ContentBlock::Image {
+                mime_type,
+                data: Some(data),
+                ..
+            } => images.push(DraftImage {
+                mime_type: mime_type.clone(),
+                id: random::hex(16),
+                data: data.as_str().into(),
+            }),
+            ContentBlock::Image { .. } => lost += 1,
+        }
+    }
+    Returning {
+        token: random::hex(16),
+        text: texts.join("\n"),
+        files,
+        images,
+        lost,
+    }
+}
+
+/// Puts a message back into `draft`, ahead of what the user typed meanwhile. Returns how many
+/// of its pictures could not come back: those the host only links to, and any past the draft's
+/// room.
+fn put_back(draft: &mut Draft, returning: Returning) -> usize {
+    let Returning {
+        text,
+        files,
+        mut images,
+        lost,
+        ..
+    } = returning;
+    for path in files {
+        if !draft.files.contains(&path) {
+            draft.files.push(path);
+        }
+    }
+    let room = MAX_IMAGES.saturating_sub(draft.images.len());
+    let dropped = images.len().saturating_sub(room);
+    images.truncate(room);
+    draft.text = [text.as_str(), draft.text.as_str()]
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    draft.images.splice(0..0, images);
+    lost + dropped
 }
 
 /// How a rewind answer ends.
@@ -773,10 +842,14 @@ impl Session {
             before_turn_id: turn_id.clone(),
             last_seen_user_message_id: edit.last_seen.clone(),
         };
+        let back = returning(content);
+        let thread_id = thread.id.clone();
+        let opened = thread.ops.opened;
+        let token = self.take_back(&thread_id, back);
         let pending = Pending::Ops(OpsPending::Edit {
-            thread_id: thread.id.clone(),
-            opened: thread.ops.opened,
-            content: content.clone(),
+            thread_id,
+            opened,
+            token,
         });
         if let Some(thread) = self.thread.as_mut() {
             thread.ops.rolling_back = true;
@@ -786,13 +859,162 @@ impl Session {
         Ok(())
     }
 
+    /// Saves a message on its way back into the draft `key` and returns its token. The request
+    /// that takes it out of the conversation leaves only once the drafts holding it are on
+    /// storage (see [`Self::has_new_takebacks`]).
+    fn take_back(&mut self, key: &str, back: Returning) -> String {
+        let token = back.token.clone();
+        self.drafts
+            .entry(key.to_owned())
+            .or_default()
+            .returning
+            .push(back);
+        self.drafts_changed();
+        token
+    }
+
+    /// Brings the message `token` back into the draft `key`, ahead of what the user typed
+    /// meanwhile. A message comes back once: with its answer, or after a restart.
+    fn bring_back(&mut self, key: &str, token: &str) {
+        let Some(draft) = self.drafts.get_mut(key) else {
+            return;
+        };
+        let Some(index) = draft.returning.iter().position(|back| back.token == token) else {
+            return;
+        };
+        let back = draft.returning.remove(index);
+        let lost = put_back(draft, back);
+        self.drafts_changed();
+        if lost > 0 {
+            self.notify_lost_images();
+        }
+    }
+
+    /// Forgets the message `token` on its way back into the draft `key`: it stays in the
+    /// conversation.
+    fn keep_out(&mut self, key: &str, token: &str) {
+        if let Some(draft) = self.drafts.get_mut(key)
+            && let Some(index) = draft.returning.iter().position(|back| back.token == token)
+        {
+            draft.returning.remove(index);
+            self.drafts_changed();
+        }
+    }
+
+    fn notify_lost_images(&mut self) {
+        self.notify(
+            NoticeKind::Info,
+            tr!(
+                "有图片没能放回输入框，请重新添加。",
+                "Some images could not be put back. Add them again."
+            ),
+        );
+    }
+
+    /// A request that would take a message out of the conversation waits in the outbox. The
+    /// drafts holding the message must reach storage before it is sent.
+    pub fn has_new_takebacks(&self) -> bool {
+        self.outbox.iter().any(|outgoing| {
+            matches!(
+                self.pending.get(&outgoing.id),
+                Some(Pending::Ops(
+                    OpsPending::Edit { .. } | OpsPending::EditQueued { .. }
+                ))
+            )
+        })
+    }
+
+    /// Takes back the requests still in the outbox that would take a message out of the
+    /// conversation, and forgets their messages on the way back. The app calls it when the
+    /// drafts holding those messages could not be saved: if the answer and the app were both
+    /// lost then, nothing on the phone would hold the message, so it stays in the conversation.
+    pub fn withdraw_new_takebacks(&mut self, reason: &str) -> usize {
+        let mut withdrawn = Vec::new();
+        self.outbox.retain(|outgoing| {
+            let takes_back = matches!(
+                self.pending.get(&outgoing.id),
+                Some(Pending::Ops(
+                    OpsPending::Edit { .. } | OpsPending::EditQueued { .. }
+                ))
+            );
+            if takes_back {
+                withdrawn.push(outgoing.id);
+            }
+            !takes_back
+        });
+        for id in &withdrawn {
+            match self.pending.remove(id) {
+                Some(Pending::Ops(OpsPending::Edit {
+                    thread_id,
+                    opened,
+                    token,
+                })) => {
+                    if let Some(ops) = self.ops_for(opened) {
+                        ops.rolling_back = false;
+                    }
+                    self.keep_out(&thread_id, &token);
+                }
+                Some(Pending::Ops(OpsPending::EditQueued {
+                    thread_id,
+                    opened,
+                    queue_id,
+                    token,
+                })) => {
+                    if let Some(ops) = self.ops_for(opened) {
+                        ops.editing.remove(&queue_id);
+                    }
+                    self.keep_out(&thread_id, &token);
+                }
+                _ => {}
+            }
+        }
+        if !withdrawn.is_empty() {
+            self.touch();
+            self.notify(
+                NoticeKind::Error,
+                trf!(
+                    "没有取回消息：{reason}",
+                    "The message was not taken back: {reason}"
+                ),
+            );
+        }
+        withdrawn.len()
+    }
+
+    /// Puts back the messages that imported drafts saved on their way back: no answer came
+    /// before the app stopped, so the host may have taken them out of the conversation. They
+    /// go back into their drafts with a note to check, and nothing is sent again.
+    pub(super) fn return_unanswered(&mut self, drafts: &mut std::collections::BTreeMap<String, Draft>) {
+        let mut returned = 0;
+        let mut lost = 0;
+        for draft in drafts.values_mut() {
+            for back in std::mem::take(&mut draft.returning) {
+                lost += put_back(draft, back);
+                returned += 1;
+            }
+        }
+        if returned == 0 {
+            return;
+        }
+        self.notify(
+            NoticeKind::Info,
+            tr!(
+                "上次编辑或取回的消息没等到电脑的答复，已放回输入框。发送前请先查看会话。",
+                "A message edited or taken back last time got no answer from the host. It is back in the composer; check the conversation before sending it."
+            ),
+        );
+        if lost > 0 {
+            self.notify_lost_images();
+        }
+    }
+
     /// Settles an edit in the draft of the conversation it was sent from, wherever the user is
     /// now; only the opening that waits for it unlocks and reloads.
     fn on_edited(
         &mut self,
         thread_id: &str,
         opened: u64,
-        content: &[ContentBlock],
+        token: &str,
         result: Result<Reply, Failure>,
     ) {
         let open = match self.ops_for(opened) {
@@ -804,14 +1026,14 @@ impl Session {
         };
         match result {
             Ok(_) => {
-                self.restore_draft(thread_id, content);
+                self.bring_back(thread_id, token);
                 // The host announces the change with `app.resync` too; reload either way.
                 if open {
                     self.reopen_thread();
                 }
             }
             Err(failure) if failure.is_uncertain() => {
-                self.restore_draft(thread_id, content);
+                self.bring_back(thread_id, token);
                 self.notify(
                     NoticeKind::Info,
                     tr!(
@@ -820,60 +1042,16 @@ impl Session {
                     ),
                 );
             }
-            Err(failure) => self.notify(
-                NoticeKind::Error,
-                trf!(
-                    "没能从这里编辑：{failure}",
-                    "Could not edit from here: {failure}"
-                ),
-            ),
-        }
-    }
-
-    /// Puts sent content back into a draft, ahead of what the draft holds: the text first, the
-    /// files and images beside the draft's own. An image the host only names by address, or one
-    /// past the limit, cannot come back; the user is told.
-    fn restore_draft(&mut self, key: &str, content: &[ContentBlock]) {
-        let draft = self.drafts.entry(key.to_owned()).or_default();
-        let mut texts = Vec::new();
-        let mut images = Vec::new();
-        let mut lost = 0;
-        for block in content {
-            match block {
-                ContentBlock::Text { text } => texts.push(text.as_str()),
-                ContentBlock::File { path, .. } => {
-                    if !draft.files.contains(path) {
-                        draft.files.push(path.clone());
-                    }
-                }
-                ContentBlock::Image {
-                    mime_type,
-                    data: Some(data),
-                    ..
-                } if draft.images.len() + images.len() < MAX_IMAGES => images.push(DraftImage {
-                    mime_type: mime_type.clone(),
-                    id: random::hex(16),
-                    data: data.as_str().into(),
-                }),
-                ContentBlock::Image { .. } => lost += 1,
+            Err(failure) => {
+                self.keep_out(thread_id, token);
+                self.notify(
+                    NoticeKind::Error,
+                    trf!(
+                        "没能从这里编辑：{failure}",
+                        "Could not edit from here: {failure}"
+                    ),
+                );
             }
-        }
-        let restored = texts.join("\n");
-        draft.text = [restored.as_str(), draft.text.as_str()]
-            .into_iter()
-            .filter(|part| !part.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        draft.images.splice(0..0, images);
-        self.drafts_changed();
-        if lost > 0 {
-            self.notify(
-                NoticeKind::Info,
-                tr!(
-                    "有图片没能放回输入框，请重新添加。",
-                    "Some images could not be put back. Add them again."
-                ),
-            );
         }
     }
 
@@ -1311,20 +1489,9 @@ impl Session {
     /// their room in the draft until they arrive, so neither another message taken back nor a
     /// new image can take it.
     pub(super) fn returning_images(&self, key: &str) -> usize {
-        self.pending
-            .values()
-            .map(|pending| match pending {
-                Pending::Ops(
-                    OpsPending::Edit {
-                        thread_id, content, ..
-                    }
-                    | OpsPending::EditQueued {
-                        thread_id, content, ..
-                    },
-                ) if thread_id == key => inline_images(content),
-                _ => 0,
-            })
-            .sum()
+        self.drafts.get(key).map_or(0, |draft| {
+            draft.returning.iter().map(|back| back.images.len()).sum()
+        })
     }
 
     /// Takes a waiting message out of the queue (`threads.editQueued`) and back into the
@@ -1361,11 +1528,15 @@ impl Session {
             thread_id: thread.id.clone(),
             queue_id: queue_id.to_owned(),
         };
+        let back = returning(&message.content);
+        let thread_id = thread.id.clone();
+        let opened = thread.ops.opened;
+        let token = self.take_back(&thread_id, back);
         let pending = Pending::Ops(OpsPending::EditQueued {
-            thread_id: thread.id.clone(),
-            opened: thread.ops.opened,
+            thread_id,
+            opened,
             queue_id: queue_id.to_owned(),
-            content: message.content.clone(),
+            token,
         });
         if let Some(thread) = self.thread.as_mut() {
             thread.ops.editing.insert(queue_id.to_owned());
@@ -1383,7 +1554,7 @@ impl Session {
         thread_id: &str,
         opened: u64,
         queue_id: &str,
-        content: &[ContentBlock],
+        token: &str,
         result: Result<Reply, Failure>,
     ) {
         if let Some(thread) = self
@@ -1399,14 +1570,17 @@ impl Session {
         }
         let failure = match result {
             Ok(_) => {
-                self.restore_draft(thread_id, content);
+                self.bring_back(thread_id, token);
                 return;
             }
             Err(failure) => failure,
         };
+        if !failure.is_uncertain() {
+            self.keep_out(thread_id, token);
+        }
         let text = match failure.code() {
             _ if failure.is_uncertain() => {
-                self.restore_draft(thread_id, content);
+                self.bring_back(thread_id, token);
                 self.notify(
                     NoticeKind::Info,
                     tr!(
@@ -1780,8 +1954,8 @@ impl Session {
             OpsPending::Edit {
                 thread_id,
                 opened,
-                content,
-            } => self.on_edited(&thread_id, opened, &content, result),
+                token,
+            } => self.on_edited(&thread_id, opened, &token, result),
             OpsPending::Rewind {
                 opened,
                 serial,
@@ -1799,8 +1973,8 @@ impl Session {
                 thread_id,
                 opened,
                 queue_id,
-                content,
-            } => self.on_queued_edit(&thread_id, opened, &queue_id, &content, result),
+                token,
+            } => self.on_queued_edit(&thread_id, opened, &queue_id, &token, result),
             OpsPending::Targets { opened } => self.on_targets(opened, result),
             OpsPending::Files { opened, query } => self.on_files(opened, query, result),
             OpsPending::Children {

@@ -2,18 +2,28 @@
 // LICENSES/Apache-2.0.txt and NOTICE.
 //
 // Adapted from Moly Kit v0.2.4 `widgets/prompt_input.rs`. Changes for Arco: a plain multiline text
-// input instead of the command popup input; attachments show as image thumbnails and file chips
-// that can be removed one by one; a control row under the text holds a "+" for project files and
-// phone images, the access mode, and the model with its reasoning effort, the way Kettu's phone
-// composer does; the send button becomes Stop, Steer or Queue while a turn runs, with a separate
-// Stop beside it once something is typed. No speech or realtime buttons. Colors, icons and the
-// placeholder follow Kettu's phone composer and the interface language. The caret is reported,
-// and the text can be replaced at it, for the `@` menu.
+// input instead of the command popup input; attachments show as image cards and file chips that
+// can be removed one by one; one control row under the text holds a "+" for project files and
+// phone images, the access mode, the model with its reasoning effort, and the round send button,
+// the way Kettu's phone composer does; the send button becomes Stop, Steer or Queue while a turn
+// runs, with a separate Stop beside it once something is typed. No speech or realtime buttons.
+// Colors, icons and the placeholder follow Kettu's phone composer and the interface language.
+// The caret is reported, and the text can be replaced at it, for the `@` menu. The tray around
+// the composer shows the computer, the project, the tightest plan limit and how full the
+// context is, and folds its footer while the soft keyboard is up.
 
-use arco_mobile_core::{session::DraftImage, tr};
+use arco_mobile_core::{
+    proto::{RateLimit, ThreadUsage},
+    session::{DraftImage, Link},
+    tr, trf,
+};
 use makepad_widgets::*;
 
-use crate::images::{self, Cache as ImageCache};
+use crate::{
+    images::{self, Cache as ImageCache},
+    style::{self, rgb, rgba},
+    text,
+};
 
 live_design! {
     use link::theme::*;
@@ -22,141 +32,207 @@ live_design! {
     use link::shaders::*;
     use crate::style::*;
 
-    // The round send button. Steer and Queue widen it into a labelled capsule.
+    // Kettu's round send button: a 34-unit face inside a 40-unit hit area. `base` and `ink` are
+    // set per face; `busy` replaces the glyph with three dots while a message is on its way.
     SendFace = <Button> {
-        width: 34, height: 34
+        width: 40, height: 40
         padding: 0, margin: 0
         align: {x: 0.5, y: 0.5}
         text: ""
-        icon_walk: { width: 15, height: 15, margin: 0 }
+        icon_walk: { width: 15, height: 18, margin: 0 }
         draw_icon: {
-            color: #FFFFFF
-            color_hover: #FFFFFF
-            color_down: #FFFFFF
-            color_focus: #FFFFFF
-            color_disabled: #B0B0B0
-        }
-        draw_text: {
-            color: #FFFFFF
-            color_hover: #FFFFFF
-            color_down: #FFFFFF
-            color_focus: #FFFFFF
-            color_disabled: #B0B0B0
-            text_style: <THEME_FONT_BOLD> { font_size: 9.5 }
+            color: (ARCO_PRIMARY_INK)
+            color_hover: (ARCO_PRIMARY_INK)
+            color_down: (ARCO_PRIMARY_INK)
+            color_focus: (ARCO_PRIMARY_INK)
+            color_disabled: (ARCO_DISABLED)
         }
         draw_bg: {
             instance enabled: 1.0
-            uniform base: (ARCO_ACCENT)
+            instance busy: 0.0
+            uniform base: (ARCO_PRIMARY_SOFT)
+            uniform ink: (ARCO_PRIMARY_INK)
+            uniform idle: (ARCO_PRESS)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25);
-                let pressed = vec4(self.base.xyz * 0.9, self.base.w);
-                sdf.fill(mix(#EBEBED, mix(self.base, pressed, self.down), self.enabled));
+                let c = self.rect_size * 0.5;
+                sdf.circle(c.x, c.y, 17.0);
+                let pressed = vec4(self.base.xyz * 0.92, self.base.w);
+                sdf.fill(mix(self.idle, mix(self.base, pressed, self.down), self.enabled));
+                if self.busy > 0.5 {
+                    sdf.circle(c.x - 6.0, c.y, 1.9);
+                    sdf.circle(c.x, c.y, 1.9);
+                    sdf.circle(c.x + 6.0, c.y, 1.9);
+                    sdf.fill(self.ink);
+                }
                 return sdf.result;
             }
         }
     }
 
+    // Kettu's bare "+": no circle at rest, a soft rounded fill while pressed.
     ComposerIcon = <Button> {
-        width: 34, height: 34
+        width: 34, height: 40
         padding: 0, margin: 0
         text: ""
         align: {x: 0.5, y: 0.5}
-        icon_walk: { width: 18, height: 18, margin: 0 }
+        icon_walk: { width: 20, height: 20, margin: 0 }
         draw_icon: {
             color: (ARCO_MUTED)
-            color_hover: (ARCO_TEXT)
+            color_hover: (ARCO_MUTED)
             color_down: (ARCO_TEXT)
             color_focus: (ARCO_MUTED)
             color_disabled: (ARCO_FAINT)
         }
         draw_bg: {
+            uniform press: (ARCO_HOVER)
+            uniform radius: (ARCO_RADIUS_CONTROL)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, min(self.rect_size.x, self.rect_size.y) * 0.5);
-                sdf.fill(mix(#0000, #F0F0F1, self.down));
+                sdf.box(0.0, 3.0, self.rect_size.x, self.rect_size.y - 6.0, self.radius);
+                sdf.fill(mix(#00000000, self.press, self.down));
                 return sdf.result;
             }
         }
     }
 
-    // A capsule the user taps to open a sheet: the access mode or the model.
+    // A bare capsule the user taps to open a sheet: the access mode or the model. Transparent
+    // at rest (the access mode tints it red when it relaxes safeguards), softly filled while
+    // pressed, like Kettu's composer controls.
     ComposerPill = <View> {
-        width: Fit, height: 32
+        width: Fit, height: 34
         padding: {left: 8, right: 8}
-        spacing: 4
+        spacing: 5
         align: {y: 0.5}
         cursor: Hand
         show_bg: true
         draw_bg: {
             color: #00000000
+            instance hover: 0.0
+            instance down: 0.0
+            uniform press: (ARCO_HOVER)
+            uniform radius: (ARCO_RADIUS_CONTROL)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25);
-                sdf.fill(self.color);
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.radius);
+                sdf.fill(mix(self.color, self.press, self.down));
                 return sdf.result;
             }
         }
+        animator: {
+            hover = {
+                default: off
+                off = { from: {all: Forward {duration: 0.0}}, apply: { draw_bg: { hover: 0.0 } } }
+                on = { from: {all: Forward {duration: 0.0}}, apply: { draw_bg: { hover: 1.0 } } }
+            }
+            down = {
+                default: off
+                off = { from: {all: Forward {duration: 0.14}}, apply: { draw_bg: { down: 0.0 } } }
+                on = { from: {all: Forward {duration: 0.0}}, apply: { draw_bg: { down: 1.0 } } }
+            }
+        }
     }
 
+    // The access mode: Kettu's shield and short label. A row too narrow for the label keeps the
+    // shield alone.
     ModePill = <ComposerPill> {
         icon = <Icon> {
-            icon_walk: { width: 13, height: 13 }
+            icon_walk: { width: 13, height: 16 }
             draw_icon: { svg_file: dep("crate://self/resources/icons/shield.svg"), color: (ARCO_TEXT2) }
         }
-        label = <Label> {
-            padding: 0
-            draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 9.5 } }
+        label_box = <View> {
+            width: Fit, height: Fit
+            label = <Label> {
+                padding: 0
+                draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_SECTION) } }
+            }
         }
     }
 
+    // The model, muted after it the reasoning effort, and a chevron.
     ModelPill = <ComposerPill> {
-        label = <Label> {
-            padding: 0
-            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 9.5 } }
+        spacing: 6
+        <Icon> {
+            icon_walk: { width: 14, height: 14 }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/spark.svg"), color: (ARCO_TEXT2) }
         }
-        suffix_box = <View> {
+        <View> {
             width: Fit, height: Fit
-            suffix = <Label> {
+            spacing: 5
+            align: {y: 0.5}
+            label = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.5 } }
+                draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: (ARCO_SIZE_PILL) } }
+            }
+            suffix_box = <View> {
+                width: Fit, height: Fit
+                suffix = <Label> {
+                    padding: 0
+                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_PILL) } }
+                }
             }
         }
         <Icon> {
-            icon_walk: { width: 10, height: 10 }
+            icon_walk: { width: 12, height: 7 }
             draw_icon: { svg_file: dep("crate://self/resources/icons/down.svg"), color: (ARCO_FAINT) }
         }
     }
 
+    // Kettu's remove button of an attachment card: a white disc with a hairline and a cross.
     RemoveBadge = <Button> {
-        width: 20, height: 20
-        padding: 0, margin: 2
+        width: 22, height: 22
+        padding: 0, margin: 0
         text: ""
         align: {x: 0.5, y: 0.5}
-        icon_walk: { width: 8, height: 8, margin: 0 }
+        icon_walk: { width: 9, height: 9, margin: 0 }
         draw_icon: {
             svg_file: dep("crate://self/resources/icons/close.svg")
-            color: #FFFFFF
-            color_hover: #FFFFFF
-            color_down: #FFFFFF
-            color_focus: #FFFFFF
+            color: (ARCO_TEXT)
+            color_hover: (ARCO_TEXT)
+            color_down: (ARCO_TEXT)
+            color_focus: (ARCO_TEXT)
         }
         draw_bg: {
+            uniform rim: (ARCO_HAIRLINE_STRONG)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, min(self.rect_size.x, self.rect_size.y) * 0.5);
-                sdf.fill(mix(#x1F1F1FB0, #x1F1F1F, self.down));
+                let c = self.rect_size * 0.5;
+                sdf.circle(c.x, c.y, 10.0);
+                sdf.fill_keep(mix(#FFFFFF, #F0F0F1, self.down));
+                sdf.stroke(self.rim, 0.4);
                 return sdf.result;
             }
         }
     }
 
+    // A picture card: the image with 12dp corners and a hairline.
+    ThumbImage = <RoundImage> {
+        width: 58, height: 58
+        draw_bg: {
+            radius: (ARCO_RADIUS_ROW)
+            uniform rim: (ARCO_HAIRLINE)
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius);
+                let color = self.get_color();
+                sdf.fill_keep(mix(#F4F4F5, vec4(color.xyz, 1.0), color.w * self.opacity));
+                sdf.stroke(self.rim, 0.4);
+                return sdf.result;
+            }
+        }
+    }
+
+    // Kettu's image card: 58 units, its remove button over the top right corner.
     AttachedImage = <View> {
         visible: false
-        width: 56, height: 56
+        width: 64, height: 64
         flow: Overlay
         cursor: Hand
-        image = <RoundImage> { width: 56, height: 56, draw_bg: { radius: 4.0 } }
+        <View> {
+            width: Fill, height: Fill
+            align: {x: 0.0, y: 1.0}
+            image = <ThumbImage> {}
+        }
         <View> {
             width: Fill, height: Fill
             align: {x: 1.0, y: 0.0}
@@ -164,27 +240,40 @@ live_design! {
         }
     }
 
-    FileChip = <RoundedView> {
+    // Kettu's file chip: a soft fill, a hairline, the file's name and a cross.
+    FileChip = <View> {
         visible: false
-        width: Fit, height: 30
-        padding: {left: 9, right: 0}
-        spacing: 4
+        width: Fit, height: 28
+        padding: {left: 8, right: 0}
+        spacing: 5
         align: {y: 0.5}
-        draw_bg: { color: (ARCO_SUBTLE), border_radius: 7.0 }
+        show_bg: true
+        draw_bg: {
+            color: (ARCO_SUBTLE)
+            uniform rim: (ARCO_HAIRLINE)
+            uniform radius: (ARCO_RADIUS_CONTROL)
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius);
+                sdf.fill_keep(self.color);
+                sdf.stroke(self.rim, 0.4);
+                return sdf.result;
+            }
+        }
         <Icon> {
-            icon_walk: { width: 12, height: 12 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/file.svg"), color: (ARCO_MUTED) }
+            icon_walk: { width: 9, height: 13 }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/file.svg"), color: (ARCO_TEXT2) }
         }
         name = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG) } }
         }
         remove = <Button> {
-            width: 28, height: 28
+            width: 26, height: 26
             padding: 0, margin: 0
             text: ""
             align: {x: 0.5, y: 0.5}
-            icon_walk: { width: 8, height: 8, margin: 0 }
+            icon_walk: { width: 9, height: 9, margin: 0 }
             draw_icon: {
                 svg_file: dep("crate://self/resources/icons/close.svg")
                 color: (ARCO_MUTED)
@@ -192,50 +281,72 @@ live_design! {
                 color_down: (ARCO_TEXT)
                 color_focus: (ARCO_MUTED)
             }
-            draw_bg: { fn pixel(self) -> vec4 { return vec4(0.0); } }
+            draw_bg: { fn pixel(self) -> vec4 { return vec4(0.); } }
         }
     }
 
-    pub PromptInput = {{PromptInput}} <RoundedView> {
+    // Kettu's composer card: white, 25dp corners, a hairline and a soft contact shadow in the
+    // last 1.5 units of its own rectangle. Pictures, then file chips, then the text, then one
+    // row of controls.
+    pub PromptInput = {{PromptInput}} {
         send_icon: dep("crate://self/resources/icons/up.svg"),
-        stop_icon: dep("crate://self/resources/icons/stop.svg"),
+        stop_icon: dep("crate://self/resources/icons/stop_round.svg"),
         steer_icon: dep("crate://self/resources/icons/bolt.svg"),
         queue_icon: dep("crate://self/resources/icons/queue.svg"),
         width: Fill, height: Fit
-        flow: Down
-        padding: {top: 4, bottom: 5, left: 6, right: 6}
+        flow: Down, spacing: 8
+        padding: {top: 12, bottom: 6.5, left: 8, right: 8}
+        show_bg: true
         draw_bg: {
-            color: #FFFFFF,
-            border_radius: 12.5,
-            border_color: #00000014,
-            border_size: 1.0,
+            color: (ARCO_SURFACE)
+            uniform radius: (ARCO_RADIUS_FIELD)
+            uniform rim: #00000014
+            fn pixel(self) -> vec4 {
+                let size = self.rect_size;
+                let p = self.pos * size;
+                let shade = Sdf2d::viewport(p);
+                shade.box(0.5, 1.5, size.x - 1.0, size.y - 2.0, self.radius);
+                let k = clamp(1.0 - shade.shape * 0.7, 0.0, 1.0);
+                let sdf = Sdf2d::viewport(p);
+                sdf.clear(vec4(0.0, 0.0, 0.0, 0.06 * k * k));
+                sdf.box(0.5, 0.5, size.x - 1.0, size.y - 2.0, self.radius);
+                sdf.fill_keep(self.color);
+                sdf.stroke(self.rim, 0.4);
+                return sdf.result;
+            }
         }
-        attachments = <View> {
+        images = <View> {
             visible: false
             width: Fill, height: Fit
-            flow: RightWrap, spacing: 6
-            padding: {left: 4, right: 4, top: 4, bottom: 2}
+            flow: Right, spacing: 8
+            padding: {left: 4, right: 4}
             img0 = <AttachedImage> {}
             img1 = <AttachedImage> {}
             img2 = <AttachedImage> {}
             img3 = <AttachedImage> {}
+        }
+        files = <View> {
+            visible: false
+            width: Fill, height: Fit
+            flow: RightWrap, spacing: 6
+            padding: {left: 4, right: 4}
             file0 = <FileChip> {}
             file1 = <FileChip> {}
             file2 = <FileChip> {}
             more_box = <View> {
                 visible: false
-                width: Fit, height: 30
+                width: Fit, height: 28
                 align: {y: 0.5}
                 more = <Label> {
                     padding: 0
-                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG) } }
                 }
             }
         }
         text_input = <TextInput> {
             width: Fill
-            height: Fit { min: 40, max: 160 }
-            padding: {top: 9, bottom: 5, left: 8, right: 8}
+            height: Fit { min: 30, max: 148 }
+            padding: {top: 4, bottom: 4, left: 6, right: 6}
             is_multiline: true
             autocapitalize: Sentences
             draw_bg: {
@@ -249,7 +360,7 @@ live_design! {
                 color_focus: (ARCO_TEXT)
                 color_empty: (ARCO_FAINT)
                 color_empty_focus: (ARCO_FAINT)
-                text_style: { font_size: 12, line_spacing: 1.4 }
+                text_style: { font_size: (ARCO_SIZE_BODY), line_spacing: 1.4 }
             }
             draw_selection: {
                 color: #CCE0FA
@@ -260,79 +371,191 @@ live_design! {
                 color: (ARCO_PRIMARY)
             }
         }
+        // Kettu's one control row: "+", the access mode, the model against the right end,
+        // then a separate Stop and the send button, always the last on the right.
         controls = <View> {
-            width: Fill, height: 38
-            flow: Right, spacing: 2
+            width: Fill, height: 40
+            flow: Right
             align: {y: 0.5}
-            plus = <ComposerIcon> {
-                draw_icon: { svg_file: dep("crate://self/resources/icons/add.svg") }
+            bar = <View> {
+                width: Fill, height: 40
+                flow: Right, spacing: 4
+                align: {y: 0.5}
+                plus = <ComposerIcon> {
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/add.svg") }
+                }
+                mode = <ModePill> { visible: false }
+                <View> { width: Fill, height: 1 }
+                model = <ModelPill> { visible: false }
             }
-            <View> { width: Fill,height: 1 }
             stop = <SendFace> {
                 visible: false
-                margin: {left: 4}
-                draw_bg: { base: (ARCO_INK) }
-                draw_icon: { svg_file: dep("crate://self/resources/icons/stop.svg") }
+                margin: {left: 8}
                 icon_walk: { width: 11, height: 11 }
+                draw_icon: {
+                    svg_file: dep("crate://self/resources/icons/stop_round.svg")
+                    color: #FFFFFF
+                    color_hover: #FFFFFF
+                    color_down: #FFFFFF
+                    color_focus: #FFFFFF
+                    color_disabled: #FFFFFF
+                }
+                draw_bg: { base: (ARCO_INK) }
             }
             submit = <SendFace> {
                 margin: {left: 4}
                 enable_long_press: true
             }
         }
-        options_bar = <View> {
-            width: Fill,height: Fit
-            flow: Right, align: {y:0.5}
-            mode = <ModePill> { visible: false }
-            <View> { width: Fill, height: 1 }
-            model = <ModelPill> { visible: false }
-
-        }
     }
 
-    // Kettu's composer tray: a grey band around the white card, with the computer, the project
-    // and how full the context is under it. Defined after the composer it holds: the DSL only
-    // looks back.
-    pub ComposerTray = <View> {
+    // Kettu's concentric composer tray: a 30dp grey tray around the 25dp white card, with a
+    // footer row of the computer, the project and the meters under it. One quad draws the tray
+    // and its soft shadow, which fills this view's padding around the tray; the inset in the
+    // shader is that padding. Defined after the composer it holds: the DSL only looks back.
+    pub ComposerTray = {{ComposerTray}} {
         width: Fill, height: Fit
         padding: {left: 8, right: 8, top: 4, bottom: 8}
-        tray = <RoundedView> {
+        show_bg: true
+        draw_bg: {
+            color: (ARCO_TRAY)
+            uniform radius: (ARCO_RADIUS_TRAY)
+            uniform rim: #0000000D
+            fn pixel(self) -> vec4 {
+                let size = self.rect_size;
+                let p = self.pos * size;
+                let w = size.x - 16.0;
+                let h = size.y - 12.0;
+                let shade = Sdf2d::viewport(p);
+                shade.box(8.0, 5.5, w, h, self.radius);
+                let k = clamp(1.0 - shade.shape / 7.0, 0.0, 1.0);
+                let sdf = Sdf2d::viewport(p);
+                sdf.clear(vec4(0.0, 0.0, 0.0, 0.07 * k * k));
+                sdf.box(8.0, 4.0, w, h, self.radius);
+                sdf.fill_keep(self.color);
+                sdf.stroke(self.rim, 0.4);
+                return sdf.result;
+            }
+        }
+        tray = <View> {
             width: Fill, height: Fit
             flow: Down
             padding: {left: 5, right: 5, top: 5, bottom: 0}
-            draw_bg: { color: (ARCO_TRAY), border_radius: 15.0, border_size: 1.0, border_color: #0000000A }
             prompt = <PromptInput> {}
             footer = <View> {
-                width: Fill, height: 32
-                padding: {left: 12, right: 12}
-                spacing: 5
+                width: Fill, height: 34
+                padding: {left: 14, right: 14}
+                spacing: 10
                 align: {y: 0.5}
-                <Icon> {
-                    icon_walk: { width: 12, height: 12 }
-                    draw_icon: { svg_file: dep("crate://self/resources/icons/computer.svg"), color: (ARCO_MUTED) }
-                }
-                host = <Label> {
-                    padding: 0
-                    draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 9.4 } }
+                host_box = <View> {
+                    width: Fit, height: Fit
+                    spacing: 5
+                    align: {y: 0.5}
+                    // The computer, with its connection signal at the top right.
+                    <View> {
+                        width: 17, height: 16
+                        flow: Overlay
+                        <View> {
+                            width: Fill, height: Fill
+                            align: {x: 0.0, y: 1.0}
+                            <Icon> {
+                                icon_walk: { width: 14, height: 12 }
+                                draw_icon: { svg_file: dep("crate://self/resources/icons/computer.svg"), color: (ARCO_ICON) }
+                            }
+                        }
+                        <View> {
+                            width: Fill, height: Fill
+                            align: {x: 1.0, y: 0.0}
+                            signal = <SignalDot> {}
+                        }
+                    }
+                    host = <Label> {
+                        padding: 0
+                        draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                    }
+                    // Through a relay: the round trip to the computer.
+                    latency_box = <View> {
+                        visible: false
+                        width: Fit, height: Fit
+                        latency = <Label> {
+                            padding: 0
+                            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                        }
+                    }
                 }
                 project_box = <View> {
                     width: Fit, height: Fit
-                    margin: {left: 8}
                     spacing: 5
                     align: {y: 0.5}
                     <Icon> {
-                        icon_walk: { width: 12, height: 12 }
-                        draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: (ARCO_MUTED) }
+                        icon_walk: { width: 15, height: 12 }
+                        draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: (ARCO_ICON) }
                     }
                     project = <Label> {
                         padding: 0
-                        draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 9.4 } }
+                        draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
                     }
                 }
                 <View> { width: Fill, height: 1 }
-                context = <Label> {
-                    padding: 0
-                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.4 } }
+                // While the computer is not reachable: Kettu's connection badge.
+                link_badge = <View> {
+                    visible: false
+                    width: Fit, height: 22
+                    padding: {left: 7, right: 8}
+                    spacing: 6
+                    align: {y: 0.5}
+                    show_bg: true
+                    draw_bg: {
+                        color: (ARCO_PRESS)
+                        fn pixel(self) -> vec4 {
+                            let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25);
+                            sdf.fill(self.color);
+                            return sdf.result;
+                        }
+                    }
+                    badge_dot = <SignalDot> { width: 7, height: 7 }
+                    badge_text = <Label> {
+                        padding: 0
+                        draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_BOLD> { font_size: 8.6 } }
+                    }
+                }
+                // While it is: the tightest plan limit and how full the context is.
+                meters = <View> {
+                    width: Fit, height: Fit
+                    spacing: 8
+                    align: {y: 0.5}
+                    limit_box = <View> {
+                        visible: false
+                        width: Fit, height: Fit
+                        spacing: 5
+                        align: {y: 0.5}
+                        limit_ring = <LimitRing> {}
+                        <View> {
+                            width: Fit, height: Fit
+                            spacing: 3
+                            align: {y: 0.5}
+                            limit_window = <Label> {
+                                padding: 0
+                                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                            }
+                            limit_percent = <Label> {
+                                padding: 0
+                                draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                            }
+                        }
+                    }
+                    context_box = <View> {
+                        visible: false
+                        width: Fit, height: Fit
+                        spacing: 5
+                        align: {y: 0.5}
+                        context_pie = <ContextPie> {}
+                        context_percent = <Label> {
+                            padding: 0
+                            draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                        }
+                    }
                 }
             }
         }
@@ -352,11 +575,68 @@ pub enum Task {
     Queue,
 }
 
+/// The look of the send button, Kettu's faces of the round button.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum Face {
+    /// Nothing to send: a grey disc with a grey arrow.
+    Idle,
+    Send,
+    Steer,
+    Queue,
+    Stop,
+    /// Stop while the turn is already stopping.
+    StopIdle,
+    /// A message is on its way: three dots.
+    Busy,
+}
+
+impl Face {
+    fn of(task: Task, enabled: bool, busy: bool) -> Self {
+        match (task, enabled) {
+            _ if busy => Self::Busy,
+            (Task::Stop, true) => Self::Stop,
+            (Task::Stop, false) => Self::StopIdle,
+            (_, false) => Self::Idle,
+            (Task::Send, true) => Self::Send,
+            (Task::Steer, true) => Self::Steer,
+            (Task::Queue, true) => Self::Queue,
+        }
+    }
+}
+
 /// Attachment slots the composer shows before it counts the rest.
 const IMAGE_SLOTS: usize = 4;
 const FILE_SLOTS: usize = 3;
-/// Thumbnails of attached phone images, in layout units.
-const THUMB: f64 = 56.0;
+
+/// Widths of the control row, in layout units, for fitting the capsules' text: the card's
+/// padding, "+", the send button and the separate Stop with their gaps, and what the two
+/// capsules draw besides their text (padding, icons, inner gaps and the gap before them).
+const CARD_PADDING: f64 = 16.0;
+const PLUS_WIDTH: f64 = 38.0;
+const SEND_WIDTH: f64 = 44.0;
+const STOP_WIDTH: f64 = 48.0;
+const MODE_CHROME: f64 = 33.0;
+const MODEL_CHROME: f64 = 58.0;
+/// Columns the access mode and the effort take at most, the fewest the access mode's label
+/// and the effort keep before they go, the fewest the model's name keeps, and the columns of
+/// its name the model asks for before the access mode gives up any.
+const MODE_COLUMNS: usize = 12;
+const MODE_MIN_COLUMNS: usize = 4;
+const EFFORT_COLUMNS: usize = 7;
+const EFFORT_MIN_COLUMNS: usize = 3;
+const NAME_MIN_COLUMNS: usize = 8;
+const NAME_WANTED_COLUMNS: usize = 14;
+/// The composer's width before it was first drawn: a narrow phone's card.
+const FALLBACK_WIDTH: f64 = 318.0;
+
+/// What the access mode and model capsules say, before fitting them to the row.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Capsules {
+    mode: Option<(String, bool)>,
+    model: Option<(String, Option<String>)>,
+    plus: bool,
+    stop: bool,
+}
 
 /// The composer: attachments, text, the option capsules, and the send button.
 #[derive(Live, Widget, LiveHook)]
@@ -377,18 +657,36 @@ pub struct PromptInput {
     task: Task,
     #[rust]
     enabled: bool,
+    /// A message is on its way and the text waits, locked, for the answer.
+    #[rust]
+    busy: bool,
     /// The face last applied to the send button.
     #[rust]
-    face: Option<(Task, bool)>,
-    /// The image ID and file path behind each attachment slot as last drawn.
+    face: Option<Face>,
+    /// Whether the text was last drawn locked, in muted ink.
+    #[rust]
+    locked: Option<bool>,
+    /// The image ID and file path behind each attachment slot as last drawn, and how many files
+    /// there were in all.
     #[rust]
     image_ids: Vec<String>,
     #[rust]
     file_paths: Vec<String>,
     #[rust]
+    file_count: usize,
+    /// Every shown picture has its texture, or failed: the slots need nothing more until the
+    /// attachments change.
+    #[rust]
+    attachments_settled: bool,
+    #[rust]
     thumbs: ImageCache,
     #[rust]
     thumbnails_changed: bool,
+    #[rust]
+    capsules: Capsules,
+    /// The width and capsules the capsule labels were fitted for.
+    #[rust]
+    fitted: Option<(i64, Capsules)>,
 }
 
 const IMAGE_IDS: [&[LiveId]; IMAGE_SLOTS] = [ids!(img0), ids!(img1), ids!(img2), ids!(img3)];
@@ -413,80 +711,161 @@ impl Widget for PromptInput {
             && self.thumbs.poll(cx)
         {
             self.thumbnails_changed = true;
+            self.attachments_settled = false;
             self.redraw(cx);
         }
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.apply_face(cx);
+        // The composer fills the tray: its width is the tray's inner width.
+        let width = cx.turtle().inner_width();
+        self.fit_capsules(cx, width);
         self.deref.draw_walk(cx, scope, walk)
     }
 }
 
 impl PromptInput {
     fn apply_face(&mut self, cx: &mut Cx) {
-        let face = (self.task, self.enabled);
+        let face = Face::of(self.task, self.enabled, self.busy);
         if self.face == Some(face) {
             return;
         }
         self.face = Some(face);
         let button = self.button(ids!(submit));
-        let (icon, label, base, ink) = match self.task {
-            Task::Send => (self.send_icon.clone(), "", rgb(0xF2581B), rgb(0xFFFFFF)),
-            Task::Stop => (self.stop_icon.clone(), "", rgb(0x1F1F1F), rgb(0xFFFFFF)),
-            Task::Steer => (
-                self.steer_icon.clone(),
-                tr!("引导", "Steer"),
-                rgb(0xE8F0FC),
-                rgb(0x0A59CC),
+        let (icon, base, ink) = match face {
+            Face::Idle => (
+                self.glyph(),
+                rgba(0x000000, 0.06),
+                rgb(style::ARCO_DISABLED),
             ),
-            Task::Queue => (
+            Face::Send | Face::Busy => (
+                self.send_icon.clone(),
+                rgb(style::ARCO_PRIMARY_SOFT),
+                rgb(style::ARCO_PRIMARY_INK),
+            ),
+            Face::Steer => (
+                self.steer_icon.clone(),
+                rgb(style::ARCO_PRIMARY_SOFT),
+                rgb(style::ARCO_PRIMARY_INK),
+            ),
+            Face::Queue => (
                 self.queue_icon.clone(),
-                tr!("排队", "Queue"),
-                rgb(0xF4F4F5),
-                rgb(0x5C5C5C),
+                rgb(style::ARCO_PRIMARY_SOFT),
+                rgb(style::ARCO_PRIMARY_INK),
+            ),
+            Face::Stop => (self.stop_icon.clone(), rgb(style::ARCO_INK), rgb(0xFFFFFF)),
+            Face::StopIdle => (
+                self.stop_icon.clone(),
+                rgba(style::ARCO_INK, 0.45),
+                rgb(0xFFFFFF),
             ),
         };
-        let enabled = if self.enabled { 1.0 } else { 0.0 };
-        let ink = if self.enabled { ink } else { rgb(0xB0B0B0) };
-        if label.is_empty() {
-            let size = if self.task == Task::Stop { 11.0 } else { 15.0 };
-            button.apply_over(
-                cx,
-                live! {
-                    width: 34, padding: 0
-                    icon_walk: { width: (size), height: (size), margin: 0 }
-                },
-            );
+        // Kettu's glyphs: an 18-unit arrow, 16-unit bolt and queue, an 11-unit stop square.
+        // Each size keeps its icon's own proportions, so the glyph sits in the middle.
+        let (width, height) = match face {
+            Face::Stop | Face::StopIdle => (11.0, 11.0),
+            Face::Steer => (13.0, 16.0),
+            Face::Queue => (16.0, 12.0),
+            Face::Idle => match self.task {
+                Task::Steer => (13.0, 16.0),
+                Task::Queue => (16.0, 12.0),
+                _ => (15.2, 18.0),
+            },
+            Face::Send | Face::Busy => (15.2, 18.0),
+        };
+        // The dots replace the glyph while busy; the stopping face keeps its glyph visible.
+        let glyph = if face == Face::Busy {
+            vec4(0.0, 0.0, 0.0, 0.0)
         } else {
-            button.apply_over(
-                cx,
-                live! {
-                    width: Fit, padding: {left: 10, right: 12}
-                    icon_walk: { width: 13, height: 13, margin: {right: 4} }
-                },
-            );
-        }
+            ink
+        };
+        let enabled = if matches!(face, Face::Idle | Face::StopIdle) {
+            0.0
+        } else {
+            1.0
+        };
+        let busy = if face == Face::Busy { 1.0 } else { 0.0 };
+        let idle = if face == Face::StopIdle {
+            base
+        } else {
+            rgba(0x000000, 0.06)
+        };
         button.apply_over(
             cx,
             live! {
-                draw_icon: { svg_file: (icon), color: (ink), color_hover: (ink), color_down: (ink), color_focus: (ink) }
-                draw_text: { color: (ink), color_hover: (ink), color_down: (ink), color_focus: (ink) }
-                draw_bg: { base: (base), enabled: (enabled) }
+                icon_walk: { width: (width), height: (height) }
+                draw_icon: { svg_file: (icon), color: (glyph), color_hover: (glyph), color_down: (glyph), color_focus: (glyph), color_disabled: (glyph) }
+                draw_bg: { base: (base), ink: (ink), idle: (idle), enabled: (enabled), busy: (busy) }
             },
         );
-        button.set_text(cx, label);
-        button.set_enabled(cx, self.enabled);
+        button.set_enabled(cx, self.enabled && !self.busy);
+    }
+
+    /// The glyph an idle button keeps: the one it shows once something can be sent.
+    fn glyph(&self) -> LiveValue {
+        match self.task {
+            Task::Steer => self.steer_icon.clone(),
+            Task::Queue => self.queue_icon.clone(),
+            Task::Send | Task::Stop => self.send_icon.clone(),
+        }
+    }
+
+    /// Fits the capsules' text to the room the control row leaves them, once per width and
+    /// content: the access mode keeps up to [`MODE_COLUMNS`], the effort up to
+    /// [`EFFORT_COLUMNS`] and the model's name the rest. Nothing is set while both are unchanged.
+    fn fit_capsules(&mut self, cx: &mut Cx, width: f64) {
+        let width = if width > 1.0 { width } else { FALLBACK_WIDTH };
+        let key = width.round() as i64;
+        if self
+            .fitted
+            .as_ref()
+            .is_some_and(|(fitted, capsules)| *fitted == key && *capsules == self.capsules)
+        {
+            return;
+        }
+        let capsules = self.capsules.clone();
+        let fit = fit_columns(width, &capsules);
+        if let Some((label, _)) = &capsules.mode {
+            self.view(ids!(mode.label_box))
+                .set_visible(cx, fit.mode > 0);
+            if fit.mode > 0 {
+                style::set_label(
+                    cx,
+                    &self.label(ids!(mode.label)),
+                    &shorten_words(label, fit.mode),
+                );
+            }
+        }
+        if let Some((name, effort)) = &capsules.model {
+            style::set_label(
+                cx,
+                &self.label(ids!(model.label)),
+                &text::one_line(name, fit.name),
+            );
+            let effort = effort.as_deref().filter(|_| fit.effort > 0);
+            self.view(ids!(model.suffix_box))
+                .set_visible(cx, effort.is_some());
+            if let Some(effort) = effort {
+                style::set_label(
+                    cx,
+                    &self.label(ids!(model.suffix)),
+                    &text::one_line(effort, fit.effort),
+                );
+            }
+        }
+        self.fitted = Some((key, capsules));
     }
 
     /// The send button was tapped while enabled. What it means depends on [`Self::task`].
     pub fn submitted(&self, actions: &Actions) -> bool {
-        self.enabled && self.button(ids!(submit)).clicked(actions)
+        self.enabled && !self.busy && self.button(ids!(submit)).clicked(actions)
     }
 
     /// The send button was held while it steers or queues: the user wants to choose.
     pub fn send_options_requested(&self, actions: &Actions) -> bool {
         self.enabled
+            && !self.busy
             && matches!(self.task, Task::Steer | Task::Queue)
             && self.button(ids!(submit)).long_pressed(actions)
     }
@@ -562,16 +941,30 @@ impl PromptInput {
     }
 
     /// Sets the button's task and whether it accepts presses, and locks the text while a send
-    /// is unresolved.
-    pub fn configure(&mut self, cx: &mut Cx, task: Task, enabled: bool, locked: bool) {
-        if self.task != task || self.enabled != enabled {
+    /// is unresolved. `busy` says the send is still on its way: the button shows three dots.
+    pub fn configure(&mut self, cx: &mut Cx, task: Task, enabled: bool, locked: bool, busy: bool) {
+        if self.task != task || self.enabled != enabled || self.busy != busy {
             self.task = task;
             self.enabled = enabled;
+            self.busy = busy;
             self.redraw(cx);
         }
         let input = self.text_input(ids!(text_input));
         if input.is_read_only() != locked {
             input.set_is_read_only(cx, locked);
+        }
+        // Text waiting for its answer reads muted, like Kettu's message on its way.
+        if self.locked != Some(locked) {
+            self.locked = Some(locked);
+            let ink = rgb(if locked {
+                style::ARCO_MUTED
+            } else {
+                style::ARCO_TEXT
+            });
+            input.apply_over(
+                cx,
+                live! { draw_text: { color: (ink), color_hover: (ink), color_focus: (ink) } },
+            );
         }
     }
 
@@ -581,7 +974,9 @@ impl PromptInput {
         stop.set_visible(cx, visible);
         stop.set_enabled(cx, enabled);
         let amount = if enabled { 1.0 } else { 0.0 };
-        stop.apply_over(cx, live! { draw_bg: { enabled: (amount) } });
+        let base = rgba(style::ARCO_INK, if enabled { 1.0 } else { 0.45 });
+        stop.apply_over(cx, live! { draw_bg: { enabled: (amount), idle: (base) } });
+        self.capsules.stop = visible;
     }
 
     pub fn set_placeholder(&mut self, cx: &mut Cx, text: &str) {
@@ -590,68 +985,84 @@ impl PromptInput {
 
     pub fn set_plus_visible(&mut self, cx: &mut Cx, visible: bool) {
         self.button(ids!(plus)).set_visible(cx, visible);
+        self.capsules.plus = visible;
     }
 
-    /// The access mode capsule: its value, drawn red when it relaxes safeguards.
+    /// The access mode capsule: its value, drawn red on a red tint when it relaxes safeguards.
     pub fn set_mode(&mut self, cx: &mut Cx, mode: Option<(&str, bool)>) {
         let pill = self.view(ids!(mode));
         pill.set_visible(cx, mode.is_some());
-        let Some((label, danger)) = mode else {
+        let shown = mode.map(|(label, danger)| (label.to_owned(), danger));
+        if self.capsules.mode == shown {
             return;
-        };
-        let (ink, fill) = if danger {
-            (rgb(0xDC3F3A), rgb(0xFAF3F2))
-        } else {
-            (rgb(0x5C5C5C), vec4(0.0, 0.0, 0.0, 0.0))
-        };
-        pill.apply_over(cx, live! { draw_bg: { color: (fill) } });
-        pill.widget(ids!(icon))
-            .apply_over(cx, live! { draw_icon: { color: (ink) } });
-        let text = pill.label(ids!(label));
-        text.apply_over(cx, live! { draw_text: { color: (ink) } });
-        crate::style::set_label(cx, &text, &crate::text::one_line(label, 8));
+        }
+        if let Some((_, danger)) = mode {
+            let changed_tone = self
+                .capsules
+                .mode
+                .as_ref()
+                .is_none_or(|(_, was)| *was != danger);
+            if changed_tone {
+                let (ink, fill) = if danger {
+                    (rgb(style::ARCO_DANGER), rgb(style::ARCO_DANGER_SOFT))
+                } else {
+                    (rgb(style::ARCO_TEXT2), vec4(0.0, 0.0, 0.0, 0.0))
+                };
+                pill.apply_over(cx, live! { draw_bg: { color: (fill) } });
+                pill.widget(ids!(icon))
+                    .apply_over(cx, live! { draw_icon: { color: (ink) } });
+                pill.label(ids!(label))
+                    .apply_over(cx, live! { draw_text: { color: (ink) } });
+            }
+        }
+        self.capsules.mode = shown;
     }
 
     /// The model capsule: the model's name and, muted after it, the reasoning effort.
     pub fn set_model(&mut self, cx: &mut Cx, model: Option<(&str, Option<&str>)>) {
-        let pill = self.view(ids!(model));
-        pill.set_visible(cx, model.is_some());
-        let Some((name, effort)) = model else {
-            return;
-        };
-        crate::style::set_label(
-            cx,
-            &pill.label(ids!(label)),
-            &crate::text::one_line(name, 12),
-        );
-        pill.view(ids!(suffix_box))
-            .set_visible(cx, effort.is_some());
-        if let Some(effort) = effort {
-            crate::style::set_label(
-                cx,
-                &pill.label(ids!(suffix)),
-                &crate::text::one_line(effort, 6),
-            );
+        self.view(ids!(model)).set_visible(cx, model.is_some());
+        let shown = model.map(|(name, effort)| (name.to_owned(), effort.map(str::to_owned)));
+        if self.capsules.model != shown {
+            self.capsules.model = shown;
         }
     }
 
-    /// Shows the attached host files and phone images, or hides the row when there are none.
+    /// Shows the attached host files and phone images, or hides their rows when there are none.
+    /// Nothing is looked up again while the same attachments are shown with every picture
+    /// decoded: a picture's cache key hashes all of its data.
     pub fn set_attachments(&mut self, cx: &mut Cx, files: &[String], images: &[DraftImage]) {
-        self.view(ids!(attachments))
-            .set_visible(cx, !files.is_empty() || !images.is_empty());
+        let same_images = self.image_ids.len() == images.len()
+            && self
+                .image_ids
+                .iter()
+                .zip(images)
+                .all(|(id, image)| *id == image.id);
+        let same_files = self.file_count == files.len()
+            && self.file_paths.iter().zip(files).all(|(a, b)| a == b);
+        if same_images && same_files && self.attachments_settled {
+            return;
+        }
+        self.file_count = files.len();
+        self.view(ids!(images)).set_visible(cx, !images.is_empty());
+        self.view(ids!(files)).set_visible(cx, !files.is_empty());
         self.image_ids = images.iter().map(|image| image.id.clone()).collect();
+        let mut settled = true;
         for (index, slot) in IMAGE_IDS.iter().enumerate() {
             let view = self.view(slot);
-            let decoded = images.get(index).and_then(|image| {
-                let key = images::content_key(&format!("draft/{}", image.id), &image.data);
-                self.thumbs
-                    .get(&key, images::THUMB_SIDE, || Some(image.data.to_string()))
-            });
-            view.set_visible(cx, images.get(index).is_some());
+            let image = images.get(index);
+            view.set_visible(cx, image.is_some());
+            let Some(image) = image else {
+                continue;
+            };
+            let key = images::content_key(&format!("draft/{}", image.id), &image.data);
+            let decoded = self
+                .thumbs
+                .get(&key, images::THUMB_SIDE, || Some(image.data.to_string()));
+            settled &= decoded.is_some() || !self.thumbs.pending(&key);
             let picture = view.image(ids!(image));
             match decoded {
                 Some(decoded) => {
-                    // Square thumbnails show the middle of the picture.
+                    // Square cards show the middle of the picture.
                     let (width, height) =
                         (decoded.width.max(1) as f32, decoded.height.max(1) as f32);
                     let (scale, pan) = if width > height {
@@ -664,13 +1075,17 @@ impl PromptInput {
                     picture.set_texture(cx, Some(decoded.texture));
                     picture.apply_over(
                         cx,
-                        live! { draw_bg: { image_scale: (scale), image_pan: (pan) } },
+                        live! { draw_bg: { image_scale: (scale), image_pan: (pan), opacity: 1.0 } },
                     );
                 }
-                None => picture.set_texture(cx, None),
+                // The card's soft fill shows until the picture is decoded.
+                None => {
+                    picture.set_texture(cx, None);
+                    picture.apply_over(cx, live! { draw_bg: { opacity: 0.0 } });
+                }
             }
-            picture.apply_over(cx, live! { width: (THUMB), height: (THUMB) });
         }
+        self.attachments_settled = settled;
         self.file_paths = files.iter().take(FILE_SLOTS).cloned().collect();
         for (index, slot) in FILE_IDS.iter().enumerate() {
             let chip = self.view(slot);
@@ -688,6 +1103,118 @@ impl PromptInput {
     }
 }
 
+/// Columns of text each capsule may take. An access mode of 0 columns shows its shield alone.
+#[derive(Debug, PartialEq, Eq)]
+struct Fit {
+    mode: usize,
+    name: usize,
+    effort: usize,
+}
+
+/// Splits the control row's room between the access mode, the model's name and the effort.
+/// The access mode's label gives back columns, down to [`MODE_MIN_COLUMNS`], until the model
+/// shows its name (up to [`NAME_WANTED_COLUMNS`]) and its effort; when even the shortest label
+/// leaves the name fewer than [`NAME_MIN_COLUMNS`], the shield stays alone. Then the effort,
+/// and the name takes the rest.
+fn fit_columns(width: f64, capsules: &Capsules) -> Fit {
+    let mut room = width - CARD_PADDING - SEND_WIDTH - MODEL_CHROME;
+    if capsules.plus {
+        room -= PLUS_WIDTH;
+    }
+    if capsules.stop {
+        room -= STOP_WIDTH;
+    }
+    let (wanted_name, wanted_effort) = match &capsules.model {
+        Some((name, effort)) => (
+            columns_of(name).clamp(NAME_MIN_COLUMNS, NAME_WANTED_COLUMNS),
+            effort
+                .as_deref()
+                .map_or(0, |effort| columns_of(effort).min(EFFORT_COLUMNS)),
+        ),
+        None => (NAME_MIN_COLUMNS, 0),
+    };
+    let effort_room = if wanted_effort > 0 {
+        wanted_effort + 1
+    } else {
+        0
+    };
+    let needed = wanted_name + effort_room;
+    // The model's columns once the access mode takes `mode` columns of label.
+    let model_columns = |mode: usize| {
+        let label = if mode > 0 {
+            mode as f64 * column_width(10.1) + 5.0
+        } else {
+            0.0
+        };
+        let taken = if capsules.mode.is_some() {
+            MODE_CHROME + label
+        } else {
+            0.0
+        };
+        text::columns((room - taken).max(0.0), 10.5)
+    };
+    let mut mode = match &capsules.mode {
+        Some((label, _)) => columns_of(label).min(MODE_COLUMNS),
+        None => 0,
+    };
+    while mode > MODE_MIN_COLUMNS && model_columns(mode) < needed {
+        mode -= 1;
+    }
+    if mode > 0 && model_columns(mode) < NAME_MIN_COLUMNS {
+        mode = 0;
+    }
+    let total = model_columns(mode);
+    let effort = wanted_effort.min(total.saturating_sub(NAME_MIN_COLUMNS + 1));
+    let effort = if effort < EFFORT_MIN_COLUMNS.min(wanted_effort) || effort == 0 {
+        0
+    } else {
+        effort
+    };
+    let name = total
+        .saturating_sub(if effort > 0 { effort + 1 } else { 0 })
+        .max(MODE_MIN_COLUMNS);
+    Fit { mode, name, effort }
+}
+
+/// `text` in at most `columns`, cut after its last whole word that fits with the ellipsis, as
+/// "Workspace…" for "Workspace write"; without such a word, cut where it reaches the edge.
+fn shorten_words(text: &str, columns: usize) -> String {
+    let text = text.trim();
+    if columns_of(text) <= columns {
+        return text.to_owned();
+    }
+    let mut used = 0;
+    let mut cut = None;
+    for (index, ch) in text.char_indices() {
+        if ch == ' ' {
+            cut = Some(index);
+        }
+        used += if ch.is_ascii() { 1 } else { 2 };
+        if used + 1 > columns {
+            break;
+        }
+    }
+    match cut {
+        Some(index) if columns_of(&text[..index]) >= MODE_MIN_COLUMNS => {
+            format!("{}…", text[..index].trim_end())
+        }
+        _ => text::one_line(text, columns),
+    }
+}
+
+/// How many columns `text` takes, a wide character counting two, as [`text::one_line`] counts.
+fn columns_of(text: &str) -> usize {
+    text.trim()
+        .chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+/// The width of one column of `font_pt` text, as [`text::columns`] measures it.
+fn column_width(font_pt: f64) -> f64 {
+    font_pt * 4.0 / 3.0 * 0.56
+}
+
 /// A view was tapped, not dragged.
 fn tapped(view: &ViewRef, actions: &Actions) -> bool {
     view.finger_up(actions).is_some_and(|up| up.was_tap())
@@ -703,20 +1230,15 @@ fn shorten(text: &str, max: usize) -> String {
     short
 }
 
-fn rgb(hex: u32) -> Vec4 {
-    let channel = |shift: u32| ((hex >> shift) & 0xFF) as f32 / 255.0;
-    vec4(channel(16), channel(8), channel(0), 1.0)
-}
-
 impl PromptInputRef {
     pub fn take_thumbnails_changed(&self) -> bool {
         self.borrow_mut().is_some_and(|mut p| std::mem::take(&mut p.thumbnails_changed))
     }
 
     /// See [`PromptInput::configure`].
-    pub fn configure(&self, cx: &mut Cx, task: Task, enabled: bool, locked: bool) {
+    pub fn configure(&self, cx: &mut Cx, task: Task, enabled: bool, locked: bool, busy: bool) {
         if let Some(mut inner) = self.borrow_mut() {
-            inner.configure(cx, task, enabled, locked);
+            inner.configure(cx, task, enabled, locked, busy);
         }
     }
 
@@ -818,13 +1340,603 @@ impl PromptInputRef {
     }
 }
 
+// --- the tray -----------------------------------------------------------------------------
+
+/// How the tray shows the connection, like Kettu's signal dot and badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrayLink {
+    #[default]
+    Online,
+    Connecting,
+    Reconnecting,
+    Offline,
+    /// The computer refused this device.
+    Refused,
+}
+
+impl TrayLink {
+    pub fn of(link: &Link) -> Self {
+        match link {
+            Link::Ready => Self::Online,
+            Link::Connecting { attempt: 0 } => Self::Connecting,
+            Link::Connecting { .. } => Self::Reconnecting,
+            Link::Offline { .. } => Self::Offline,
+            Link::Rejected => Self::Refused,
+        }
+    }
+
+    /// The badge's text, ink and fill, and the dot's colour.
+    fn badge(self) -> (&'static str, u32, Vec4, u32) {
+        match self {
+            Self::Online => (
+                tr!("在线", "Online"),
+                style::ARCO_ONLINE,
+                rgb(style::ARCO_SUCCESS_TINT),
+                style::ARCO_ONLINE,
+            ),
+            Self::Connecting => (
+                tr!("连接中…", "Connecting…"),
+                style::ARCO_PRIMARY_INK,
+                rgb(style::ARCO_PRIMARY_SOFT),
+                0x0060E2,
+            ),
+            Self::Reconnecting => (
+                tr!("重新连接中…", "Reconnecting…"),
+                style::ARCO_WARNING,
+                rgb(style::ARCO_WARNING_BG),
+                style::ARCO_WARNING,
+            ),
+            Self::Offline => (
+                tr!("离线", "Offline"),
+                style::ARCO_MUTED,
+                rgba(0x000000, 0.06),
+                style::ARCO_MUTED,
+            ),
+            Self::Refused => (
+                tr!("已拒绝", "Refused"),
+                style::ARCO_DANGER,
+                rgb(style::ARCO_DANGER_SOFT),
+                style::ARCO_DANGER,
+            ),
+        }
+    }
+}
+
+/// The tightest plan limit of the agent: its window's short name and the share used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitMeter {
+    pub window: String,
+    pub percent: u32,
+}
+
+/// What the tray's footer shows: the computer and, through a relay, the round trip to it, the
+/// project, and on the right the connection badge, or the tightest plan limit and how full the
+/// context is.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrayFooter {
+    pub host: String,
+    /// The round trip to the computer in whole milliseconds, given on a relay route.
+    pub latency_ms: Option<u64>,
+    pub project: Option<String>,
+    pub link: TrayLink,
+    pub limit: Option<LimitMeter>,
+    /// Percent of the model's context in use.
+    pub context: Option<u32>,
+}
+
+impl TrayFooter {
+    /// The round trip the footer shows: only while the computer is online.
+    fn shown_latency(&self) -> Option<u64> {
+        self.latency_ms.filter(|_| self.link == TrayLink::Online)
+    }
+}
+
+/// The most columns of the computer's and the project's names in the footer.
+const HOST_COLUMNS: usize = 12;
+const PROJECT_COLUMNS: usize = 14;
+/// Units of the footer that are not its content: the tray's inset and its and the footer's
+/// padding. Then the room between the footer's parts, the computer's mark with its signal and
+/// the folder (each with the gap to its name), a meter's mark with its gap, and the connection
+/// badge's padding, dot and gap.
+const FOOTER_CHROME: f64 = 54.0;
+const FOOTER_SPACING: f64 = 10.0;
+const HOST_MARK: f64 = 22.0;
+const PROJECT_MARK: f64 = 20.0;
+const METER_MARK: f64 = 20.0;
+const BADGE_CHROME: f64 = 28.0;
+/// `ARCO_SIZE_META`, the footer's text, and the badge's.
+const META_PT: f64 = 9.4;
+const BADGE_PT: f64 = 8.6;
+/// The tray's width before it is first laid out.
+const FALLBACK_TRAY_WIDTH: f64 = 360.0;
+
+/// The tray around the composer. It folds its footer while the soft keyboard is up, like
+/// Kettu's, so the conversation keeps the room.
+#[derive(Live, LiveHook, Widget)]
+pub struct ComposerTray {
+    #[deref]
+    view: View,
+    #[rust]
+    folded: bool,
+    /// The footer as last applied.
+    #[rust]
+    footer: Option<TrayFooter>,
+    /// The tray's width, rounded, that the names in [`Self::footer`] were last fitted to.
+    #[rust]
+    names_fit: Option<i64>,
+}
+
+impl Widget for ComposerTray {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if let Event::VirtualKeyboard(keyboard) = event {
+            let folded = matches!(
+                keyboard,
+                VirtualKeyboardEvent::WillShow { .. } | VirtualKeyboardEvent::DidShow { .. }
+            );
+            self.fold(cx, folded);
+        }
+        self.view.handle_event(cx, event, scope);
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let width = cx.peek_walk_turtle(walk).size.x;
+        self.fit_names(cx, width);
+        self.view.draw_walk(cx, scope, walk)
+    }
+}
+
+impl ComposerTray {
+    /// Shortens the computer's and the project's names to the room the rest of the footer
+    /// leaves at the tray's `width`, only when the footer or the width changed.
+    fn fit_names(&mut self, cx: &mut Cx, width: f64) {
+        let width = if width > 1.0 {
+            width
+        } else {
+            FALLBACK_TRAY_WIDTH
+        };
+        let key = width.round() as i64;
+        if self.names_fit == Some(key) {
+            return;
+        }
+        let Some(footer) = self.footer.as_ref() else {
+            return;
+        };
+        let (host_columns, project_columns) = name_columns(width, footer);
+        style::set_label(
+            cx,
+            &self.label(ids!(footer.host)),
+            &text::one_line(&footer.host, host_columns),
+        );
+        if let Some(project) = &footer.project {
+            style::set_label(
+                cx,
+                &self.label(ids!(footer.project)),
+                &text::one_line(project, project_columns),
+            );
+        }
+        self.names_fit = Some(key);
+    }
+
+    fn fold(&mut self, cx: &mut Cx, folded: bool) {
+        if self.folded == folded {
+            return;
+        }
+        self.folded = folded;
+        self.view(ids!(footer)).set_visible(cx, !folded);
+        // Folded, the card keeps Kettu's 5-unit band of tray under it.
+        let bottom = if folded { 5.0 } else { 0.0 };
+        self.view(ids!(tray))
+            .apply_over(cx, live! { padding: { bottom: (bottom) } });
+        self.redraw(cx);
+    }
+
+    /// Shows `footer`, setting only what changed since it was last shown. The names follow when
+    /// the tray draws, fitted to its width.
+    pub fn set_footer(&mut self, cx: &mut Cx, footer: TrayFooter) {
+        if self.footer.as_ref() == Some(&footer) {
+            return;
+        }
+        self.names_fit = None;
+        self.view(ids!(footer.project_box))
+            .set_visible(cx, footer.project.is_some());
+        let latency = footer.shown_latency();
+        self.view(ids!(footer.latency_box))
+            .set_visible(cx, latency.is_some());
+        if let Some(ms) = latency {
+            style::set_label(cx, &self.label(ids!(footer.latency)), &latency_label(ms));
+        }
+        let online = footer.link == TrayLink::Online;
+        let old_link = self.footer.as_ref().map(|old| old.link);
+        if old_link != Some(footer.link) {
+            let (text, ink, fill, dot) = footer.link.badge();
+            let hollow = if footer.link == TrayLink::Offline {
+                1.0
+            } else {
+                0.0
+            };
+            let dot = rgb(dot);
+            for id in [ids!(footer.signal), ids!(footer.badge_dot)] {
+                self.view(id)
+                    .apply_over(cx, live! { draw_bg: { color: (dot), hollow: (hollow) } });
+            }
+            let badge = self.view(ids!(footer.link_badge));
+            badge.apply_over(cx, live! { draw_bg: { color: (fill) } });
+            let label = self.label(ids!(footer.badge_text));
+            let ink = rgb(ink);
+            label.apply_over(cx, live! { draw_text: { color: (ink) } });
+            style::set_label(cx, &label, text);
+        }
+        self.view(ids!(footer.link_badge)).set_visible(cx, !online);
+        self.view(ids!(footer.meters)).set_visible(cx, online);
+        self.view(ids!(footer.limit_box))
+            .set_visible(cx, footer.limit.is_some());
+        if let Some(limit) = &footer.limit {
+            style::set_label(cx, &self.label(ids!(footer.limit_window)), &limit.window);
+            style::set_label(
+                cx,
+                &self.label(ids!(footer.limit_percent)),
+                &format!("{}%", limit.percent),
+            );
+            let share = limit.percent as f64 / 100.0;
+            let tone = style::limit_tone(limit.percent);
+            self.view(ids!(footer.limit_ring))
+                .apply_over(cx, live! { draw_bg: { share: (share), tone: (tone) } });
+        }
+        self.view(ids!(footer.context_box))
+            .set_visible(cx, footer.context.is_some());
+        if let Some(percent) = footer.context {
+            style::set_label(
+                cx,
+                &self.label(ids!(footer.context_percent)),
+                &format!("{percent}%"),
+            );
+            let share = percent as f64 / 100.0;
+            let tone = style::context_tone(percent);
+            self.view(ids!(footer.context_pie))
+                .apply_over(cx, live! { draw_bg: { share: (share), tone: (tone) } });
+        }
+        self.footer = Some(footer);
+    }
+}
+
+/// A round trip the way Kettu writes one: whole milliseconds, and "<1 ms" below one.
+pub fn latency_text(ms: u64) -> String {
+    if ms == 0 {
+        tr!("<1 ms", "<1 ms").to_owned()
+    } else {
+        trf!("{} ms", "{} ms", ms)
+    }
+}
+
+/// The round trip after the computer's name in the footer.
+fn latency_label(ms: u64) -> String {
+    format!("· {}", latency_text(ms))
+}
+
+/// Columns of the computer's and the project's names that fit in a tray `width` units wide
+/// beside the footer's other parts: the round trip, the badge or the meters.
+fn name_columns(width: f64, footer: &TrayFooter) -> (usize, usize) {
+    let meta = column_width(META_PT);
+    // The computer, the filler, and the badge or the meters, with the room between them.
+    let mut taken = FOOTER_CHROME + HOST_MARK + 2.0 * FOOTER_SPACING;
+    if let Some(ms) = footer.shown_latency() {
+        taken += 5.0 + columns_of(&latency_label(ms)) as f64 * meta;
+    }
+    if footer.project.is_some() {
+        taken += FOOTER_SPACING + PROJECT_MARK;
+    }
+    if footer.link == TrayLink::Online {
+        if let Some(limit) = &footer.limit {
+            let columns = columns_of(&limit.window) + 1 + percent_columns(limit.percent);
+            taken += METER_MARK + columns as f64 * meta;
+        }
+        if let Some(percent) = footer.context {
+            taken += METER_MARK + percent_columns(percent) as f64 * meta;
+        }
+        if footer.limit.is_some() && footer.context.is_some() {
+            taken += 8.0;
+        }
+    } else {
+        taken += BADGE_CHROME + columns_of(footer.link.badge().0) as f64 * column_width(BADGE_PT);
+    }
+    let room = text::columns(width - taken, META_PT);
+    let host = columns_of(&footer.host).min(HOST_COLUMNS);
+    let project = footer
+        .project
+        .as_deref()
+        .map_or(0, |project| columns_of(project).min(PROJECT_COLUMNS));
+    share_columns(room, host, project)
+}
+
+/// Shares `room` columns between the computer's name, which asks for `host`, and the project's,
+/// which asks for `project`. When both do not fit, each keeps half, or what it asks for if that
+/// is less and the other takes the rest.
+fn share_columns(room: usize, host: usize, project: usize) -> (usize, usize) {
+    if host + project <= room {
+        return (host, project);
+    }
+    let host_half = room.div_ceil(2);
+    if host <= host_half {
+        return (host, room - host);
+    }
+    let project_half = room - host_half;
+    if project <= project_half {
+        return (room - project, project);
+    }
+    (host_half, project_half)
+}
+
+/// Columns of "`percent`%".
+fn percent_columns(percent: u32) -> usize {
+    percent
+        .checked_ilog10()
+        .map_or(1, |digits| digits as usize + 1)
+        + 1
+}
+
+impl ComposerTrayRef {
+    /// See [`ComposerTray::set_footer`].
+    pub fn set_footer(&self, cx: &mut Cx, footer: TrayFooter) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_footer(cx, footer);
+        }
+    }
+}
+
+/// The tightest of an agent's plan limits, like Kettu's ring: the window with the largest share
+/// used. A window whose reset time has passed counts as unused, as the host has not reported
+/// it since.
+pub fn limit_meter(limits: &[RateLimit], now_ms: i64) -> Option<LimitMeter> {
+    limits
+        .iter()
+        .filter(|limit| limit.used_percent.is_finite())
+        .map(|limit| {
+            let reset = limit.resets_at.is_some_and(|at| at <= now_ms);
+            let used = if reset { 0.0 } else { limit.used_percent };
+            (limit, used)
+        })
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(limit, used)| LimitMeter {
+            window: limit_window(&limit.label),
+            percent: used.round().clamp(0.0, 100.0) as u32,
+        })
+}
+
+/// A short name for a plan limit's window: "5h" for Claude's `five_hour` or Codex's
+/// "codex (5h)", "7d" for weekly windows, else the label itself, shortened.
+pub fn limit_window(label: &str) -> String {
+    let lower = label.trim().to_ascii_lowercase();
+    // Codex puts the window's length in brackets at the end.
+    if let Some(name) = lower
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .and_then(duration_name)
+    {
+        return name;
+    }
+    if let Some(name) = duration_name(&lower) {
+        return name;
+    }
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if has(&["five_hour", "five hour", "5-hour", "5 hour"]) {
+        tr!("5小时", "5h").to_owned()
+    } else if has(&["seven_day", "seven day", "weekly", "week", "7-day", "7 day"]) {
+        tr!("7天", "7d").to_owned()
+    } else if has(&["month"]) {
+        tr!("30天", "30d").to_owned()
+    } else {
+        text::one_line(label, 10)
+    }
+}
+
+/// "5h", "7d" or "300m" as Kettu names a window's length.
+fn duration_name(text: &str) -> Option<String> {
+    let text = text.trim();
+    let unit = text.chars().last()?;
+    let count: u32 = text[..text.len() - unit.len_utf8()].trim().parse().ok()?;
+    Some(match unit {
+        'h' => trf!("{count}小时", "{count}h"),
+        'd' => trf!("{count}天", "{count}d"),
+        'm' => trf!("{count}分钟", "{count}m"),
+        _ => return None,
+    })
+}
+
+/// How full the model's context is, in percent, when the agent reports it.
+pub fn context_percent(usage: &ThreadUsage) -> Option<u32> {
+    let usage = usage.last_turn.as_ref().or(usage.total.as_ref())?;
+    let (used, window) = (usage.context_used?, usage.context_window?);
+    (window > 0).then(|| (used.saturating_mul(100) / window).min(100) as u32)
+}
+
 #[cfg(test)]
 mod tests {
+    use arco_mobile_core::proto::TokenUsage;
+
     use super::*;
+
+    fn limit(label: &str, used: f64, resets_at: Option<i64>) -> RateLimit {
+        RateLimit {
+            label: label.into(),
+            used_percent: used,
+            resets_at,
+            detail: None,
+        }
+    }
 
     #[test]
     fn long_labels_end_in_an_ellipsis() {
         assert_eq!(shorten("gpt-5.2-codex", 22), "gpt-5.2-codex");
         assert_eq!(shorten("一二三四五六", 4), "一二三…");
+    }
+
+    #[test]
+    fn the_send_button_takes_kettus_faces() {
+        assert_eq!(Face::of(Task::Send, false, false), Face::Idle);
+        assert_eq!(Face::of(Task::Send, true, false), Face::Send);
+        assert_eq!(Face::of(Task::Steer, true, false), Face::Steer);
+        assert_eq!(Face::of(Task::Queue, true, false), Face::Queue);
+        assert_eq!(Face::of(Task::Stop, true, false), Face::Stop);
+        assert_eq!(Face::of(Task::Stop, false, false), Face::StopIdle);
+        // A message on its way shows the dots whatever the button would do next.
+        assert_eq!(Face::of(Task::Send, false, true), Face::Busy);
+        assert_eq!(Face::of(Task::Stop, true, true), Face::Busy);
+    }
+
+    #[test]
+    fn the_capsules_share_the_row_and_drop_the_effort_first() {
+        let capsules = |model: &str, stop: bool| Capsules {
+            mode: Some(("Workspace write".into(), false)),
+            model: Some((model.into(), Some("High".into()))),
+            plus: true,
+            stop,
+        };
+        // A 360-unit phone: the access mode gives up columns so a long name and the effort fit.
+        let phone = fit_columns(334.0, &capsules("claude-opus-4-5", false));
+        assert_eq!(phone.effort, 4, "{phone:?}");
+        assert_eq!(phone.mode, MODE_MIN_COLUMNS, "{phone:?}");
+        assert!(phone.name >= NAME_MIN_COLUMNS, "{phone:?}");
+        // A short name leaves the access mode most of its label on a wider phone.
+        let wide = fit_columns(386.0, &capsules("Opus 4.5", false));
+        assert!(wide.mode >= 10, "{wide:?}");
+        assert!(wide.name >= 8 && wide.effort == 4, "{wide:?}");
+        // With Stop beside the send button the row drops the effort, then the mode's label.
+        let narrow = fit_columns(300.0, &capsules("claude-opus-4-5", true));
+        assert_eq!((narrow.mode, narrow.effort), (0, 0), "{narrow:?}");
+        assert!(narrow.name >= NAME_MIN_COLUMNS, "{narrow:?}");
+        // Without an effort or an access mode the name takes the whole room.
+        let bare = Capsules {
+            mode: None,
+            model: Some(("Opus".into(), None)),
+            plus: false,
+            stop: false,
+        };
+        let bare = fit_columns(334.0, &bare);
+        assert_eq!((bare.mode, bare.effort), (0, 0));
+        assert!(bare.name > wide.name, "{bare:?}");
+    }
+
+    #[test]
+    fn a_short_label_ends_after_a_whole_word() {
+        assert_eq!(shorten_words("Workspace write", 12), "Workspace…");
+        assert_eq!(shorten_words("Bypass permissions", 12), "Bypass…");
+        assert_eq!(shorten_words("Accept edits", 12), "Accept edits");
+        // A first word too long for the room is cut where it reaches the edge.
+        assert_eq!(shorten_words("Workspace write", 6), "Works…");
+        assert_eq!(shorten_words("只读模式", 6), "只读…");
+    }
+
+    #[test]
+    fn the_tightest_limit_window_names_its_length() {
+        let limits = [
+            limit("five_hour", 23.4, None),
+            limit("weekly", 61.0, Some(2_000)),
+            limit("codex (7d)", 99.0, Some(500)),
+        ];
+        // At 1000 ms the Codex window has reset: the weekly one is the tightest.
+        let meter = limit_meter(&limits, 1_000).unwrap();
+        assert_eq!(meter.percent, 61);
+        assert_eq!(meter.window, limit_window("weekly"));
+        // Before that the Codex window wins.
+        assert_eq!(limit_meter(&limits, 100).unwrap().percent, 99);
+        assert_eq!(limit_meter(&[], 0), None);
+        // A reading that is not a number is left out.
+        assert_eq!(limit_meter(&[limit("x", f64::NAN, None)], 0), None);
+        assert_eq!(
+            limit_meter(&[limit("x", 140.0, None)], 0).unwrap().percent,
+            100
+        );
+    }
+
+    #[test]
+    fn window_names_are_short() {
+        // Tests speak the default language, Chinese.
+        assert_eq!(limit_window("five_hour"), "5小时");
+        assert_eq!(limit_window("codex (5h)"), "5小时");
+        assert_eq!(limit_window("GPT-5 (7d)"), "7天");
+        assert_eq!(limit_window("seven_day_opus"), "7天");
+        assert_eq!(limit_window("Weekly"), "7天");
+        assert_eq!(limit_window("codex (300m)"), "300分钟");
+        assert_eq!(limit_window("credits"), "credits");
+        let long = limit_window("a very long custom window");
+        assert!(long.ends_with('…') && long.chars().count() <= 10, "{long}");
+    }
+
+    #[test]
+    fn the_context_share_comes_from_the_last_turn() {
+        let usage = |used: Option<u64>, window: Option<u64>| ThreadUsage {
+            last_turn: Some(TokenUsage {
+                context_used: used,
+                context_window: window,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            context_percent(&usage(Some(42_000), Some(200_000))),
+            Some(21)
+        );
+        assert_eq!(context_percent(&usage(Some(300), Some(200))), Some(100));
+        assert_eq!(context_percent(&usage(Some(1), Some(0))), None);
+        assert_eq!(context_percent(&usage(None, Some(200))), None);
+        assert_eq!(context_percent(&ThreadUsage::default()), None);
+    }
+
+    #[test]
+    fn the_tray_names_each_connection_state() {
+        assert_eq!(TrayLink::of(&Link::Ready), TrayLink::Online);
+        assert_eq!(
+            TrayLink::of(&Link::Connecting { attempt: 0 }),
+            TrayLink::Connecting
+        );
+        assert_eq!(
+            TrayLink::of(&Link::Connecting { attempt: 3 }),
+            TrayLink::Reconnecting
+        );
+        assert_eq!(
+            TrayLink::of(&Link::Offline { reason: "x".into() }),
+            TrayLink::Offline
+        );
+        assert_eq!(TrayLink::of(&Link::Rejected), TrayLink::Refused);
+    }
+
+    #[test]
+    fn the_footer_names_give_way_to_the_round_trip_and_the_meters() {
+        let footer = TrayFooter {
+            host: "workstation-at-home".into(),
+            latency_ms: None,
+            project: Some("arco-mobile-redesign".into()),
+            link: TrayLink::Online,
+            limit: None,
+            context: None,
+        };
+        assert_eq!(
+            name_columns(600.0, &footer),
+            (HOST_COLUMNS, PROJECT_COLUMNS)
+        );
+        // A narrow phone with the slowest round trip and both meters full keeps a few columns.
+        let busy = TrayFooter {
+            latency_ms: Some(142),
+            limit: Some(LimitMeter {
+                window: "5h".into(),
+                percent: 100,
+            }),
+            context: Some(100),
+            ..footer.clone()
+        };
+        assert_eq!(name_columns(360.0, &busy), (3, 2));
+        assert_eq!(latency_label(142), "· 142 ms");
+        // The round trip shows only while the computer is online.
+        let offline = TrayFooter {
+            link: TrayLink::Offline,
+            ..busy
+        };
+        assert_eq!(offline.shown_latency(), None);
+        assert_eq!(share_columns(30, 12, 14), (12, 14));
+        assert_eq!(share_columns(10, 3, 14), (3, 7));
+        assert_eq!(share_columns(10, 12, 2), (8, 2));
+        assert_eq!(share_columns(9, 12, 14), (5, 4));
+        assert_eq!(share_columns(9, 12, 0), (9, 0));
+        assert_eq!((percent_columns(0), percent_columns(100)), (2, 4));
     }
 }

@@ -2,9 +2,11 @@
 //!
 //! The drafts file is the write-ahead record of every submit: the app hands a message to the
 //! connection only after its `clientMessageId`, target and content are saved, so after a crash or a
-//! cold start the phone can still ask the host about it instead of sending it twice. Each save
-//! replaces the whole file atomically, and a file that cannot be read is set aside rather than
-//! overwritten.
+//! cold start the phone can still ask the host about it instead of sending it twice. In the same
+//! way an edit from a message (`threads.rollback`) and a queued message taken back
+//! (`threads.editQueued`) leave only once the message is saved on its way back into its draft, so
+//! what the host takes out of the conversation is never held in memory alone. Each save replaces
+//! the whole file atomically, and a file that cannot be read is set aside rather than overwritten.
 //!
 //! Phone images stay out of that file. Each one is written once, under its ID, into a folder
 //! beside it, and the drafts file only names it, so typing in a draft with images rewrites a few
@@ -21,7 +23,7 @@ use std::{
 use arco_proto::ContentBlock;
 
 use crate::{
-    session::{Attempt, Draft},
+    session::{Attempt, Draft, DraftImage},
     trf,
 };
 
@@ -58,17 +60,23 @@ impl DraftStore {
     pub fn load(&mut self) -> (BTreeMap<String, Draft>, Option<String>) {
         let (mut drafts, mut problem) = self.read_drafts();
         let mut missing = 0;
+        let mut read = |image: &mut DraftImage| match self.read_image(&image.id) {
+            Some(data) => {
+                image.data = data.into();
+                true
+            }
+            None => {
+                missing += 1;
+                false
+            }
+        };
         for draft in drafts.values_mut() {
-            draft.images.retain_mut(|image| match self.read_image(&image.id) {
-                Some(data) => {
-                    image.data = data.into();
-                    true
-                }
-                None => {
-                    missing += 1;
-                    false
-                }
-            });
+            draft.images.retain_mut(&mut read);
+            for back in &mut draft.returning {
+                back.images.retain_mut(&mut read);
+            }
+        }
+        for draft in drafts.values_mut() {
             if let Some(attempt) = draft.attempt.as_mut() {
                 attempt.content.retain_mut(|block| match block {
                     ContentBlock::Image { data, uri, .. } => {
@@ -145,10 +153,8 @@ impl DraftStore {
     /// the data, images included, reaches storage before the old file is replaced; receipts of
     /// new submits need that, plain typing does not.
     pub fn save(&mut self, drafts: &BTreeMap<String, Draft>, durable: bool) -> io::Result<()> {
-        for draft in drafts.values() {
-            for image in &draft.images {
-                self.keep_image(&image.id, &image.data, durable)?;
-            }
+        for image in drafts.values().flat_map(draft_images) {
+            self.keep_image(&image.id, &image.data, durable)?;
         }
         if drafts.is_empty() {
             match fs::remove_file(&self.path) {
@@ -226,9 +232,17 @@ fn is_image_id(id: &str) -> bool {
 fn referenced(drafts: &BTreeMap<String, Draft>) -> HashSet<String> {
     drafts
         .values()
-        .flat_map(|draft| &draft.images)
+        .flat_map(draft_images)
         .map(|image| image.id.clone())
         .collect()
+}
+
+/// A draft's own images and those of the messages on their way back into it.
+fn draft_images(draft: &Draft) -> impl Iterator<Item = &DraftImage> {
+    draft
+        .images
+        .iter()
+        .chain(draft.returning.iter().flat_map(|back| &back.images))
 }
 
 /// The draft as saved: a receipt's images become references to the image files. A draft is
@@ -274,6 +288,7 @@ fn with_image_references(draft: &Draft) -> Cow<'_, Draft> {
         files: draft.files.clone(),
         inserted: draft.inserted.clone(),
         images: draft.images.clone(),
+        returning: draft.returning.clone(),
         attempt: Some(Attempt {
             client_message_id: attempt.client_message_id.clone(),
             content,
@@ -430,6 +445,35 @@ mod tests {
         let (loaded, problem) = DraftStore::new(dir.path(), "abc").load();
         assert_eq!(problem, None);
         assert_eq!(loaded, saved);
+    }
+
+    /// A message on its way back keeps its pictures in files like the draft's own, so a restart
+    /// that lost its answer can still put them back.
+    #[test]
+    fn messages_on_their_way_back_keep_their_pictures_beside_the_drafts_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DraftStore::new(dir.path(), "abc");
+        let mut saved = drafts("typed");
+        saved.get_mut("fake:a").unwrap().returning = vec![crate::session::Returning {
+            token: "t1".into(),
+            text: "Taken back".into(),
+            files: vec!["src/main.rs".into()],
+            images: vec![image("ee55", "iVBORw==")],
+            lost: 1,
+        }];
+        store.save(&saved, true).unwrap();
+        assert_eq!(image_files(dir.path()), ["ee55"]);
+        let file = fs::read_to_string(store.path()).unwrap();
+        assert!(file.contains("Taken back"));
+        assert!(!file.contains("iVBORw=="));
+        let (loaded, problem) = DraftStore::new(dir.path(), "abc").load();
+        assert_eq!(problem, None);
+        assert_eq!(loaded, saved);
+        assert_eq!(&*loaded["fake:a"].returning[0].images[0].data, "iVBORw==");
+        // Once it is back in the draft, its file goes with the draft's images.
+        saved.get_mut("fake:a").unwrap().returning.clear();
+        store.save(&saved, false).unwrap();
+        assert!(image_files(dir.path()).is_empty());
     }
 
     #[test]

@@ -3,8 +3,9 @@
 //! Every connection runs on its own thread with a single-threaded Tokio runtime, so a slow host
 //! never blocks the UI and two hosts never share a socket. The thread owns reconnection: it
 //! retries with jittered backoff, completes `app.hello` before reporting [`NetEvent::Ready`],
-//! sends `app.ping` heartbeats like the web client, and decodes replies with the [`ReplyKind`]
-//! the session registered. A [`Route`] reaches the host directly with a session from pairing, or
+//! sends `app.ping` heartbeats like the web client, reports how long the hello and each
+//! heartbeat took to be answered, and decodes replies with the [`ReplyKind`] the session
+//! registered. A [`Route`] reaches the host directly with a session from pairing, or
 //! through an Arco relay with this phone's key; both carry the same RPC frames.
 
 use std::{
@@ -279,6 +280,12 @@ pub enum NetEvent {
         /// On a relay route, the device ID the host authenticated this phone as.
         device_id: Option<String>,
     },
+    /// How long the host took to answer `app.hello` (right after [`NetEvent::Ready`]) or a
+    /// heartbeat `app.ping` on the open link, through the relay on a relay route. Measuring
+    /// sends nothing of its own.
+    Latency {
+        round_trip: Duration,
+    },
     Reply {
         id: u64,
         result: Result<Reply, Failure>,
@@ -516,8 +523,9 @@ async fn serve(
     let wire = loop {
         tokio::select! {
             result = &mut handshake => match result {
-                Ok((wire, info, device_id)) => {
+                Ok((wire, info, device_id, round_trip)) => {
                     sink(NetEvent::Ready { info, device_id });
+                    sink(NetEvent::Latency { round_trip });
                     break wire;
                 }
                 Err(HandshakeError::Rejected) => {
@@ -565,6 +573,7 @@ async fn pump(
     };
     let mut next_internal = INTERNAL_ID_BASE + 1;
     let mut ping: Option<u64> = None;
+    let mut ping_sent = Instant::now();
     let mut deadline = Instant::now() + HEARTBEAT_INTERVAL;
     loop {
         tokio::select! {
@@ -594,6 +603,7 @@ async fn pump(
                             if Some(id) == ping {
                                 ping = None;
                                 deadline = Instant::now() + HEARTBEAT_INTERVAL;
+                                sink(NetEvent::Latency { round_trip: ping_sent.elapsed() });
                             } else if let Some(kind) = pending.remove(&id) {
                                 let result = match result {
                                     Ok(raw) => rpc::decode(kind, raw.as_deref()),
@@ -627,7 +637,8 @@ async fn pump(
                 let id = next_internal;
                 next_internal += 1;
                 ping = Some(id);
-                deadline = Instant::now() + HEARTBEAT_TIMEOUT;
+                ping_sent = Instant::now();
+                deadline = ping_sent + HEARTBEAT_TIMEOUT;
                 let text = rpc::request_text(id, "app.ping", &serde_json::json!({}));
                 if let Err(error) = wire.send(text).await {
                     fail_pending(&mut pending);
@@ -658,10 +669,12 @@ enum HandshakeError {
     Failed(String),
 }
 
+/// Opens the link and completes `app.hello` on it. Also returns the relay device ID on a relay
+/// route, and how long the hello took to be answered.
 async fn handshake(
     route: &Route,
     client_name: &str,
-) -> Result<(Wire, AppInfo, Option<String>), HandshakeError> {
+) -> Result<(Wire, AppInfo, Option<String>, Duration), HandshakeError> {
     match route {
         Route::Direct { endpoint, session } => {
             let mut wire = open_direct(endpoint).await?;
@@ -670,8 +683,8 @@ async fn handshake(
                 protocol_version: PROTOCOL_VERSION,
                 session: Some(session.clone()),
             };
-            let info = say_hello(&mut wire, &hello, false).await?;
-            Ok((wire, info, None))
+            let (info, round_trip) = say_hello(&mut wire, &hello, false).await?;
+            Ok((wire, info, None, round_trip))
         }
         Route::Relay(relay) => {
             let connection = arco_relay_client::connect(
@@ -698,8 +711,8 @@ async fn handshake(
                 "clientName": client_name,
                 "protocolVersion": PROTOCOL_VERSION,
             });
-            let info = say_hello(&mut wire, &hello, true).await?;
-            Ok((wire, info, Some(device_id)))
+            let (info, round_trip) = say_hello(&mut wire, &hello, true).await?;
+            Ok((wire, info, Some(device_id), round_trip))
         }
     }
 }
@@ -732,16 +745,18 @@ async fn open_direct(endpoint: &Endpoint) -> Result<Wire, HandshakeError> {
     Ok(Wire::Direct(Box::new(socket)))
 }
 
-/// Sends `app.hello` and checks the answer before anything else uses the link.
+/// Sends `app.hello` and checks the answer before anything else uses the link. Also returns how
+/// long the answer took, from sending the request to reading the reply.
 async fn say_hello(
     wire: &mut Wire,
     hello: &impl serde::Serialize,
     relay: bool,
-) -> Result<AppInfo, HandshakeError> {
+) -> Result<(AppInfo, Duration), HandshakeError> {
     let failed = |reason: String| HandshakeError::Failed(reason);
     let text = rpc::request_text(INTERNAL_ID_BASE, "app.hello", hello);
+    let sent = Instant::now();
     wire.send(text).await.map_err(failed)?;
-    let reply = timeout(HELLO_TIMEOUT, async {
+    let (reply, round_trip) = timeout(HELLO_TIMEOUT, async {
         loop {
             let text = wire.recv().await.map_err(|_| {
                 failed(
@@ -755,7 +770,7 @@ async fn say_hello(
             if let Ok(Frame::Reply { id, result }) = rpc::parse_frame(text.as_str())
                 && id == INTERNAL_ID_BASE
             {
-                return Ok(result);
+                return Ok((result, sent.elapsed()));
             }
         }
     })
@@ -771,7 +786,9 @@ async fn say_hello(
     })??;
     match reply {
         Ok(raw) => match rpc::decode(ReplyKind::Hello, raw.as_deref()) {
-            Ok(Reply::Hello(info)) => check_hello(info, relay).map_err(failed),
+            Ok(Reply::Hello(info)) => check_hello(info, relay)
+                .map(|info| (info, round_trip))
+                .map_err(failed),
             Ok(_) => unreachable!("Hello decodes to Reply::Hello"),
             Err(error) => Err(failed(error.to_string())),
         },
@@ -978,7 +995,10 @@ mod tests {
             let params = json!({"clientName": "test", "protocolVersion": PROTOCOL_VERSION});
             let (outcome, ()) = tokio::join!(say_hello(&mut wire, &params, true), answer);
             match outcome {
-                Ok(info) => assert!(guarded && info.relay_actions_v1),
+                Ok((info, round_trip)) => {
+                    assert!(guarded && info.relay_actions_v1);
+                    assert!(round_trip < Duration::from_secs(5), "{round_trip:?}");
+                }
                 Err(HandshakeError::Failed(reason)) => {
                     assert!(!guarded && reason.contains("中继审批保护"), "{reason}");
                 }
@@ -1035,6 +1055,43 @@ mod tests {
                 NetEvent::Reply { id: 8, result: Err(Failure::Disconnected) },
             ] if matches!(**event, ServerEvent::AppResync {})
         ), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_answer_reports_the_round_trip_and_no_reply() {
+        let (wire, mut host) = relay_circuit().await;
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        let (sender, events) = std::sync::mpsc::channel();
+        let sink = move |event: NetEvent| {
+            let _ = sender.send(event);
+        };
+        // Back in the foreground, the app confirms the link with a heartbeat at once.
+        commands.send(Command::Reconnect).unwrap();
+        let host_side = async {
+            let ping = next_request(&mut host).await;
+            assert_eq!(ping["method"], "app.ping");
+            assert!(ping["id"].as_u64().unwrap() > INTERNAL_ID_BASE, "{ping}");
+            host.send(&json!({"id": ping["id"], "result": {}}).to_string())
+                .await
+                .unwrap();
+            drop(host);
+        };
+        let (outcome, ()) = tokio::join!(pump(wire, &mut receiver, &sink), host_side);
+        assert!(matches!(
+            outcome,
+            Outcome::Lost {
+                was_ready: true,
+                ..
+            }
+        ));
+        let events: Vec<NetEvent> = events.try_iter().collect();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [NetEvent::Latency { round_trip }] if *round_trip < Duration::from_secs(5)
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]

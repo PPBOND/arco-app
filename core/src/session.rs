@@ -17,6 +17,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 use arco_proto::{
@@ -482,6 +483,33 @@ pub struct Draft {
     pub images: Vec<DraftImage>,
     #[serde(default)]
     pub attempt: Option<Attempt>,
+    /// Messages on their way back into this draft, saved before the request that takes them
+    /// out of the conversation leaves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returning: Vec<Returning>,
+}
+
+/// A message on its way back into a draft: one the conversation is edited from
+/// (`threads.rollback`) or a queued one taken back (`threads.editQueued`). The app saves it
+/// before the request leaves and sends nothing it could not save, so what the host takes out
+/// of the conversation is on the phone even when the answer and the app are both lost; the
+/// drafts imported after a restart put it back. It comes back once: with its answer, or after
+/// a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Returning {
+    /// Tells it apart from other messages on their way back into the same draft.
+    pub token: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Its pictures, kept in files beside the drafts file like the draft's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<DraftImage>,
+    /// Pictures the host only links to, which cannot come back.
+    #[serde(default)]
+    pub lost: usize,
 }
 
 impl Draft {
@@ -579,6 +607,8 @@ pub struct Started {
 #[derive(Debug, Clone, Default)]
 pub struct NewThread {
     pub cwd: Option<String>,
+    /// The Git state of `cwd`: its branch and uncommitted changes, when it is a repository.
+    pub git: Option<GitStatusResult>,
     pub agent_id: Option<String>,
     pub options: Option<AgentOptionsResult>,
     pub loading: bool,
@@ -614,6 +644,8 @@ pub struct Preview {
 #[derive(Debug, Clone)]
 enum Pending {
     Agents(u64),
+    /// `agents.refresh`: the host detects its agents again and reads their limits anew.
+    AgentsRefresh,
     Projects(u64),
     Active(u64),
     Recent(u64),
@@ -673,6 +705,10 @@ enum Pending {
     GitStatus {
         generation: u64,
     },
+    /// The Git state of the new-conversation form's folder.
+    NewThreadGit {
+        cwd: String,
+    },
     Preview {
         generation: u64,
         path: String,
@@ -693,6 +729,8 @@ pub struct Session {
     home_generation: u64,
     pending: HashMap<u64, Pending>,
     link: Link,
+    /// See [`Self::latency_ms`].
+    latency_ms: Option<u64>,
     info: Option<AppInfo>,
     visible: bool,
     pub agents: Vec<AgentInfo>,
@@ -730,6 +768,7 @@ impl Session {
             home_generation: 0,
             pending: HashMap::new(),
             link: Link::Connecting { attempt: 0 },
+            latency_ms: None,
             info: None,
             visible: true,
             agents: Vec::new(),
@@ -754,6 +793,13 @@ impl Session {
 
     pub fn link(&self) -> &Link {
         &self.link
+    }
+
+    /// How long the host took to answer the last `app.hello` or heartbeat on this connection,
+    /// in milliseconds rounded to the nearest, through the relay on a relay route. `None` until
+    /// the connection is ready and once it drops.
+    pub fn latency_ms(&self) -> Option<u64> {
+        self.latency_ms
     }
 
     /// This phone's device ID on the host. A relay pairing that awaited the host's answer
@@ -885,6 +931,7 @@ impl Session {
         match event {
             NetEvent::Connecting { attempt } => {
                 self.link = Link::Connecting { attempt };
+                self.latency_ms = None;
                 self.touch();
             }
             NetEvent::Ready { info, device_id } => {
@@ -893,6 +940,14 @@ impl Session {
                 }
                 self.on_ready(info);
             }
+            NetEvent::Latency { round_trip } => {
+                // Screens show whole milliseconds: a smaller change redraws nothing.
+                let latency_ms = Some(whole_millis(round_trip));
+                if self.latency_ms != latency_ms {
+                    self.latency_ms = latency_ms;
+                    self.touch();
+                }
+            }
             NetEvent::Reply { id, result } => self.on_reply(id, result),
             NetEvent::Event(event) => self.on_event(*event),
             NetEvent::SkippedThreadEvent { thread_id, seq } => {
@@ -900,11 +955,13 @@ impl Session {
             }
             NetEvent::Offline { reason, .. } => {
                 self.link = Link::Offline { reason };
+                self.latency_ms = None;
                 self.fail_pending();
                 self.touch();
             }
             NetEvent::CredentialRejected => {
                 self.link = Link::Rejected;
+                self.latency_ms = None;
                 self.fail_pending();
                 self.notify(
                     NoticeKind::Error,
@@ -1041,6 +1098,38 @@ impl Session {
             ReplyKind::ThreadsList,
             Pending::Recent(self.home_generation),
         );
+    }
+
+    /// Asks the host to detect its agents again (`agents.refresh`, the desktop's "Detect
+    /// again"), which also reads their sign-in and rate limits anew. One refresh runs at a time.
+    /// Its answer replaces [`Self::agents`], as the host's `agentsUpdated` event does.
+    pub fn refresh_agents(&mut self) -> Result<(), Refusal> {
+        self.ready()?;
+        if self.refreshing_agents() {
+            return Ok(());
+        }
+        self.request(
+            "agents.refresh",
+            &Empty {},
+            ReplyKind::Agents,
+            Pending::AgentsRefresh,
+        );
+        self.touch();
+        Ok(())
+    }
+
+    /// An `agents.refresh` waits for its answer.
+    pub fn refreshing_agents(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::AgentsRefresh))
+    }
+
+    /// The agents of this connection have not arrived yet.
+    pub fn loading_agents(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::Agents(_)))
     }
 
     /// A removal or a restore overtook the lists on their way: each page replaces a whole list,
@@ -1589,6 +1678,26 @@ impl Session {
                     }
                 }
             }
+            Pending::AgentsRefresh => match result {
+                Ok(Reply::Agents(result)) => {
+                    self.agents = result.agents;
+                    self.notify(
+                        NoticeKind::Info,
+                        tr!(
+                            "已重新检测智能体并读取额度。",
+                            "The agents were detected again and their limits read."
+                        ),
+                    );
+                }
+                Err(failure) => self.notify(
+                    NoticeKind::Error,
+                    trf!(
+                        "没能刷新智能体和额度：{failure}",
+                        "Could not refresh the agents and their limits: {failure}"
+                    ),
+                ),
+                Ok(_) => {}
+            },
             Pending::Projects(generation) => {
                 if generation != self.home_generation {
                     return;
@@ -1821,6 +1930,14 @@ impl Session {
                     }
                     Err(failure) => self.files.error = Some(failure.to_string()),
                     Ok(_) => {}
+                }
+            }
+            Pending::NewThreadGit { cwd } => {
+                if self.new_thread.cwd.as_deref() == Some(cwd.as_str())
+                    && let Ok(Reply::GitStatus(status)) = result
+                {
+                    self.new_thread.git = Some(status);
+                    self.touch();
                 }
             }
             Pending::GitStatus { generation } => {
@@ -2390,11 +2507,14 @@ impl Session {
         withdrawn.len()
     }
 
-    /// Drafts and unresolved receipts, for keeping across app restarts.
+    /// Drafts, unresolved receipts and messages on their way back, for keeping across app
+    /// restarts.
     pub fn export_drafts(&self) -> BTreeMap<String, Draft> {
         self.drafts
             .iter()
-            .filter(|(_, draft)| !draft.is_blank() || draft.attempt.is_some())
+            .filter(|(_, draft)| {
+                !draft.is_blank() || draft.attempt.is_some() || !draft.returning.is_empty()
+            })
             .map(|(key, draft)| {
                 let mut draft = draft.clone();
                 if let Some(attempt) = draft.attempt.as_mut()
@@ -2408,8 +2528,11 @@ impl Session {
     }
 
     /// Restores drafts saved by [`Self::export_drafts`]. Unconfirmed receipts are checked once the
-    /// host is reachable.
-    pub fn import_drafts(&mut self, drafts: BTreeMap<String, Draft>) {
+    /// host is reachable. Messages saved on their way back got no answer before the app stopped:
+    /// the host may have taken them out of the conversation, so they go back into their drafts
+    /// with a note to check, and nothing is sent again.
+    pub fn import_drafts(&mut self, mut drafts: BTreeMap<String, Draft>) {
+        self.return_unanswered(&mut drafts);
         self.drafts.extend(drafts);
         if self.link == Link::Ready {
             self.recover_attempts();
@@ -2724,6 +2847,20 @@ impl Session {
         if self.new_thread.agent_id.is_none() {
             self.pick_default_agent();
         }
+        // The project card shows the folder's branch and its uncommitted changes.
+        if self.ready().is_ok() {
+            let params = WorkspacePathParams {
+                cwd: cwd.to_owned(),
+            };
+            self.request(
+                "workspace.gitStatus",
+                &params,
+                ReplyKind::GitStatus,
+                Pending::NewThreadGit {
+                    cwd: cwd.to_owned(),
+                },
+            );
+        }
         self.touch();
     }
 
@@ -3023,6 +3160,11 @@ fn attempt_key(target: &Target) -> String {
         Target::Send { thread_id } => thread_id.clone(),
         Target::Start { cwd, .. } => new_thread_key(cwd),
     }
+}
+
+/// `round_trip` in milliseconds, rounded to the nearest.
+fn whole_millis(round_trip: Duration) -> u64 {
+    u64::try_from(round_trip.as_micros().saturating_add(500) / 1000).unwrap_or(u64::MAX)
 }
 
 /// Why a queued message did not go into the running turn. The host keeps it queued unless the

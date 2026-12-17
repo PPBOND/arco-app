@@ -13,6 +13,12 @@ Changes from upstream:
   the UI thread, and filled the 4096² atlas after about 900 of them, when every glyph on screen
   had to be rasterized again. A field of 64 pixels per em still renders body text sharp, because
   it is sampled at a smaller size.
+- `src/text/layouter.rs` breaks lines the CJK way: word bounds split every CJK character and
+  punctuation mark apart, so upstream could start a line with "，" or end one with "（". Closing
+  punctuation now joins the segment before it and opening punctuation the one after
+  (`word_lens`, tested in `arco_tests`). Run with `cargo test -p makepad-draw --lib arco_tests`.
+- `src/text/mod.rs` leaves out upstream's test module, which no longer compiles, so the tests
+  above build.
 - `src/text/font_atlas.rs` adds `FontAtlas::filled` and `FontAtlas::resets`, so the app can
   rasterize glyphs ahead without filling the atlas, and can tell when a reset dropped them.
 - `src/lib.rs` allows warnings and Clippy lints. Cargo shows them for a path dependency, where it

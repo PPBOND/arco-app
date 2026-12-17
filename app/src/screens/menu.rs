@@ -130,7 +130,8 @@ impl Widget for WorkLayer {
         menu.set_visible(cx, state.work.menu.is_some());
         if let Some((title, rows)) = &rows {
             set_label(cx, &self.label(ids!(menu.title)), title);
-            sheet::fit_list(cx, &menu, rows);
+            let height = cx.peek_walk_turtle(walk).size.y;
+            sheet::fit_list(cx, &menu, rows, height);
         }
         self.fill_prompt(cx, state);
         let list_uid = self.portal_list(ids!(menu.list)).widget_uid();
@@ -138,7 +139,9 @@ impl Widget for WorkLayer {
             if widget.widget_uid() == list_uid
                 && let Some((_, rows)) = &rows
             {
-                self.hits = sheet::draw_rows(cx, &widget, rows);
+                // The menu builds its rows each frame, so each frame fills them.
+                self.hits = sheet::hits(rows);
+                sheet::draw_rows(cx, &widget, rows, true);
             }
         }
         // Only a field drawn in this frame can take the keyboard.

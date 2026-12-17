@@ -43,6 +43,72 @@ live_design! {
     // The composer's tray around its white card.
     pub ARCO_TRAY = #F4F4F4
 
+    // Kettu's light tokens of the composer, its menus and settings.
+    // Grouped pages such as Settings: white group cards on this grey.
+    pub ARCO_DESK = #F6F6F7
+    // Kettu's `hover`: a pressed bare control of the composer (4% black).
+    pub ARCO_HOVER = #0000000A
+    // Kettu's `selected`: a pressed row of a menu or a group, and the idle send button (6% black).
+    pub ARCO_PRESS = #0000000F
+    // Kettu's hairlines: `line` around cards (10%), `lineSubtle` between rows (6%) and
+    // `lineStrong` around radio circles and badges (16%).
+    pub ARCO_HAIRLINE = #0000001A
+    pub ARCO_HAIRLINE_SOFT = #0000000F
+    pub ARCO_HAIRLINE_STRONG = #00000029
+    // Kettu's `iconInk`: the leading icon of a row and the tray's place marks.
+    pub ARCO_ICON = #x636363
+    // Kettu's `disabled`: the arrow of the idle send button.
+    pub ARCO_DISABLED = #B0B0B0
+    // Kettu's `primaryInk`: glyphs and text on ARCO_PRIMARY_SOFT.
+    pub ARCO_PRIMARY_INK = #x0A59CC
+    // Kettu's `online`: the computer is connected.
+    pub ARCO_ONLINE = #x2FB26A
+    // Kettu's `success` ink on its `successTint`: a quick round trip's tag.
+    pub ARCO_SUCCESS_INK = #x2E7550
+    pub ARCO_SUCCESS_TINT = #EAF1ED
+    // The plan limit ring: below 70%, from 70% and from 90% used.
+    pub ARCO_LIMIT_OK = #x2A78D6
+    pub ARCO_LIMIT_WARN = #E5A000
+    pub ARCO_LIMIT_BAD = #DC3F3A
+    // The context pie: below 50%, 80% and 95% full, and beyond.
+    pub ARCO_USAGE_GREEN = #x2B9A3F
+    pub ARCO_USAGE_BLUE = #x2A78D6
+    pub ARCO_USAGE_ORANGE = #D46A00
+    pub ARCO_USAGE_RED = #DC3F3A
+    // Kettu's light scrim under floating menus (12% black).
+    pub ARCO_SCRIM_MENU = #0000001F
+
+    // Kettu's type sizes, sp times 0.75 (see the top of this file).
+    // 16sp: the composer's text and the titles of settings rows.
+    pub ARCO_SIZE_BODY = 12.0
+    // 15sp: the rows of menus.
+    pub ARCO_SIZE_ROW = 11.25
+    // 14sp: the model capsule and the values of settings rows.
+    pub ARCO_SIZE_PILL = 10.5
+    // 13.5sp: group headers, the access mode and segmented controls.
+    pub ARCO_SIZE_SECTION = 10.1
+    // 13sp: subtitles, footnotes and the queue.
+    pub ARCO_SIZE_FACTS = 9.75
+    // 12.5sp: the tray footer and the captions of menus.
+    pub ARCO_SIZE_META = 9.4
+    // 11sp: list headers, counts and badges.
+    pub ARCO_SIZE_TAG = 8.25
+
+    // Kettu's corner radii. Makepad draws twice the given radius (see AGENTS.md), so each is
+    // half of Kettu's dp.
+    // 30dp: the composer tray.
+    pub ARCO_RADIUS_TRAY = 15.0
+    // 25dp: the composer's white card.
+    pub ARCO_RADIUS_FIELD = 12.5
+    // 20dp: floating menus.
+    pub ARCO_RADIUS_MENU = 10.0
+    // 15dp: the group cards of settings.
+    pub ARCO_RADIUS_GROUP = 7.5
+    // 12dp: rows of menus, attachment cards and the queue card.
+    pub ARCO_RADIUS_ROW = 6.0
+    // 10dp: the bare controls of the composer and file chips.
+    pub ARCO_RADIUS_CONTROL = 5.0
+
     // Monospace for code and tool output. Makepad's code font has Latin glyphs only, so Chinese
     // in a command's output fell back to empty boxes; this one keeps the theme's Chinese and
     // emoji fonts behind the monospace Latin.
@@ -489,6 +555,181 @@ live_design! {
             }
         }
     }
+
+    // Kettu's settings group: a white card with 15dp corners, a hairline and a soft contact
+    // shadow. The shadow stays inside the card's own rectangle, in its last 1.5 units, so one
+    // quad draws it all.
+    pub GroupCard = <View> {
+        width: Fill, height: Fit
+        flow: Down
+        padding: {bottom: 1.5}
+        show_bg: true
+        draw_bg: {
+            color: (ARCO_SURFACE)
+            uniform radius: (ARCO_RADIUS_GROUP)
+            uniform rim: (ARCO_HAIRLINE)
+            fn pixel(self) -> vec4 {
+                let size = self.rect_size;
+                let p = self.pos * size;
+                let shade = Sdf2d::viewport(p);
+                shade.box(0.5, 1.5, size.x - 1.0, size.y - 2.0, self.radius);
+                let k = clamp(1.0 - shade.shape * 0.6, 0.0, 1.0);
+                let sdf = Sdf2d::viewport(p);
+                sdf.clear(vec4(0.0, 0.0, 0.0, 0.05 * k * k));
+                sdf.box(0.5, 0.5, size.x - 1.0, size.y - 2.0, self.radius);
+                sdf.fill_keep(self.color);
+                sdf.stroke(self.rim, 0.4);
+                return sdf.result;
+            }
+        }
+    }
+
+    // A hairline between the rows of a group, starting past their 24-unit icon column.
+    pub RowDivider = <View> {
+        width: Fill, height: 1
+        margin: {left: 50}
+        show_bg: true
+        draw_bg: { color: (ARCO_HAIRLINE_SOFT) }
+    }
+
+    // A full-width hairline inside a card or menu.
+    pub Hairline = <View> {
+        width: Fill, height: 1
+        show_bg: true
+        draw_bg: { color: (ARCO_HAIRLINE_SOFT) }
+    }
+
+    // Kettu's plan limit ring: a 2.3-unit track and, clockwise from twelve o'clock, the used
+    // share in the colour of its tier, with round ends. Set `share` (0 to 1) and `tone`.
+    pub LimitRing = <View> {
+        width: 15, height: 15
+        show_bg: true
+        draw_bg: {
+            instance share: 0.0
+            instance tone: (ARCO_LIMIT_OK)
+            fn pixel(self) -> vec4 {
+                let size = self.rect_size;
+                let p = self.pos * size - size * 0.5;
+                let stroke = 2.3;
+                let radius = min(size.x, size.y) * 0.5 - stroke * 0.5;
+                let aa = 1.0 / length(vec2(length(dFdx(p)), length(dFdy(p))));
+                let ring = abs(length(p) - radius) - stroke * 0.5;
+                let track = clamp(0.5 - ring * aa, 0.0, 1.0) * 0.09;
+                // The turn of this pixel, clockwise from twelve o'clock, from 0 to 1.
+                let turn = fract(atan(p.x, -p.y) / 6.2831853 + 1.0);
+                let angle = 6.2831853 * self.share;
+                let start = vec2(0.0, -radius);
+                let end = vec2(sin(angle), -cos(angle)) * radius;
+                let caps = min(length(p - start), length(p - end)) - stroke * 0.5;
+                let band = ring + step(self.share, turn) * 1000.0;
+                let arc = clamp(0.5 - min(band, caps) * aa, 0.0, 1.0) * step(0.001, self.share);
+                return vec4(self.tone.xyz * arc, arc + track * (1.0 - arc));
+            }
+        }
+    }
+
+    // Kettu's context pie: the whole disc faint, and clockwise from twelve o'clock the used
+    // share in full. The wedge is inside both half planes of its edges up to half a turn, and
+    // inside either beyond. Set `share` (0 to 1) and `tone`.
+    pub ContextPie = <View> {
+        width: 15, height: 15
+        show_bg: true
+        draw_bg: {
+            instance share: 0.0
+            instance tone: (ARCO_USAGE_GREEN)
+            fn pixel(self) -> vec4 {
+                let size = self.rect_size;
+                let p = self.pos * size - size * 0.5;
+                let radius = min(size.x, size.y) * 0.5;
+                let aa = 1.0 / length(vec2(length(dFdx(p)), length(dFdy(p))));
+                let disc = clamp(0.5 - (length(p) - radius) * aa, 0.0, 1.0);
+                let angle = 6.2831853 * self.share;
+                let end = vec2(sin(angle), -cos(angle));
+                let after_start = p.x;
+                let before_end = p.x * end.y - p.y * end.x;
+                let narrow = max(-after_start, -before_end);
+                let wide = min(-after_start, -before_end);
+                let edge = mix(narrow, wide, step(0.5, self.share));
+                let wedge = disc * clamp(0.5 - edge * aa, 0.0, 1.0) * step(0.001, self.share);
+                wedge = max(wedge, disc * step(0.999, self.share));
+                let alpha = wedge + disc * 0.2 * (1.0 - wedge);
+                return vec4(self.tone.xyz * alpha, alpha);
+            }
+        }
+    }
+
+    // Kettu's connection signal: a filled dot, or a ring while the computer is offline.
+    pub SignalDot = <View> {
+        width: 5, height: 5
+        show_bg: true
+        draw_bg: {
+            color: (ARCO_ONLINE)
+            instance hollow: 0.0
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                let c = self.rect_size * 0.5;
+                let r = min(c.x, c.y);
+                if self.hollow > 0.5 {
+                    sdf.circle(c.x, c.y, r - 0.6);
+                    sdf.stroke(self.color, 0.6);
+                } else {
+                    sdf.circle(c.x, c.y, r);
+                    sdf.fill(self.color);
+                }
+                return sdf.result;
+            }
+        }
+    }
+}
+
+/// Kettu's colours that the code sets at run time, the same values as the tokens above.
+pub const ARCO_PRIMARY_INK: u32 = 0x0A59CC;
+pub const ARCO_PRIMARY_SOFT: u32 = 0xE8F0FC;
+pub const ARCO_DANGER: u32 = 0xDC3F3A;
+pub const ARCO_DANGER_SOFT: u32 = 0xFAF3F2;
+pub const ARCO_WARNING: u32 = 0x936600;
+pub const ARCO_WARNING_BG: u32 = 0xF9F4E6;
+pub const ARCO_TEXT: u32 = 0x1F1F1F;
+pub const ARCO_TEXT2: u32 = 0x5C5C5C;
+pub const ARCO_MUTED: u32 = 0x6E6E6E;
+pub const ARCO_ONLINE: u32 = 0x2FB26A;
+pub const ARCO_SUCCESS_INK: u32 = 0x2E7550;
+pub const ARCO_SUCCESS_TINT: u32 = 0xEAF1ED;
+pub const ARCO_SUBTLE: u32 = 0xF4F4F5;
+pub const ARCO_INK: u32 = 0x1B1C1F;
+pub const ARCO_DISABLED: u32 = 0xB0B0B0;
+pub const ARCO_DESK: u32 = 0xF6F6F7;
+pub const ARCO_BG: u32 = 0xFFFFFF;
+
+/// An opaque colour from its hex code.
+pub fn rgb(hex: u32) -> Vec4 {
+    rgba(hex, 1.0)
+}
+
+/// A colour from its hex code and an alpha.
+pub fn rgba(hex: u32, alpha: f32) -> Vec4 {
+    let channel = |shift: u32| ((hex >> shift) & 0xFF) as f32 / 255.0;
+    vec4(channel(16), channel(8), channel(0), alpha)
+}
+
+/// The tier colour of a plan limit's used share, like Kettu's ring: below 70%, from 70% and
+/// from 90% used.
+pub fn limit_tone(percent: u32) -> Vec4 {
+    rgb(match percent {
+        0..70 => 0x2A78D6,
+        70..90 => 0xE5A000,
+        _ => 0xDC3F3A,
+    })
+}
+
+/// The tier colour of a context share, like Kettu's pie: below 50%, 80% and 95%, and beyond.
+pub fn context_tone(percent: u32) -> Vec4 {
+    rgb(match percent {
+        0..50 => 0x2B9A3F,
+        50..80 => 0x2A78D6,
+        80..95 => 0xD46A00,
+        _ => 0xDC3F3A,
+    })
 }
 
 /// Dims or restores a button drawn with `instance enabled`.

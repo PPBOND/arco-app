@@ -17,6 +17,7 @@ use crate::{
     screens::sheet::SheetRow,
     state::{AppAction, AppState, Confirm, Picker, Screen},
     style,
+    workbench::WorkAction,
 };
 
 live_design! {
@@ -443,6 +444,15 @@ fn menu_rows(session: &Session) -> (String, Vec<SheetRow>) {
             chat(ChatAction::OpenSide),
         ));
     }
+    // Like Kettu's "Context & session info", after find and side questions.
+    rows.push(choice(
+        tr!("用量", "Usage"),
+        tr!(
+            "Token、上下文占用、输出速度和额度。",
+            "Tokens, context, output speed and rate limits."
+        ),
+        AppAction::Work(WorkAction::OpenThreadUsage),
+    ));
     if session.can_fork_whole() {
         rows.push(choice(
             tr!("分叉会话", "Fork the conversation"),
@@ -1582,11 +1592,18 @@ mod tests {
         session.thread.as_mut().unwrap().summary = Some(summary);
         let (title, rows) = menu_rows(&session);
         assert_eq!(title, "Title");
-        // Find is always there; the agent is unknown, so no side question or fork.
+        // Find and the usage are always there; the agent is unknown, so no side question or fork.
         assert!(matches!(
             &rows[0],
             SheetRow::Choice {
                 action: AppAction::Chat(ChatAction::OpenFind),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[1],
+            SheetRow::Choice {
+                action: AppAction::Work(WorkAction::OpenThreadUsage),
                 ..
             }
         ));
@@ -1595,7 +1612,7 @@ mod tests {
         assert!(rows.iter().any(|row| matches!(row,
             SheetRow::Link { value, action: AppAction::Chat(ChatAction::Children), .. } if value == "2")));
         // Then the list's management of the conversation; a sub-conversation is not pinned.
-        let work: Vec<&WorkAction> = rows[3..]
+        let work: Vec<&WorkAction> = rows[4..]
             .iter()
             .map(|row| match row {
                 SheetRow::Choice {

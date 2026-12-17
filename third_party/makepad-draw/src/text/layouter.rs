@@ -333,6 +333,43 @@ impl LayoutContext {
     }
 }
 
+/// Arco Mobile: the lengths of the segments a line may break between. Word bounds split every
+/// CJK character and every punctuation mark apart, so on their own they let a line start with
+/// "，" or end with "（". A segment that starts with closing punctuation joins the one before
+/// it, and the segment after opening punctuation joins that one, as CJK line breaking requires.
+fn word_lens(text: &str) -> Vec<usize> {
+    let mut lens: Vec<usize> = Vec::new();
+    let mut glue_next = false;
+    for segment in text.split_word_bounds() {
+        let glue = glue_next || segment.chars().next().is_some_and(no_break_before);
+        match lens.last_mut() {
+            Some(last) if glue => *last += segment.len(),
+            _ => lens.push(segment.len()),
+        }
+        glue_next = segment.chars().next_back().is_some_and(no_break_after);
+    }
+    lens
+}
+
+/// Punctuation that closes or ends something: a line never starts with it.
+fn no_break_before(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '」' | '』' | '】' | '》' | '〉'
+            | '〕' | '］' | '｝' | '〗' | '〙' | '〛' | '”' | '’' | '…' | '‥' | '・' | '·'
+            | '％' | '．' | ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '%'
+    )
+}
+
+/// Punctuation that opens something: a line never ends with it.
+fn no_break_after(ch: char) -> bool {
+    matches!(
+        ch,
+        '（' | '「' | '『' | '【' | '《' | '〈' | '〔' | '［' | '｛' | '〖' | '〘' | '〚' | '“'
+            | '‘' | '(' | '[' | '{'
+    )
+}
+
 #[derive(Debug)]
 struct Fitter {
     text: Substr,
@@ -350,10 +387,7 @@ impl Fitter {
         segment_kind: SegmentKind,
     ) -> Self {
         let lens: Vec<_> = match segment_kind {
-            SegmentKind::Word => text
-                .split_word_bounds()
-                .map(|segment| segment.len())
-                .collect(),
+            SegmentKind::Word => word_lens(&text),
             SegmentKind::Grapheme => text.graphemes(true).map(|segment| segment.len()).collect(),
         };
         let widths_in_lpxs: Vec<_> = lens
@@ -902,5 +936,36 @@ impl LaidoutGlyph {
 
     pub fn rasterize(&self, dpx_per_em: f32) -> Option<RasterizedGlyph> {
         self.font.rasterize_glyph(self.id, dpx_per_em)
+    }
+}
+
+#[cfg(test)]
+mod arco_tests {
+    use super::word_lens;
+
+    fn segments(text: &str) -> Vec<&str> {
+        let mut start = 0;
+        word_lens(text)
+            .into_iter()
+            .map(|len| {
+                let segment = &text[start..start + len];
+                start += len;
+                segment
+            })
+            .collect()
+    }
+
+    #[test]
+    fn closing_punctuation_never_starts_a_segment_and_opening_never_ends_one() {
+        let parts = segments("准备发到 nas4 做对比，还没（开始）跑。“好”");
+        assert!(parts.contains(&"比，"), "{parts:?}");
+        assert!(parts.contains(&"（开"), "{parts:?}");
+        assert!(parts.contains(&"始）"), "{parts:?}");
+        assert!(parts.contains(&"跑。"), "{parts:?}");
+        for part in &parts {
+            assert!(!part.starts_with(['，', '）', '。', '”']), "{parts:?}");
+            assert!(!part.ends_with(['（', '“']), "{parts:?}");
+        }
+        assert_eq!(parts.concat(), "准备发到 nas4 做对比，还没（开始）跑。“好”");
     }
 }

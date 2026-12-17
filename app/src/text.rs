@@ -99,7 +99,10 @@ pub fn plain_parts(text: &str) -> Vec<String> {
     for piece in line_pieces(&lines, "\n") {
         packer.add(piece);
     }
-    packer.finish()
+    // A part of blank lines alone would draw as an empty block.
+    let mut parts = packer.finish();
+    parts.retain(|part| !part.trim().is_empty());
+    parts
 }
 
 /// About how many columns of [`one_line`] fit in `width` layout units of text at `font_pt`
@@ -354,18 +357,33 @@ fn line_pieces_with_limit(lines: &[&str], joint: &str, limit: usize) -> Vec<Stri
 /// sentence only when a piece is full.
 fn sentences(line: &str, limit: usize) -> Vec<String> {
     const ENDS: &[char] = &['。', '！', '？', '；', '…', '.', '!', '?', ';'];
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     let mut piece = String::new();
     let mut weight = 0;
+    // The weight of the piece pushed last.
+    let mut last_weight = 0;
     for ch in line.chars() {
         let width = char_cost(ch);
+        // A space right after a cut stays with the piece before it, where the end of a line
+        // hides it, instead of indenting the next piece.
+        if piece.is_empty()
+            && ch == ' '
+            && last_weight + width <= limit
+            && let Some(last) = out.last_mut()
+        {
+            last.push(ch);
+            last_weight += width;
+            continue;
+        }
         if weight + width > limit {
+            last_weight = weight;
             out.push(std::mem::take(&mut piece));
             weight = 0;
         }
         piece.push(ch);
         weight += width;
         if ENDS.contains(&ch) && weight * 4 >= limit * 3 {
+            last_weight = weight;
             out.push(std::mem::take(&mut piece));
             weight = 0;
         }

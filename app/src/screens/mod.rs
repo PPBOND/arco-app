@@ -21,6 +21,8 @@ pub mod git;
 pub mod menu;
 pub mod search;
 pub mod settings;
+// Every agent's limits and the open conversation's usage.
+pub mod usage;
 
 pub fn live_design(cx: &mut Cx) {
     sheet::live_design(cx);
@@ -42,6 +44,7 @@ pub fn live_design(cx: &mut Cx) {
     settings::live_design(cx);
     git::live_design(cx);
     folders::live_design(cx);
+    usage::live_design(cx);
 }
 
 /// Rows of `list` the user tapped (not dragged) in this batch of actions.

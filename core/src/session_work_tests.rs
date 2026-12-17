@@ -948,6 +948,8 @@ fn a_worktree_outside_the_projects_is_refused_before_it_replaces_the_form() {
     let mut session = ready();
     session.projects = vec![project("/repo", false)];
     session.begin_new_thread("/repo");
+    // The form's own requests, the folder's Git state among them.
+    sent(&mut session);
     let key = new_thread_key("/repo");
     session.set_draft_text(&key, "keep me");
     session.open_folders("/repo");

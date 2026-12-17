@@ -4,7 +4,11 @@
 
 use std::path::Path;
 
-use arco_mobile_core::{i18n, session::Refusal, tr, trf};
+use arco_mobile_core::{
+    i18n,
+    session::{Refusal, Session},
+    tr, trf,
+};
 
 use crate::{
     platform,
@@ -69,6 +73,12 @@ pub enum WorkAction {
     OpenFolders(String),
     BrowseFolder(String),
     PickFolder(String),
+    /// Every agent's sign-in and rate limits.
+    OpenUsage,
+    /// The tokens, context, output speed and limits of the open conversation.
+    OpenThreadUsage,
+    /// Detects the agents again, which reads their limits anew (`agents.refresh`).
+    RefreshUsage,
 }
 
 /// A question about one of these actions, asked before it runs.
@@ -343,6 +353,19 @@ pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path
                 state.go_back();
             }
         }
+        WorkAction::OpenUsage => state.show(Screen::Usage),
+        WorkAction::OpenThreadUsage => {
+            if state
+                .session()
+                .is_some_and(|session| session.thread.is_some())
+            {
+                state.show(Screen::ThreadUsage);
+            }
+        }
+        WorkAction::RefreshUsage => {
+            let result = state.session_mut().map(Session::refresh_agents);
+            report(state, result);
+        }
     }
 }
 
@@ -467,6 +490,19 @@ pub fn titles(state: &AppState, screen: Screen) -> (String, String) {
             tr!("选择工作文件夹", "Choose the folder").to_owned(),
             project(session.and_then(|s| s.workbench.folders.shown_path())),
         ),
+        Screen::Usage => (tr!("用量", "Usage").to_owned(), host),
+        Screen::ThreadUsage => {
+            let title = session
+                .and_then(|s| s.thread.as_ref())
+                .and_then(|thread| thread.summary.as_ref())
+                .map(|summary| summary.title.trim())
+                .filter(|title| !title.is_empty())
+                .unwrap_or(tr!("会话", "Conversation"));
+            (
+                tr!("会话用量", "Conversation usage").to_owned(),
+                title.to_owned(),
+            )
+        }
         _ => (String::new(), String::new()),
     }
 }

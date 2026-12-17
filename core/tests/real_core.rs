@@ -412,6 +412,8 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
         session.link() == &Link::Ready && !session.projects.is_empty() && session.list.loaded
     });
     assert!(phone.session.info().unwrap().remote_client);
+    // The hello's own round trip is the first latency, with no request of its own.
+    assert!(phone.session.latency_ms().is_some());
     let workspace = phone
         .session
         .visible_projects()
@@ -709,6 +711,7 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
             },
             delivery: Delivery::Unconfirmed,
         }),
+        returning: Vec::new(),
     };
     restarted.session.import_drafts(BTreeMap::from([
         (started.clone(), attempt(&receipt)),
@@ -1008,6 +1011,34 @@ fn a_paired_phone_searches_manages_and_reads_git_history() {
         .path
         .clone();
     let thread = finished_conversation(&mut phone, &workspace, "Parser cleanup from the phone");
+
+    // Usage: the conversation brings the tokens of its last turn, and the host detects its
+    // agents again on request, with their rate limits.
+    phone.session.open_thread(&thread);
+    phone.until("the conversation's usage", |session| {
+        session.thread.as_ref().is_some_and(|open| !open.loading)
+    });
+    let usage = &phone.session.thread.as_ref().unwrap().usage;
+    let last = usage.last_turn.as_ref().expect("the last turn's tokens");
+    assert_eq!((last.input, last.output), (Some(12), Some(7)));
+    phone.session.close_thread();
+    phone.session.refresh_agents().unwrap();
+    phone.until("the refreshed agents", |session| {
+        !session.refreshing_agents()
+    });
+    assert_eq!(phone.sent_params("agents.refresh"), [json!({})]);
+    let fake = phone
+        .session
+        .agents
+        .iter()
+        .find(|agent| agent.id == "fake")
+        .expect("the fake agent after the refresh");
+    let labels: Vec<_> = fake
+        .rate_limits
+        .iter()
+        .map(|limit| limit.label.as_str())
+        .collect();
+    assert_eq!(labels, ["five_hour", "weekly"]);
 
     // Search finds it by a word of its first message, as the user types.
     phone.session.search_threads("Parser", None);
@@ -1313,6 +1344,8 @@ fn a_paired_phone_searches_manages_and_reads_git_history() {
         ("projects.add", json!({"path": workspace})),
         ("projects.remove", json!({"path": workspace})),
         ("workspace.createWorktree", json!({"cwd": workspace})),
+        // The conversation ledger (budgets and metered spend) stays on the computer.
+        ("conversations.usage", json!({"threadId": thread})),
     ] {
         let refused = probe.call(method, params).unwrap_err();
         assert_eq!(refused["code"], "unauthorized", "{method}");

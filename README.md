@@ -51,7 +51,7 @@ flowchart LR
 | --- | --- |
 | `core/src/pairing.rs` | Direct pairing links, origin checks, code and device-name rules, pair responses |
 | `core/src/relay.rs` | Relay invitations, the stored device key and route, relay pairing |
-| `core/src/net.rs` | Routes (relay or direct), TLS (rustls + ring + Mozilla roots), `/api/auth/*`, the connection thread, heartbeats and backoff |
+| `core/src/net.rs` | Routes (relay or direct), TLS (rustls + ring + Mozilla roots), `/api/auth/*`, the connection thread, heartbeats with their round trips, and backoff |
 | `core/src/i18n.rs` | The interface language and the `tr!` / `trf!` translations |
 | `core/src/rpc.rs` | Frames, typed replies, tolerant decoding of unknown timeline items |
 | `core/src/session.rs` | Lists, running and waiting conversations, the open thread, drafts and delivery receipts, send modes, the queue, approvals, options, workspace previews |
@@ -59,13 +59,13 @@ flowchart LR
 | `core/src/options.rs` | Which option is the model, the reasoning effort and the access mode; effort levels as segments |
 | `core/src/media.rs` | Inline images of messages, tool results and Markdown `data:` links |
 | `core/src/timeline.rs` | Ordered items, `seq` checks, streaming deltas in place, older pages |
-| `core/src/drafts.rs` | Drafts and send receipts on disk, written before a submit leaves |
+| `core/src/drafts.rs` | Drafts, send receipts and messages on their way back on disk, written before a submit, an edit or a take-back leaves |
 | `core/src/hosts.rs` | Paired hosts on disk and the secret-store interface |
 | `core/src/workbench.rs` | Search hits, the archived list, folders, Git history and this phone's pairing as the host lists it; their replies |
 | `core/src/session_work.rs` | The session's requests for search, conversation and project changes, folders, Git history and the device view |
 | `core/tests/real_core.rs` | End-to-end checks against a real Arco core |
 | `app/src/app.rs` | Shell, navigation, pairing, connection lifecycle, persistence |
-| `app/src/screens/` | Hosts, pairing, projects, threads, chat with its menus and panels (`chat_actions.rs`), new conversation, files and preview, the option sheets, the picture viewer, search, archived conversations, settings, Git history, the folder picker, the long-press menus |
+| `app/src/screens/` | Hosts, pairing, projects, threads, chat with its menus and panels (`chat_actions.rs`), new conversation, files and preview, the option sheets, the picture viewer, search, archived conversations, settings, Git history, the folder picker, the long-press menus, usage (`usage.rs`) |
 | `app/src/workbench.rs` | What the search, management, Git and settings screens ask for, and the saved interface language |
 | `app/src/kit/` | Chat widgets adapted from Moly Kit (Apache-2.0, see [NOTICE](NOTICE)) |
 | `app/src/render.rs` | Timeline grouping, step and work summaries, Markdown reshaped for the Markdown view |
@@ -73,7 +73,7 @@ flowchart LR
 | `app/src/secrets.rs` | Credential storage per platform |
 | `app/src/platform.rs` | Image picker, camera permission, Back, preferred language, iOS safe area and lifecycle bridges |
 | `app/src/scan.rs` | Finding the relay invitation or pairing link in camera frames |
-| `app/src/style.rs` | Colors, type and shared controls in the light style of Kettu's phone app |
+| `app/src/style.rs` | Colors, type sizes, corner radii and shared controls (group cards, the limit ring, the context pie) in the light style of Kettu's phone app |
 | `app/examples/dev_seed.rs` | Pairs a desktop development build with a local core |
 | `notices.py` | Writes THIRD_PARTY_NOTICES.txt for a build target from `cargo metadata` |
 | `fonts.py` | Replaces Makepad's Chinese and emoji fonts in a phone package with subsets |
@@ -134,14 +134,18 @@ flowchart LR
   that take input mid-turn (`midTurnInput`), or queues it (`mode: queue`) for the others, with a
   separate Stop beside it; holding the button offers both. The host still decides: a turn that
   cannot take input, for example while it waits for an approval, queues the message. Only the
-  first submit names a mode; a `recoverOnly` check never does.
+  first submit names a mode; a `recoverOnly` check never does. As in Kettu, the round button's
+  face says which: an arrow, a bolt or the queue mark on blue, a white square on black, three dots
+  while a message is on its way, and grey with nothing to send.
 - **Stop and the queue.** Stop stays available while the user types. Messages waiting for the
   current turn can be sent into it now (`threads.steerQueued`), taken back one by one
   (`threads.cancelQueued`) or moved back into the composer for editing (`threads.editQueued`);
   the host decides who may, and a refused steer keeps the message queued. Stopping with messages
   queued asks first, since ordinary conversations clear the queue
   on Stop. A new turn or a changed queue invalidates the previous confirmation. A successful
-  queue operation stays locked until the updated queue arrives.
+  queue operation stays locked until the updated queue arrives. Like Kettu's, the queue strip
+  above the composer shows the first waiting message and the count, and unfolds to every message
+  with its actions.
 - **Conversation operations.** A long press on a line opens what it offers, like Kettu's message
   menu: copy; fork from here (`threads.fork` at the turn, once the turn ended), which opens the new
   conversation; edit from here (`threads.rollback`), which asks first and takes the message and every
@@ -159,16 +163,32 @@ flowchart LR
   whole conversation, the parent conversation and the sub-conversations (`threads.list` with
   `parentId`, a page at a time). Typing `@` in the composer offers the agent's own entries
   (`agents.mentions`) and project files (`fs.find`, one search at a time); a file goes along as a
-  `file` block. A failed turn is acknowledged (`threads.acknowledgeFailure`) once the chat screen
+  `file` block. The "+" menu also lists the agent's slash commands (`commands`); picking one puts
+  `/name` at the start of the draft, in place of a command already typed there, and sends nothing.
+  A failed turn is acknowledged (`threads.acknowledgeFailure`) once the chat screen
   shows it in the foreground, not while another screen or a picture covers the conversation.
   Disconnecting settles edits still waiting for an answer as unknown: their text goes back into
-  the draft, and nothing is resent.
+  the draft, and nothing is resent. Like a receipt, the message an edit or a take-back returns is
+  saved to storage before the request leaves (`returning` in the drafts file); if that write fails
+  the request is not sent and the message stays where it is. After a restart that lost the answer,
+  the saved message goes back into its draft once, with a note to check the conversation.
 - **Model, effort and other options.** The composer shows the model with its reasoning effort,
-  and the access mode, found by the category the agent reports (`model`, `thought_level`, `mode`).
-  The model sheet lists the first four models (the chosen one always among them) with "More
-  models", the effort levels as one row of segments with the agent's default first, and every
-  other option as a row that opens its values. Changing the effort keeps the sheet open. Labels are
-  the agent's own; an ID-like level (`low`) only gains a capital.
+  and the access mode, found by the category the agent reports (`model`, `thought_level`, `mode`),
+  on one row with "+" and the send button; on a narrow row the access mode's label gives way
+  first, down to its shield. The model sheet lists the first four models (the chosen one always
+  among them) with "More models", the effort levels as one row of segments with the agent's
+  default first, other short options (up to four choices, none relaxing safeguards) as segments
+  too, and every other option as a row that opens its values; a last line says what the chosen
+  model is, that a change during a turn may apply from the next one, or that the computer is
+  offline. An option's values list the choices that relax safeguards last, in red. Changing the
+  effort keeps the sheet open. Labels are the agent's own; an ID-like level (`low`) only gains a
+  capital. The agents of a new conversation say when their tightest plan limit is at 90% or
+  used up.
+- **Composer tray.** Under the composer, like Kettu's, the tray shows the computer with its
+  connection and, through a relay, the round trip to it (how long `app.hello` and then each
+  `app.ping` heartbeat took to be answered; no request is added for it), the project, the agent's tightest plan limit (`rateLimits`, as a ring) and how full
+  the context is (`usage`, as a pie); while the computer is not reachable it says so instead. The
+  row folds away while the soft keyboard is up.
 - **Approvals and options.** Only a request still pending in the open thread can be answered, and
   only with its own option or question IDs. Each button carries the request and option it showed
   when drawn, and answers wait while the thread reloads. A choice the agent marks as relaxing
@@ -218,6 +238,15 @@ flowchart LR
   pins, hides or shows it again (`projects.update`), archives its idle conversations
   (`projects.archiveThreads`, after a confirmation) and opens its files, Git history and archived
   conversations. Hidden projects are listed in Settings to show them again.
+- **New conversation page.** Laid out like Kettu's start page: a line of the day, the newest
+  conversations to continue (a tap opens one), the project card with its folder and, in a
+  repository, its branch and number of uncommitted files (`workspace.gitStatus`, asked for when
+  the form opens), and the agents as tiles with their plan, the chosen one outlined in blue. The
+  tiles keep the list's order, so a tap never moves one: the first four installed agents, the
+  last of them giving way to a chosen agent from further down; one agent alone spans the row,
+  and past four "All" opens the full list. Names, paths and branches are shortened to the
+  phone's width. Workflows and artifacts are Kettu's own and stay out. The composer below
+  starts the conversation.
 - **Folders for a new conversation.** The new-conversation form opens a folder picker
   (`fs.list`) at its project: subfolders, the repository's worktrees (`workspace.worktrees`) and
   the other projects. A paired phone stays inside known projects; the draft belongs to the folder.
@@ -230,10 +259,25 @@ flowchart LR
   file's changes in it (`workspace.gitCommitDiff`). A text file's preview shows which commit
   last changed each of its first 2000 lines (`workspace.gitBlame`). Long lines are cut into
   parts, as in messages.
-- **Settings.** The interface language (system, Chinese or English) applies at once and is kept
-  in `prefs.json` in the data directory. The phone's own pairing comes from `remote.status`; a
-  paired device sees and revokes only itself. The page also lists archived conversations,
-  hidden projects and the versions in use.
+- **Settings.** Grouped like Kettu's settings: the computer with its connection, its round trip
+  (as Kettu's tag, green below 80 ms) and Arco version, and adding another; what the computer keeps for this phone (its usage, archived
+  conversations, hidden projects to show again); this phone's pairing and revoking it; the interface language;
+  how the phone reaches the computer (relay or direct, with the address); and the versions in
+  use. The interface language (system, Chinese or English) applies at once and is kept in
+  `prefs.json` in the data directory. The phone's own pairing comes from `remote.status`; a
+  paired device sees and revokes only itself. The computer's own settings stay on the computer:
+  `settings.update` and `remote.set` are refused to a paired device.
+- **Usage.** Laid out like Kettu's usage page: a greeting with the fullest window, then a card
+  per installed agent with its plan, its sign-in and each rate limit window (the share used as a
+  bar, amber from 70 % and red from 90 %, when it resets in relative and local time, and the
+  agent's note), when the readings were taken and where they came from: the agent itself, a
+  gateway that shows only the local account, or the core's external feed. The data is
+  `agents.list`, kept current by the host's agent events; Refresh at the top right asks for
+  `agents.refresh`, the desktop's "Detect again". Offline, the page says so and keeps what was
+  read before. The conversation menu's "Usage" shows the open conversation's context, its
+  tokens in total and in the last turn, its output speed, and its agent's limits, the live copy
+  in the conversation while the agent's own reading is in use. The page is
+  `WorkAction::OpenUsage`; the conversation's is `WorkAction::OpenThreadUsage`.
 
 ## Pinned upstream
 
@@ -277,8 +321,10 @@ for a paired device, and revocation. A second test searches, renames, pins, arch
 deletes a conversation, renames, pins, hides and shows a project and archives its idle conversations,
 browses folders and worktrees (and is refused above a project's root, and in a worktree beside the
 repository until the computer adds it as a project), reads the Git history, a
-commit, its diff and blame, shows this phone's pairing, and checks that adding and removing
-projects and creating worktrees are refused to a paired device. A third test covers the
+commit, its diff and blame, shows this phone's pairing, reads a conversation's last turn tokens
+and detects the agents again with their rate limits, and checks that adding and removing
+projects, creating worktrees and the conversation ledger (`conversations.usage`) are refused to a
+paired device. A third test covers the
 conversation operations: a side question, find, `@` suggestions, taking a queued message back into
 the composer, sub-conversations, acknowledging a failure, the host refusing a history edit while
 the agent's background work runs, and the phone refusing what the agent does not offer.
@@ -324,9 +370,12 @@ Rust executable, application bundle resources, license notices and outstanding r
   the full fonts.
 - Revoking this phone from the phone while a relay pairing still waits for the computer; remove it
   on the computer instead.
-- Usage views, and side chats (`threads.sideChat` serves only the desktop's own connection; side
-  questions work). Back from a fork or a sub-conversation returns to the list, not to the
-  conversation it came from.
+- Side chats (`threads.sideChat` serves only the desktop's own connection; side questions
+  work). Back from a fork or a sub-conversation returns to the list, not to the conversation it
+  came from.
+- Spend over time and a conversation's budgets: the host answers `conversations.usage`, its
+  ledger of metered and estimated spend, only on the desktop, and the protocol carries no usage
+  history. Kettu's "used / left" switch would need a new saved preference.
 - Adding or removing projects, creating worktrees and committing: the host refuses
   `projects.add`, `projects.remove` and `workspace.createWorktree` to a paired device, and the
   protocol has no method that commits (`workspace.gitCommit` reads one commit).

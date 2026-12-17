@@ -48,10 +48,28 @@ live_design! {
 
     UserBubble = <View> {
         width: Fit, height: Fit
-        bubble = <RoundedYView> {
+        bubble = <View> {
             width: Fit, height: Fit,
             padding: {left: 14, right: 14, top: 10, bottom: 10}
-            draw_bg: { color: (ARCO_SUBTLE), border_radius: vec2(10.0, 10.0) }
+            show_bg: true
+            draw_bg: {
+                color: (ARCO_SUBTLE)
+                uniform radius: 10.0
+                // 1.0 where this part of a long message meets the part above or below.
+                instance joined_top: 0.0
+                instance joined_bottom: 0.0
+                fn pixel(self) -> vec4 {
+                    // A joined edge reaches past the quad by more than the corner: its rounding
+                    // and antialiasing fall outside, so the parts meet with no seam.
+                    let reach = 3.0 * self.radius;
+                    let top = -reach * self.joined_top;
+                    let bottom = self.rect_size.y + reach * self.joined_bottom;
+                    let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                    sdf.box(0.0, top, self.rect_size.x, bottom - top, self.radius);
+                    sdf.fill(self.color);
+                    return sdf.result;
+                }
+            }
             markdown = <Label> {
                 width: Fit
                 padding: 0

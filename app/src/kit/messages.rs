@@ -1396,6 +1396,19 @@ fn rasterize_ahead(cx: &mut Cx2d, draw: &DrawText, text: &str, dpi: f32) {
     }
 }
 
+/// The space between two lines of the bubble text: what a line break adds to two lines' height.
+fn line_gap(measure: &DrawText, cx: &mut Cx2d) -> f64 {
+    let height = |cx: &mut Cx2d, text: &str| {
+        measure
+            .layout(cx, 0.0, 0.0, None, false, Align::default(), text)
+            .size_in_lpxs
+            .height
+    };
+    let one = height(cx, "国");
+    let two = height(cx, "国\n国");
+    f64::from((two - 2.0 * one).max(0.0))
+}
+
 /// One part of the user's text in the bubble: square where it meets the parts before and after.
 fn fill_user_part(
     measure: &DrawText,
@@ -1411,20 +1424,23 @@ fn fill_user_part(
     crate::style::set_label(cx, &label, text);
     let first = part == 0;
     let last = part + 1 >= count;
-    let top: f32 = if first { 10.0 } else { 0.0 };
-    let bottom: f32 = if last { 10.0 } else { 0.0 };
-    // A zero radius in Makepad's box_y gives zero coverage throughout that
-    // half of the bubble. Keep the joins square to within one layout pixel.
-    let radius = vec2(top.max(0.5), bottom.max(0.5));
-    let (top, bottom) = (f64::from(top), f64::from(bottom));
+    // The parts of a long message read as one bubble: no space between their rows, square and
+    // seamless where they meet (the bubble shader's joined edges), round at the two ends.
+    // Where two parts meet, the line break between them leaves the gap a break inside one
+    // part leaves.
+    let top = if first { 10.0 } else { line_gap(measure, cx) };
+    let bottom = if last { 10.0 } else { 0.0 };
+    let (joined_top, joined_bottom) = (f32::from(!first), f32::from(!last));
     let bubble = row.view(ids!(bubble));
     bubble.apply_over(
         cx,
         live! {
             padding: { top: (top), bottom: (bottom) }
-            draw_bg: { border_radius: (radius) }
+            draw_bg: { joined_top: (joined_top), joined_bottom: (joined_bottom) }
         },
     );
+    let (row_top, row_bottom) = (if first { 12.0 } else { 0.0 }, if last { 6.0 } else { 0.0 });
+    row.apply_over(cx, live! { padding: { top: (row_top), bottom: (row_bottom) } });
     // Fit around a Fill child has no intrinsic width. Makepad measures that
     // combination at zero and wraps each character onto its own invisible line.
     let available = cx.turtle().inner_rect().size.x;
@@ -1544,10 +1560,12 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
     let (parts, files) = match &item.kind {
         ItemKind::UserMessage { content } => {
             let (body, files) = render::user_content(content);
+            // Blank lines at the ends would show as empty space inside the bubble.
+            let body = body.trim_start_matches(['\n', '\r']).trim_end();
             let parts = if body.is_empty() {
                 Vec::new()
             } else {
-                text::plain_parts(&body)
+                text::plain_parts(body)
             };
             (parts, text::one_line(&files, 96))
         }

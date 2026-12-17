@@ -1713,3 +1713,115 @@ fn settling_before_a_disconnect_puts_unanswered_edits_back_into_the_drafts() {
     assert!(session.export_drafts().contains_key(THREAD));
     assert_eq!(notices(&mut session)[0].0, NoticeKind::Info);
 }
+
+/// The request that takes a message out of the conversation waits until the message is saved
+/// on its way back; when that save fails it is never sent and the message stays where it was.
+#[test]
+fn a_message_is_saved_on_its_way_back_before_the_host_takes_it_out() {
+    let mut session = viewing(history());
+    session.set_draft_text(THREAD, "typed");
+    edit_now(&mut session, "u2").unwrap();
+    assert!(session.has_new_takebacks());
+    assert!(!session.has_new_submits());
+    // The drafts to save hold the message beside what was typed.
+    let saved = session.export_drafts();
+    let draft = &saved[THREAD];
+    assert_eq!(draft.text, "typed");
+    assert_eq!(draft.returning.len(), 1);
+    assert_eq!(draft.returning[0].text, "Second");
+    // The save failed: nothing leaves, nothing waits, and the message stays in the conversation.
+    assert_eq!(session.withdraw_new_takebacks("the disk is full"), 1);
+    assert!(!session.has_new_takebacks());
+    assert!(sent(&mut session).is_empty());
+    let draft = session.draft(THREAD).unwrap();
+    assert_eq!(draft.text, "typed");
+    assert!(draft.returning.is_empty());
+    assert!(!ops(&session).restoring());
+    let (kind, text) = notices(&mut session).pop().unwrap();
+    assert_eq!(kind, NoticeKind::Error);
+    assert!(text.contains("the disk is full"), "{text}");
+    // Saved this time, it leaves, and its answer brings the message back once.
+    edit_now(&mut session, "u2").unwrap();
+    let (id, _) = request(&sent(&mut session), "threads.rollback");
+    assert!(!session.has_new_takebacks(), "it left the outbox");
+    reply(&mut session, id, Ok(Reply::Empty));
+    let draft = session.draft(THREAD).unwrap();
+    assert_eq!(draft.text, "Second\n\ntyped");
+    assert!(draft.returning.is_empty());
+
+    // The same for a queued message taken back, whose queue row unlocks at once.
+    let mut session = viewing(history());
+    with_queue(&mut session, vec![queued("q1", with_images("Queued", 1))]);
+    session.edit_queued("q1").unwrap();
+    assert!(session.has_new_takebacks());
+    assert_eq!(session.returning_images(THREAD), 1);
+    assert_eq!(session.withdraw_new_takebacks("no room"), 1);
+    assert!(sent(&mut session).is_empty());
+    assert!(!session.thread.as_ref().unwrap().is_queue_busy("q1"));
+    assert_eq!(session.returning_images(THREAD), 0);
+    assert!(session.export_drafts().is_empty());
+    // A refusal from the host keeps the message out of the draft too.
+    session.edit_queued("q1").unwrap();
+    let (id, _) = request(&sent(&mut session), "threads.editQueued");
+    reply(&mut session, id, Err(rpc_error(ErrorCode::NotFound)));
+    assert!(session.export_drafts().is_empty());
+}
+
+/// The host took the message out, then the answer and the app were both lost: the drafts saved
+/// before the request left put it back after the restart, once, and nothing is sent again.
+#[test]
+fn a_message_on_its_way_back_returns_after_a_restart_that_lost_its_answer() {
+    let restart = |saved| {
+        let mut again = Session::new("device-1");
+        again.on_net(NetEvent::Ready {
+            info: info(),
+            device_id: None,
+        });
+        again.import_drafts(saved);
+        again
+    };
+    let mut session = viewing(history());
+    session.set_draft_text(THREAD, "typed");
+    edit_now(&mut session, "u2").unwrap();
+    let saved = session.export_drafts();
+    request(&sent(&mut session), "threads.rollback");
+    let check = |session: &mut Session| {
+        notices(session)
+            .into_iter()
+            .filter(|(kind, text)| *kind == NoticeKind::Info && text.contains("查看会话"))
+            .count()
+    };
+    let mut again = restart(saved);
+    let draft = again.draft(THREAD).unwrap();
+    assert_eq!(draft.text, "Second\n\ntyped");
+    assert!(draft.returning.is_empty());
+    assert_eq!(check(&mut again), 1);
+    let methods_now = methods(&sent(&mut again))
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert!(
+        !methods_now.iter().any(|method| [
+            "threads.send",
+            "threads.rollback",
+            "threads.editQueued"
+        ]
+        .contains(&method.as_str())),
+        "{methods_now:?}"
+    );
+    // Saved again, the message is part of the draft and comes back no second time.
+    let mut third = restart(again.export_drafts());
+    assert_eq!(third.draft(THREAD).unwrap().text, "Second\n\ntyped");
+    assert_eq!(check(&mut third), 0);
+
+    // A queued message comes back with its picture.
+    let mut session = viewing(history());
+    with_queue(&mut session, vec![queued("q1", with_images("Queued", 1))]);
+    session.edit_queued("q1").unwrap();
+    let saved = session.export_drafts();
+    assert_eq!(saved[THREAD].returning[0].images.len(), 1);
+    let mut again = restart(saved);
+    let draft = again.draft(THREAD).unwrap();
+    assert_eq!((draft.text.as_str(), draft.images.len()), ("Queued", 1));
+    assert_eq!(check(&mut again), 1);
+}

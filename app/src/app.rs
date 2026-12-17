@@ -81,6 +81,7 @@ live_design! {
     use crate::screens::settings::*;
     use crate::screens::git::*;
     use crate::screens::folders::*;
+    use crate::screens::usage::*;
 
     App = {{App}} {
         ui: <Root> {
@@ -105,6 +106,9 @@ live_design! {
                         header = <View> {
                             width: Fill, height: Fit
                             flow: Down
+                            // Settings tints it like its grey page, as Kettu's top bar does.
+                            show_bg: true
+                            draw_bg: { color: (ARCO_BG) }
                             <View> {
                                 width: Fill, height: 54
                                 padding: {left: 8, right: 8}
@@ -205,6 +209,8 @@ live_design! {
                             commit = <CommitScreen> { visible: false }
                             commit_diff = <CommitDiffScreen> { visible: false }
                             folders = <FoldersScreen> { visible: false }
+                            usage = <UsageScreen> { visible: false }
+                            thread_usage = <UsageScreen> { visible: false, thread: true }
                         }
                     }
                     // Menus and the rename field over any screen.
@@ -346,6 +352,9 @@ pub struct App {
     drawn_context: Option<arco_mobile_core::session::ActionContext>,
     #[rust]
     pressed_context: Option<arco_mobile_core::session::ActionContext>,
+    /// The header is tinted for the grey settings page.
+    #[rust]
+    header_desk: bool,
 }
 
 impl LiveRegister for App {
@@ -601,7 +610,10 @@ impl MatchEvent for App {
             intents.push(AppAction::Back);
         }
         if self.ui.button(ids!(header.action)).clicked(actions) {
-            intents.push(AppAction::Disconnect);
+            intents.push(match self.state.screen {
+                Screen::Usage | Screen::ThreadUsage => AppAction::Work(WorkAction::RefreshUsage),
+                _ => AppAction::Disconnect,
+            });
         }
         if self.ui.button(ids!(header.files)).clicked(actions) {
             intents.push(AppAction::OpenFiles);
@@ -1032,6 +1044,20 @@ impl App {
                     session.detach_image(&key, &image_id);
                 }
             }
+            AppAction::InsertCommand(name) => {
+                self.state.picker = None;
+                let new_thread = self.state.screen == Screen::NewThread;
+                let commands = crate::screens::sheet::commands(&self.state, new_thread);
+                let draft = self.draft_key().and_then(|key| {
+                    let session = self.state.session()?;
+                    let text = session.draft(&key).map_or("", |draft| draft.text.as_str());
+                    let text = crate::screens::sheet::with_command(text, &name, commands);
+                    Some((key, text))
+                });
+                if let (Some((key, text)), Some(session)) = (draft, self.state.session_mut()) {
+                    session.set_draft_text(&key, &text);
+                }
+            }
             AppAction::ViewImage(key) => self.state.viewer = Some(key),
             AppAction::CloseViewer => {
                 self.state.viewer = None;
@@ -1374,9 +1400,13 @@ impl App {
         // what the next save writes.
         let unsaved = runtime.unsaved.remove(&record.id);
         let leftover = unsaved.is_some();
-        session.import_drafts(unsaved.unwrap_or(drafts));
+        let drafts = unsaved.unwrap_or(drafts);
+        // Messages saved on their way back go into their drafts now; the next save writes them
+        // there.
+        let returned = drafts.values().any(|draft| !draft.returning.is_empty());
+        session.import_drafts(drafts);
         runtime.saved_revision =
-            (problem.is_none() && !leftover).then(|| session.drafts_revision());
+            (problem.is_none() && !leftover && !returned).then(|| session.drafts_revision());
         runtime.drafts = Some(store);
         runtime.save_reported = false;
         runtime.connection = Some(connection);
@@ -1966,15 +1996,21 @@ impl App {
     /// Writes the drafts file, then hands queued requests to the connection. A first submit
     /// leaves only once its receipt is on storage: if that write fails it is taken back and its
     /// text stays in the composer, because after a crash nothing could tell whether it arrived.
+    /// An edit from a message and a queued message taken back leave only once the message is
+    /// saved on its way back, or the host could take out a message nothing on the phone holds.
     fn commit(&mut self) {
-        let submitting = self.state.session().is_some_and(Session::has_new_submits);
+        let submitting = self.state.session().is_some_and(|session| {
+            session.has_new_submits() || session.has_new_takebacks()
+        });
         if let Err(error) = self.save_drafts(submitting) {
             if submitting {
                 if let Some(session) = self.state.session_mut() {
-                    session.withdraw_new_submits(&trf!(
+                    let reason = trf!(
                         "这台手机没能先保存它（{error}）",
                         "this phone could not save it first ({error})"
-                    ));
+                    );
+                    session.withdraw_new_submits(&reason);
+                    session.withdraw_new_takebacks(&reason);
                 }
                 let _ = self.save_drafts(false);
             } else {
@@ -2262,6 +2298,8 @@ impl App {
             (Screen::Commit, ids!(screens.commit)),
             (Screen::CommitDiff, ids!(screens.commit_diff)),
             (Screen::Folders, ids!(screens.folders)),
+            (Screen::Usage, ids!(screens.usage)),
+            (Screen::ThreadUsage, ids!(screens.thread_usage)),
         ];
         for (candidate, id) in screens {
             self.ui.widget(id).set_visible(cx, candidate == screen);
@@ -2290,10 +2328,21 @@ impl App {
             .set_visible(cx, !subtitle.is_empty());
         let back = !self.state.back.is_empty();
         self.ui.button(ids!(header.back)).set_visible(cx, back);
-        let action = screen == Screen::Projects && self.state.active.is_some();
+        // The usage screens refresh from the right, like Kettu's; the home disconnects there.
+        let usage = matches!(screen, Screen::Usage | Screen::ThreadUsage);
+        let action = (screen == Screen::Projects && self.state.active.is_some())
+            || (usage && self.state.is_ready());
         let button = self.ui.button(ids!(header.action));
         button.set_visible(cx, action);
-        style::set_button(cx, &button, tr!("断开", "Disconnect"));
+        let refreshing = usage && self.state.session().is_some_and(Session::refreshing_agents);
+        let label = match (usage, refreshing) {
+            (true, true) => tr!("刷新中…", "Refreshing…"),
+            (true, false) => tr!("刷新", "Refresh"),
+            _ => tr!("断开", "Disconnect"),
+        };
+        style::set_button(cx, &button, label);
+        // Taps wait while the host detects; the label says so.
+        button.set_enabled(cx, !refreshing);
         // Like Kettu's panel button: a conversation or project opens its files from the right.
         let files = match screen {
             Screen::Chat => self
@@ -2321,6 +2370,18 @@ impl App {
         self.ui
             .view(ids!(header.rule))
             .set_visible(cx, screen == Screen::Chat);
+        let desk = screen == Screen::Settings;
+        if self.header_desk != desk {
+            self.header_desk = desk;
+            let color = style::rgb(if desk {
+                style::ARCO_DESK
+            } else {
+                style::ARCO_BG
+            });
+            self.ui
+                .view(ids!(header))
+                .apply_over(cx, live! { draw_bg: { color: (color) } });
+        }
 
         let toast = self.state.toast.clone();
         self.ui.view(ids!(toast)).set_visible(cx, toast.is_some());
@@ -2466,7 +2527,9 @@ impl App {
             | Screen::GitLog
             | Screen::Commit
             | Screen::CommitDiff
-            | Screen::Folders => crate::workbench::titles(&self.state, self.state.screen),
+            | Screen::Folders
+            | Screen::Usage
+            | Screen::ThreadUsage => crate::workbench::titles(&self.state, self.state.screen),
         }
     }
 }

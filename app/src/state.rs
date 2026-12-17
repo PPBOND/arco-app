@@ -34,6 +34,10 @@ pub enum Screen {
     CommitDiff,
     /// The folder a new conversation starts in.
     Folders,
+    /// Every agent's sign-in and rate limits, see `crate::screens::usage`.
+    Usage,
+    /// The tokens, context, output speed and limits of the open conversation.
+    ThreadUsage,
 }
 
 /// The host the phone is connected to.
@@ -176,6 +180,8 @@ pub enum Picker {
     SendMode,
     /// A project file or a phone image for the draft.
     Attach { new_thread: bool },
+    /// The agent's slash commands, one of which goes in front of the draft.
+    Commands { new_thread: bool },
     /// A menu of the open conversation, see [`crate::screens::chat_actions`].
     Chat(crate::screens::chat_actions::ChatSheet),
 }
@@ -186,7 +192,8 @@ impl Picker {
         match self {
             Self::Values { new_thread, .. }
             | Self::Model { new_thread }
-            | Self::Attach { new_thread } => *new_thread,
+            | Self::Attach { new_thread }
+            | Self::Commands { new_thread } => *new_thread,
             Self::Request { .. } | Self::SendMode | Self::Chat(_) => false,
             Self::Agents => true,
         }
@@ -374,6 +381,9 @@ pub enum AppAction {
     DetachFile(String),
     /// Take one phone image off the draft, by its ID.
     DetachImage(String),
+    /// Puts the agent's slash command, by name, in front of the draft on screen, in place of a
+    /// command typed there. Nothing is sent: the user sends the draft.
+    InsertCommand(String),
     CheckDelivery,
     ViewImage(ImageKey),
     CloseViewer,
@@ -456,6 +466,7 @@ mod tests {
         assert!(!Picker::SendMode.on_new_thread());
         assert!(Picker::Model { new_thread: true }.on_new_thread());
         assert!(!Picker::Attach { new_thread: false }.on_new_thread());
+        assert!(Picker::Commands { new_thread: true }.on_new_thread());
         assert!(
             !Picker::Values {
                 new_thread: false,

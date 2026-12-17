@@ -13,7 +13,7 @@
 
 use arco_mobile_core::{
     options,
-    proto::{ContentBlock, RequestBody, ThreadStatus},
+    proto::{ContentBlock, RequestBody, ThreadStatus, ThreadUsage},
     session::{
         Delivery, Draft, OpenThread, SendMode, Session, Suggestion, accept_mention, mention_at,
     },
@@ -24,7 +24,10 @@ use makepad_widgets::*;
 use crate::{
     kit::{
         messages::MessagesWidgetExt,
-        prompt_input::{PromptInputRef, PromptInputWidgetExt, Task},
+        prompt_input::{
+            self, ComposerTrayWidgetExt, PromptInputRef, PromptInputWidgetExt, Task, TrayFooter,
+            TrayLink,
+        },
     },
     screens::{
         chat_actions::{self, ChatAction, FindRow, SideRow},
@@ -44,27 +47,121 @@ live_design! {
     use crate::screens::sheet::Sheet;
     use crate::screens::chat_actions::*;
 
-    QueueRow = <View> {
-        width: Fill, height: 40
-        flow: Right, spacing: 2
-        align: {y: 0.5}
-        <Icon> {
-            icon_walk: { width: 12, height: 12 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/queue.svg"), color: (ARCO_FAINT) }
+    // Kettu's queue actions: 30-unit icon buttons, "Send now" on a blue tint.
+    QueueAction = <Button> {
+        width: 30, height: 30
+        padding: 0, margin: 0
+        text: ""
+        align: {x: 0.5, y: 0.5}
+        icon_walk: { width: 14, height: 14, margin: 0 }
+        draw_icon: {
+            color: (ARCO_TEXT2)
+            color_hover: (ARCO_TEXT2)
+            color_down: (ARCO_TEXT)
+            color_focus: (ARCO_TEXT2)
+            color_disabled: (ARCO_FAINT)
         }
-        text = <ArcoText> {
-            width: Fill
-            margin: {left: 6}
-            flow: Right, draw_text: { text_style: { font_size: 10.0 } }
-        }
-        steer_box = <View> {
-            width: Fit, height: Fit
-            steer = <MiniButton> {
-                draw_icon: { svg_file: dep("crate://self/resources/icons/bolt.svg") }
+        draw_bg: {
+            instance enabled: 1.0
+            uniform base: #00000000
+            // Pressed: a tinted face darkens, a bare one takes Kettu's 6% fill.
+            fn face(self) -> vec4 {
+                let pressed = vec4(self.base.xyz * 0.9, max(self.base.w, 0.06));
+                let color = mix(self.base, pressed, self.down);
+                return vec4(color.xyz, color.w * mix(0.45, 1.0, self.enabled));
+            }
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 4.0);
+                sdf.fill(self.face());
+                return sdf.result;
             }
         }
-        edit = <MiniButton> {}
-        cancel = <MiniButton> {}
+    }
+
+    // One waiting message: its place in the queue, its text, and what can be done with it, or
+    // what is being done to it.
+    QueueRow = <View> {
+        width: Fill, height: 42
+        flow: Right, spacing: 8
+        align: {y: 0.5}
+        <RoundedView> {
+            width: 20, height: 20
+            align: {x: 0.5, y: 0.5}
+            draw_bg: { color: (ARCO_SUBTLE), border_radius: 3.0 }
+            number = <Label> {
+                padding: 0
+                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_BOLD> { font_size: (ARCO_SIZE_TAG) } }
+            }
+        }
+        text = <Label> {
+            width: Fill
+            padding: 0
+            flow: Right
+            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_FACTS) } }
+        }
+        status_box = <View> {
+            visible: false
+            width: Fit, height: Fit
+            status = <Label> {
+                padding: 0
+                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG) } }
+            }
+        }
+        actions = <View> {
+            width: Fit, height: Fit
+            spacing: 4
+            align: {y: 0.5}
+            steer_box = <View> {
+                width: Fit, height: Fit
+                steer = <QueueAction> {
+                    icon_walk: { width: 11, height: 14 }
+                    draw_icon: {
+                        svg_file: dep("crate://self/resources/icons/bolt.svg")
+                        color: (ARCO_PRIMARY)
+                        color_hover: (ARCO_PRIMARY)
+                        color_down: (ARCO_PRIMARY_INK)
+                        color_focus: (ARCO_PRIMARY)
+                    }
+                    draw_bg: { base: (ARCO_PRIMARY_SOFT) }
+                }
+            }
+            edit = <QueueAction> {
+                draw_icon: { svg_file: dep("crate://self/resources/icons/edit.svg") }
+            }
+            cancel = <QueueAction> {
+                icon_walk: { width: 12, height: 12 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/close.svg"), color: (ARCO_MUTED) }
+                draw_bg: {
+                    fn pixel(self) -> vec4 {
+                        let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                        let c = self.rect_size * 0.5;
+                        sdf.circle(c.x, c.y, min(c.x, c.y));
+                        sdf.fill(self.face());
+                        return sdf.result;
+                    }
+                }
+            }
+        }
+    }
+
+    // A white card with Kettu's 12dp corners and hairline, above the composer.
+    StripCard = <View> {
+        width: Fill, height: Fit
+        flow: Down
+        show_bg: true
+        draw_bg: {
+            color: (ARCO_SURFACE)
+            uniform radius: (ARCO_RADIUS_ROW)
+            uniform rim: (ARCO_HAIRLINE)
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius);
+                sdf.fill_keep(self.color);
+                sdf.stroke(self.rim, 0.4);
+                return sdf.result;
+            }
+        }
     }
 
     pub ChatScreen = {{ChatScreen}} {
@@ -84,32 +181,136 @@ live_design! {
                 text = <MutedText> { width: Fill }
             }
             messages = <Messages> {}
+            // Kettu's strip for a message whose delivery is not confirmed: what it was, what
+            // the phone does about it, and the one way to send it again.
             delivery = <View> {
                 visible: false
                 width: Fill, height: Fit
-                padding: {left: 12, right: 12, top: 4, bottom: 2}
-                <RoundedView> {
-                    width: Fill, height: Fit
-                    flow: Down, spacing: 8
-                    padding: 12
-                    draw_bg: { color: (ARCO_WARNING_BG), border_radius: 7.0 }
-                    text = <ArcoText> { width: Fill, draw_text: { color: (ARCO_WARNING), text_style: { font_size: 10.0 } } }
-                    send_new = <QuietButton> {}
+                padding: {left: 12, right: 12, top: 6, bottom: 0}
+                <StripCard> {
+                    flow: Right, spacing: 8
+                    align: {y: 0.5}
+                    padding: {left: 10, right: 6, top: 7, bottom: 7}
+                    draw_bg: { color: (ARCO_WARNING_BG) }
+                    checking_box = <View> {
+                        width: Fit, height: Fit
+                        <Icon> {
+                            icon_walk: { width: 14, height: 14 }
+                            draw_icon: { svg_file: dep("crate://self/resources/icons/clock.svg"), color: (ARCO_WARNING) }
+                        }
+                    }
+                    unknown_box = <View> {
+                        visible: false
+                        width: Fit, height: Fit
+                        <Icon> {
+                            icon_walk: { width: 14, height: 14 }
+                            draw_icon: { svg_file: dep("crate://self/resources/icons/alert.svg"), color: (ARCO_DANGER) }
+                        }
+                    }
+                    <View> {
+                        width: Fill, height: Fit
+                        flow: Down, spacing: 1
+                        message = <Label> {
+                            width: Fill
+                            padding: 0
+                            flow: Right
+                            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_FACTS) } }
+                        }
+                        text = <Label> {
+                            width: Fill
+                            padding: 0
+                            flow: Right
+                            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG), line_spacing: 1.3 } }
+                        }
+                    }
+                    send_new = <MiniButton> {
+                        draw_text: {
+                            color: (ARCO_PRIMARY)
+                            color_hover: (ARCO_PRIMARY)
+                            color_down: (ARCO_PRIMARY_INK)
+                            color_focus: (ARCO_PRIMARY)
+                            text_style: <THEME_FONT_BOLD> { font_size: (ARCO_SIZE_FACTS) }
+                        }
+                    }
                 }
             }
+            // Kettu's queue strip: folded to the first waiting message and the count, and
+            // unfolded to every message with its actions.
             queue = <View> {
                 visible: false
                 width: Fill, height: Fit
-                padding: {left: 12, right: 12, top: 4, bottom: 0}
-                <RoundedView> {
-                    width: Fill, height: Fit
-                    flow: Down
-                    padding: {left: 12, right: 4, top: 9, bottom: 3}
-                    draw_bg: { color: (ARCO_SURFACE), border_radius: 7.0, border_size: 1.0, border_color: (ARCO_BORDER) }
-                    title = <SmallText> { width: Fill, draw_text: { color: (ARCO_MUTED) } }
-                    list = <PortalList> {
-                        width: Fill, height: 40
-                        QueueRow = <QueueRow> {}
+                padding: {left: 12, right: 12, top: 6, bottom: 0}
+                <StripCard> {
+                    summary = <View> {
+                        width: Fill, height: Fit
+                        padding: {left: 10, right: 10, top: 10, bottom: 10}
+                        spacing: 8
+                        align: {y: 0.5}
+                        cursor: Hand
+                        <Icon> {
+                            icon_walk: { width: 16, height: 12 }
+                            draw_icon: { svg_file: dep("crate://self/resources/icons/queue.svg"), color: (ARCO_PRIMARY) }
+                        }
+                        first = <Label> {
+                            width: Fill
+                            padding: 0
+                            flow: Right
+                            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_FACTS) } }
+                        }
+                        count = <Label> {
+                            padding: 0
+                            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG) } }
+                        }
+                        <Icon> {
+                            icon_walk: { width: 12, height: 7 }
+                            draw_icon: { svg_file: dep("crate://self/resources/icons/chevron_up.svg"), color: (ARCO_MUTED) }
+                        }
+                    }
+                    detail = <View> {
+                        visible: false
+                        width: Fill, height: Fit
+                        flow: Down, spacing: 6
+                        padding: {left: 10, right: 10, top: 8, bottom: 4}
+                        <View> {
+                            width: Fill, height: Fit
+                            spacing: 6
+                            align: {y: 0.5}
+                            head = <View> {
+                                width: Fill, height: Fit
+                                spacing: 6
+                                padding: {top: 2, bottom: 2}
+                                align: {y: 0.5}
+                                cursor: Hand
+                                <Icon> {
+                                    icon_walk: { width: 16, height: 12 }
+                                    draw_icon: { svg_file: dep("crate://self/resources/icons/queue.svg"), color: (ARCO_PRIMARY) }
+                                }
+                                title = <Label> {
+                                    padding: 0
+                                    draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: (ARCO_SIZE_FACTS) } }
+                                }
+                            }
+                            collapse = <View> {
+                                width: Fit, height: Fit
+                                spacing: 3
+                                padding: {left: 6, right: 6, top: 4, bottom: 4}
+                                align: {y: 0.5}
+                                cursor: Hand
+                                collapse_text = <Label> {
+                                    padding: 0
+                                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG) } }
+                                }
+                                <Icon> {
+                                    icon_walk: { width: 12, height: 7 }
+                                    draw_icon: { svg_file: dep("crate://self/resources/icons/down.svg"), color: (ARCO_MUTED) }
+                                }
+                            }
+                        }
+                        <Hairline> {}
+                        list = <PortalList> {
+                            width: Fill, height: 42
+                            QueueRow = <QueueRow> {}
+                        }
                     }
                 }
             }
@@ -125,9 +326,9 @@ live_design! {
     }
 }
 
-/// Queued messages visible without scrolling.
-const QUEUE_ROWS: usize = 3;
-const QUEUE_ROW_HEIGHT: f64 = 40.0;
+/// Queued messages the unfolded queue shows without scrolling.
+const QUEUE_ROWS: usize = 4;
+const QUEUE_ROW_HEIGHT: f64 = 42.0;
 
 #[derive(Live, LiveHook, Widget)]
 pub struct ChatScreen {
@@ -142,12 +343,29 @@ pub struct ChatScreen {
     /// The app and session revisions the rows were built at.
     #[rust]
     sheet_built: Option<(u64, u64)>,
-    /// What each sheet row did when it was last drawn.
+    /// What each sheet row does, built with the rows.
     #[rust]
     sheet_hits: Vec<SheetHit>,
+    /// The rows were built again since the list last drew them.
+    #[rust]
+    sheet_dirty: bool,
+    /// The screen height the sheet's list was last fitted to.
+    #[rust]
+    sheet_height: f64,
+    /// The screen's size in this frame, from its parent's layout: a view's own area is only
+    /// valid once it is drawn again.
+    #[rust]
+    size: Vec2d,
     /// The queued message behind each queue row as last drawn.
     #[rust]
     queue_ids: Vec<String>,
+    /// The queue strip is unfolded, for the conversation it was unfolded in. Like Kettu's, it
+    /// starts folded and folds again once the queue is empty.
+    #[rust]
+    queue_open: Option<String>,
+    /// Columns of a queued message's text in the strip, as last filled.
+    #[rust]
+    queue_columns: usize,
     /// The find matches, the side question rows and the `@` entries as last filled.
     #[rust]
     find_rows: Vec<FindRow>,
@@ -289,39 +507,47 @@ pub fn fill_capsules(
     );
 }
 
-/// The footer of the composer tray: the computer, the project, and how full the context is.
-pub fn fill_tray_footer(
-    cx: &mut Cx,
-    screen: &View,
-    host: &str,
+/// What the composer tray's footer shows, like Kettu's: the computer and its connection (with
+/// the round trip through a relay), the project, the agent's tightest plan limit, and how full
+/// the conversation's context is. The agent's own limits come first; a conversation without
+/// them falls back to the limits its usage reported.
+pub fn tray_footer(
+    state: &AppState,
     project: Option<&str>,
-    context: Option<&str>,
-) {
-    style::set_label(
-        cx,
-        &screen.label(ids!(composer.host)),
-        &crate::text::one_line(host, 12),
-    );
-    screen
-        .view(ids!(composer.project_box))
-        .set_visible(cx, project.is_some());
-    style::set_label(
-        cx,
-        &screen.label(ids!(composer.project)),
-        &crate::text::one_line(project.unwrap_or_default(), 14),
-    );
-    style::set_label(
-        cx,
-        &screen.label(ids!(composer.context)),
-        context.unwrap_or_default(),
-    );
+    agent_id: Option<&str>,
+    usage: Option<&ThreadUsage>,
+) -> TrayFooter {
+    let Some(active) = state.active.as_ref() else {
+        return TrayFooter::default();
+    };
+    let session = &active.session;
+    let agent_limits = agent_id
+        .and_then(|id| session.agents.iter().find(|agent| agent.id == id))
+        .map(|agent| agent.rate_limits.as_slice())
+        .filter(|limits| !limits.is_empty());
+    let limits = agent_limits
+        .or_else(|| usage.map(|usage| usage.rate_limits.as_slice()))
+        .unwrap_or_default();
+    TrayFooter {
+        host: active.record.label.clone(),
+        latency_ms: active
+            .record
+            .relay
+            .as_ref()
+            .and(session.latency_ms()),
+        project: project.map(str::to_owned),
+        link: TrayLink::of(session.link()),
+        limit: prompt_input::limit_meter(limits, arco_mobile_core::now_ms()),
+        context: usage.and_then(prompt_input::context_percent),
+    }
 }
 
-/// How full the model's context is, when the agent reports it.
-fn context_text(usage: &arco_mobile_core::proto::ThreadUsage) -> Option<String> {
-    let usage = usage.last_turn.as_ref().or(usage.total.as_ref())?;
-    let (used, window) = (usage.context_used?, usage.context_window?);
-    (window > 0).then(|| trf!("上下文 {}%", "Context {}%", used * 100 / window))
+/// A message on its way or waiting for the host's answer: the send button shows its dots.
+fn in_flight(draft: &Draft) -> bool {
+    matches!(
+        draft.attempt.as_ref().map(|attempt| attempt.delivery),
+        Some(Delivery::Sending | Delivery::Checking)
+    )
 }
 
 fn delivery_text(draft: &Draft) -> Option<&'static str> {
@@ -485,6 +711,7 @@ impl Widget for ChatScreen {
                 intents.push(AppAction::Chat(ChatAction::EditQueued(queue_id.clone())));
             }
         }
+        self.toggle_queue(cx, actions, thread_id.as_deref());
         intents.extend(self.panel_intents(cx, actions));
         // Option sheets: a tap acts on the row as it was drawn.
         if self.view(ids!(picker.scrim)).finger_up(actions).is_some() {
@@ -531,6 +758,7 @@ impl Widget for ChatScreen {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.size = cx.peek_walk_turtle(walk).size;
         // The message list keeps the line in view in place by itself when older history arrives.
         if let Some(state) = scope.data.get_mut::<AppState>()
             && let Some(session) = state.session_mut()
@@ -565,17 +793,18 @@ impl Widget for ChatScreen {
             };
             let uid = widget.widget_uid();
             if uid == picker_uid {
-                self.sheet_hits = sheet::draw_rows(cx, &widget, &self.sheet_rows);
+                let changed = std::mem::take(&mut self.sheet_dirty);
+                sheet::draw_rows(cx, &widget, &self.sheet_rows, changed);
             } else if uid == questions_uid {
                 draw_questions(cx, &widget, state);
             } else if uid == queue_uid {
-                draw_queue(cx, &widget, state, controls_changed);
+                draw_queue(cx, &widget, state, controls_changed, self.queue_columns);
             } else if uid == find_uid {
                 chat_actions::draw_find(cx, &widget, &self.find_rows);
             } else if uid == side_uid {
                 chat_actions::draw_side(cx, &widget, &self.side_rows);
             } else if uid == mentions_uid {
-                let columns = self.columns(cx, 56.0);
+                let columns = self.columns(56.0);
                 chat_actions::draw_mentions(cx, &widget, &self.suggestions, columns);
             }
         }
@@ -599,24 +828,144 @@ impl Widget for ChatScreen {
 }
 
 impl ChatScreen {
-    /// Builds the open sheet's title, rows and height again once the app or the session changed
-    /// since they were built.
+    /// Builds the open sheet's title, rows, taps and height again once the app or the session
+    /// changed since they were built. Only a conversation menu reads the history; the other
+    /// sheets read the controls, so streamed text does not rebuild them.
     fn build_sheet(&mut self, cx: &mut Cx, state: &AppState, session: &Session) {
-        let built = (state.revision, session.revision());
-        if self.sheet_built == Some(built) {
-            return;
+        let content = match state.picker {
+            Some(Picker::Chat(_)) => session.revision(),
+            _ => session.controls_revision(),
+        };
+        let built = (state.revision, content);
+        let rebuilt = self.sheet_built != Some(built);
+        if rebuilt {
+            self.sheet_built = Some(built);
+            let (title, rows) = sheet::picker_rows(state);
+            sheet::fill_title(cx, &self.view(ids!(picker)), &title);
+            self.sheet_hits = sheet::hits(&rows);
+            self.sheet_rows = rows;
+            self.sheet_dirty = true;
         }
-        self.sheet_built = Some(built);
-        let (title, rows) = sheet::picker_rows(state);
-        style::set_label(cx, &self.label(ids!(picker.title)), &title);
-        sheet::fit_list(cx, &self.view(ids!(picker)), &rows);
-        self.sheet_rows = rows;
+        // The card fits the screen; a new height refits it.
+        let height = self.size.y;
+        if !self.sheet_rows.is_empty() && (rebuilt || (height - self.sheet_height).abs() > 0.5) {
+            self.sheet_height = height;
+            sheet::fit_list(cx, &self.view(ids!(picker)), &self.sheet_rows, height);
+        }
+    }
+
+    /// Unfolds the queue strip from its summary, and folds it from its header.
+    fn toggle_queue(&mut self, cx: &mut Cx, actions: &Actions, thread_id: Option<&str>) {
+        let tapped = |view: ViewRef| view.finger_up(actions).is_some_and(|up| up.was_tap());
+        let open = if tapped(self.view(ids!(queue.summary))) {
+            thread_id.map(str::to_owned)
+        } else if tapped(self.view(ids!(queue.head))) || tapped(self.view(ids!(queue.collapse))) {
+            None
+        } else {
+            return;
+        };
+        if self.queue_open != open {
+            self.queue_open = open;
+            self.filled = None;
+            self.redraw(cx);
+        }
+    }
+
+    /// Kettu's strip for a message the host has not confirmed: a clock while the phone checks,
+    /// an alert once the host cannot tell, with the explicit way to send it again.
+    fn fill_delivery(&mut self, cx: &mut Cx, draft: &Draft) {
+        let text = delivery_text(draft);
+        self.view(ids!(delivery)).set_visible(cx, text.is_some());
+        let Some(text) = text else {
+            return;
+        };
+        let unknown = draft
+            .attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.delivery == Delivery::Unknown);
+        self.view(ids!(delivery.checking_box))
+            .set_visible(cx, !unknown);
+        self.view(ids!(delivery.unknown_box))
+            .set_visible(cx, unknown);
+        let first = draft
+            .attempt
+            .as_ref()
+            .map_or("", |attempt| queued_text(&attempt.content));
+        let columns = self.columns(150.0);
+        style::set_label(
+            cx,
+            &self.label(ids!(delivery.message)),
+            &crate::text::one_line(first, columns),
+        );
+        let label = self.label(ids!(delivery.text));
+        let ink = style::rgb(if unknown {
+            style::ARCO_DANGER
+        } else {
+            style::ARCO_MUTED
+        });
+        label.apply_over(cx, live! { draw_text: { color: (ink) } });
+        style::set_label(cx, &label, text);
+        let send_new = self.button(ids!(delivery.send_new));
+        send_new.set_visible(cx, unknown);
+        style::set_button(cx, &send_new, tr!("作为新消息发送", "Send as new"));
+    }
+
+    /// Kettu's queue strip: folded to the first waiting message and the count, or unfolded to
+    /// every message, which the list draws.
+    fn fill_queue(&mut self, cx: &mut Cx, thread: &OpenThread) {
+        let queued = thread.queue.len();
+        self.queue_ids = thread
+            .queue
+            .iter()
+            .map(|message| message.id.clone())
+            .collect();
+        if queued == 0 {
+            self.queue_open = None;
+        }
+        self.view(ids!(queue)).set_visible(cx, queued > 0);
+        let Some(first) = thread.queue.first() else {
+            return;
+        };
+        let open = self.queue_open.as_deref() == Some(thread.id.as_str());
+        self.view(ids!(queue.summary)).set_visible(cx, !open);
+        self.view(ids!(queue.detail)).set_visible(cx, open);
+        self.queue_columns = self.columns(150.0);
+        if open {
+            style::set_label(
+                cx,
+                &self.label(ids!(queue.title)),
+                &trf!("{queued} 条排队中", "{queued} queued"),
+            );
+            style::set_label(
+                cx,
+                &self.label(ids!(queue.collapse_text)),
+                tr!("收起", "Collapse"),
+            );
+            let height = QUEUE_ROW_HEIGHT * queued.min(QUEUE_ROWS) as f64;
+            self.portal_list(ids!(queue.list))
+                .apply_over(cx, live! { height: (height) });
+        } else {
+            let columns = self.columns(140.0);
+            style::set_label(
+                cx,
+                &self.label(ids!(queue.first)),
+                &crate::text::one_line(queued_text(&first.content), columns),
+            );
+            style::set_label(
+                cx,
+                &self.label(ids!(queue.count)),
+                &trf!("{queued} 条排队", "{queued} queued"),
+            );
+        }
     }
 
     /// How many characters of 10-point text fit across the screen, less `margin`.
-    fn columns(&self, cx: &Cx, margin: f64) -> usize {
-        let width = self.view.area().rect(cx).size.x;
-        let width = if width > 0.0 { width } else { 360.0 };
+    fn columns(&self, margin: f64) -> usize {
+        let width = if self.size.x > 0.0 {
+            self.size.x
+        } else {
+            360.0
+        };
         crate::text::columns(width - margin, 10.0)
     }
 
@@ -721,7 +1070,7 @@ impl ChatScreen {
             self.find_folded = false;
         }
         self.find_rows = if find_open {
-            chat_actions::find_rows(session, self.columns(cx, 70.0))
+            chat_actions::find_rows(session, self.columns(70.0))
         } else {
             Vec::new()
         };
@@ -813,39 +1162,8 @@ impl ChatScreen {
 
         let empty = Draft::default();
         let draft = session.draft(&thread.id).unwrap_or(&empty);
-        let delivery = delivery_text(draft);
-        self.view(ids!(delivery))
-            .set_visible(cx, delivery.is_some());
-        self.label(ids!(delivery.text))
-            .set_text(cx, delivery.unwrap_or_default());
-        let unknown = draft
-            .attempt
-            .as_ref()
-            .is_some_and(|attempt| attempt.delivery == Delivery::Unknown);
-        let send_new = self.button(ids!(delivery.send_new));
-        send_new.set_visible(cx, unknown);
-        style::set_button(
-            cx,
-            &send_new,
-            tr!("作为新消息发送", "Send as a new message"),
-        );
-
-        let queued = thread.queue.len();
-        self.queue_ids = thread.queue.iter().map(|message| message.id.clone()).collect();
-        self.view(ids!(queue)).set_visible(cx, queued > 0);
-        if queued > 0 {
-            style::set_label(
-                cx,
-                &self.label(ids!(queue.title)),
-                &trf!(
-                    "{queued} 条消息排队中 · 当前回合结束后依次发送",
-                    "{queued} waiting · sent in order after the running turn"
-                ),
-            );
-            let height = QUEUE_ROW_HEIGHT * queued.min(QUEUE_ROWS) as f64;
-            self.portal_list(ids!(queue.list))
-                .apply_over(cx, live! { height: (height) });
-        }
+        self.fill_delivery(cx, draft);
+        self.fill_queue(cx, thread);
 
         let ready = state.is_ready() && thread.writable();
         let typed =
@@ -865,7 +1183,7 @@ impl ChatScreen {
                 }
             };
         let prompt = self.prompt_input(ids!(prompt));
-        prompt.configure(cx, task, enabled, draft.is_locked());
+        prompt.configure(cx, task, enabled, draft.is_locked(), in_flight(draft));
         prompt.set_stop(
             cx,
             active && task != Task::Stop,
@@ -881,7 +1199,12 @@ impl ChatScreen {
         prompt.set_attachments(cx, &draft.files, &draft.images);
         let cwd_known = summary.and_then(|summary| summary.cwd.as_ref()).is_some();
         let images = state.phone && summary.is_some_and(|s| session.accepts_images(&s.agent_id));
-        prompt.set_plus_visible(cx, (cwd_known || images) && resumable && !draft.is_locked());
+        // "+" also lists the agent's slash commands.
+        let commands = !thread.commands.is_empty();
+        prompt.set_plus_visible(
+            cx,
+            (cwd_known || images || commands) && resumable && !draft.is_locked(),
+        );
         let fallback =
             summary.and_then(|summary| summary.model.as_deref().or(Some(&summary.agent_id)));
         let changing = thread
@@ -889,15 +1212,12 @@ impl ChatScreen {
             .as_ref()
             .map(|change| change.option_id.as_str());
         fill_capsules(cx, &prompt, &thread.options, fallback, changing);
-        let host = state
-            .active
-            .as_ref()
-            .map_or("", |active| active.record.label.as_str());
         let project = summary
             .and_then(|summary| summary.cwd.as_deref())
             .map(crate::app::project_name);
-        let context = context_text(&thread.usage);
-        fill_tray_footer(cx, &self.view, host, project, context.as_deref());
+        let agent = summary.map(|summary| summary.agent_id.as_str());
+        let footer = tray_footer(state, project, agent, Some(&thread.usage));
+        self.composer_tray(ids!(composer)).set_footer(cx, footer);
         self.fill_panels(cx, state, session, thread);
 
         // Its title and rows are built in `build_sheet`.
@@ -928,8 +1248,10 @@ impl ChatScreen {
     }
 }
 
-/// Rebind only new rows or changed controls, even when the conversation scrolls.
-fn draw_queue(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState, changed: bool) {
+/// Rebind only new rows or changed controls, even when the conversation scrolls. A row shows
+/// Kettu's icon actions, "Send now" only while the agent takes input mid-turn; while one of
+/// them is under way the row says so instead.
+fn draw_queue(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState, changed: bool, columns: usize) {
     let Some(session) = state.session() else {
         return;
     };
@@ -951,50 +1273,39 @@ fn draw_queue(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState, changed: bool
             row.draw_all(cx, &mut Scope::empty());
             continue;
         }
-        row.label(ids!(text)).set_text(
+        style::set_label(cx, &row.label(ids!(number)), &(index + 1).to_string());
+        style::set_label(
             cx,
-            &crate::text::one_line(queued_text(&message.content), 20),
+            &row.label(ids!(text)),
+            &crate::text::one_line(queued_text(&message.content), columns),
         );
         let cancelling = thread.cancelling.contains(&message.id);
         let steering = thread.steering.contains(&message.id);
         // Locked while it returns, and once back until the queue drops it.
         let busy = thread.is_queue_busy(&message.id);
-        let returning = busy && !cancelling && !steering;
+        let status = if cancelling {
+            Some(tr!("撤回中…", "Removing…"))
+        } else if steering {
+            Some(tr!("发送中…", "Sending…"))
+        } else if busy {
+            Some(tr!("退回中…", "Returning…"))
+        } else {
+            None
+        };
+        row.view(ids!(status_box)).set_visible(cx, status.is_some());
+        row.view(ids!(actions)).set_visible(cx, status.is_none());
+        if let Some(status) = status {
+            style::set_label(cx, &row.label(ids!(status)), status);
+        }
         let idle = state.is_ready() && thread.writable() && !busy;
-        let edit = row.button(ids!(edit));
-        style::set_button(
+        style::set_enabled(
             cx,
-            &edit,
-            if returning {
-                tr!("退回中…", "Returning…")
-            } else {
-                tr!("编辑", "Edit")
-            },
+            &row.button(ids!(edit)),
+            idle && !thread.ops.rolling_back,
         );
-        edit.set_enabled(cx, idle && !thread.ops.rolling_back);
         row.view(ids!(steer_box)).set_visible(cx, can_steer);
-        let steer = row.button(ids!(steer));
-        style::set_button(
-            cx,
-            &steer,
-            if steering {
-                tr!("发送中…", "Sending…")
-            } else {
-                tr!("立即发送", "Send now")
-            },
-        );
-        steer.set_enabled(cx, idle);
-        let cancel = row.button(ids!(cancel));
-        style::set_button(
-            cx,
-            &cancel,
-            if cancelling {
-                tr!("撤回中…", "Removing…")
-            } else {
-                tr!("撤回", "Remove")
-            },
-        );
-        cancel.set_enabled(cx, idle);
+        style::set_enabled(cx, &row.button(ids!(steer)), idle);
+        style::set_enabled(cx, &row.button(ids!(cancel)), idle);
         row.draw_all(cx, &mut Scope::empty());
     }
 }

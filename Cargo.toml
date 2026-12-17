@@ -4,6 +4,8 @@
 [workspace]
 resolver = "3"
 members = ["core", "app"]
+# Upstream code with one change, built as a dependency: see third_party/makepad-draw/README.md.
+exclude = ["third_party/makepad-draw"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +20,10 @@ arco-relay-client = { git = "https://github.com/PPBOND/arco.git", rev = "5df388c
 arco-relay-channel = { git = "https://github.com/PPBOND/arco.git", rev = "5df388cf89532a16b670ea40ed0cdb982570fe9a" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+
+# Phone text rasterizes at a quarter of upstream's size: see third_party/makepad-draw/README.md.
+[patch."https://github.com/wyeworks/makepad"]
+makepad-draw = { path = "third_party/makepad-draw" }
 
 [profile.release]
 opt-level = "s"

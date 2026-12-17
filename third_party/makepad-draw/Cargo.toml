@@ -1,0 +1,34 @@
+# Makepad's draw crate at the pinned revision, with the change described in README.md. The
+# workspace's `[patch]` puts it in place of the git copy; its own dependencies stay the pinned git
+# crates, so every other Makepad crate keeps using them.
+[package]
+name = "makepad-draw"
+version = "1.0.0"
+authors = ["Makepad <info@makepad.nl>"]
+edition = "2021"
+description = "Makepad 2d drawing API"
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/makepad/makepad/"
+repository = "https://github.com/makepad/makepad/"
+publish = false
+
+[dependencies]
+makepad-platform = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
+makepad-vector = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
+makepad-html = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
+makepad-live-id = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
+makepad-rustybuzz = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
+unicode-bidi = "0.3"
+ab_glyph_rasterizer = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
+sdfer = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
+fxhash = "0.2.1"
+unicode-linebreak = "0.1.5"
+unicode-segmentation = "1.11.0"
+png = "0.17.13"
+ttf-parser = "0.25.1"
+serde = { version = "1.0", optional = true, features = ["derive"] }
+
+[features]
+default = []
+## Enables certain public-facing types to derive serde serialization traits.
+serde = ["dep:serde", "makepad-live-id/serde"]

@@ -1,0 +1,22 @@
+# makepad-draw
+
+The `draw` crate of [Makepad](https://github.com/makepad/makepad) at the revision this workspace
+pins (`1aa19396cc42763865deecbe8b5de2b5ddabc67a`, from `github.com/wyeworks/makepad`), under its
+MIT license in `LICENSE`. The workspace `[patch]` in `Cargo.toml` builds it in place of the git
+copy. Its dependencies are the same pinned git crates.
+
+Changes from upstream:
+
+- `src/text/rasterizer.rs`: every outline glyph is rasterized into a signed distance field of
+  64 device pixels per em. Upstream uses 128 once text reaches 32 device pixels per em, which on
+  phones is all body text. That made each new CJK glyph four times as expensive to rasterize on
+  the UI thread, and filled the 4096² atlas after about 900 of them, when every glyph on screen
+  had to be rasterized again. A field of 64 pixels per em still renders body text sharp, because
+  it is sampled at a smaller size.
+- `src/lib.rs` allows warnings and Clippy lints. Cargo shows them for a path dependency, where it
+  caps them for the git copy.
+- The copy leaves out `src/text/builtins.rs`, which upstream no longer compiles and which embeds
+  fonts from outside this crate. Line endings are LF, as in the upstream repository.
+
+To move to another Makepad revision, copy its `draw/src` and `draw/Cargo.toml` here again, point
+the dependencies at the new revision and reapply the changes above.

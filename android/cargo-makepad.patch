@@ -160,7 +160,7 @@ index 3860043..7c300c9 100644
 +        sign_apk(sdk_dir, &build_paths, urls)?;
 +    }
 diff --git a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
-index 7ffa57f..29cd818 100644
+index 7ffa57f..92f47b8 100644
 --- a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
 +++ b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
 @@ -42,0 +43 @@ import android.view.WindowInsets;
@@ -177,7 +177,42 @@ index 7ffa57f..29cd818 100644
 +import java.io.ByteArrayOutputStream;
 @@ -58,0 +68 @@ import java.io.IOException;
 +import java.io.InputStream;
-@@ -622,0 +633,13 @@ public class MakepadActivity
+@@ -168 +178 @@ class MakepadSurface
+-        //surface.setFrameRate(120f,0);
++        arcoPreferFastestRate(surface);
+@@ -186 +196 @@ class MakepadSurface
+-        //surface.setFrameRate(120f,0);
++        arcoPreferFastestRate(surface);
+@@ -190,0 +201,28 @@ class MakepadSurface
++    // Arco: asks for the fastest refresh rate the display offers at its current resolution, as
++    // ordinary views get it. A surface without a request can be held at 60 Hz on 90 and 120 Hz
++    // screens, where scrolling then looks slower than in other apps.
++    private void arcoPreferFastestRate(Surface surface) {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || surface == null || !surface.isValid()) {
++            return;
++        }
++        try {
++            Display display = getContext().getDisplay();
++            if (display == null) {
++                return;
++            }
++            Display.Mode current = display.getMode();
++            float fastest = 0f;
++            for (Display.Mode mode : display.getSupportedModes()) {
++                if (mode.getPhysicalWidth() == current.getPhysicalWidth()
++                        && mode.getPhysicalHeight() == current.getPhysicalHeight()) {
++                    fastest = Math.max(fastest, mode.getRefreshRate());
++                }
++            }
++            if (fastest > 0f) {
++                surface.setFrameRate(fastest, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
++            }
++        } catch (RuntimeException e) {
++            Log.w("Arco", "could not request a refresh rate", e);
++        }
++    }
++
+@@ -622,0 +661,13 @@ public class MakepadActivity
 +        // Arco: the status and navigation bars take the page color with dark icons, so the
 +        // system draws no black band above the first screen.
 +        getWindow().setStatusBarColor(0xFFF6F5F2);
@@ -191,16 +226,16 @@ index 7ffa57f..29cd818 100644
 +            }
 +        }
 +
-@@ -688 +711,2 @@ public class MakepadActivity
+@@ -688 +739,2 @@ public class MakepadActivity
 -        super.onBackPressed();
 +        // The app decides: it goes back a screen, or moves itself to the back when nothing in it
 +        // handled the press. Calling super here would finish the activity first.
-@@ -699,0 +724,4 @@ public class MakepadActivity
+@@ -699,0 +752,4 @@ public class MakepadActivity
 +        if (requestCode == ARCO_PICK_IMAGE) {
 +            arcoImageResult(resultCode, data);
 +            return;
 +        }
-@@ -702,0 +731,85 @@ public class MakepadActivity
+@@ -702,0 +759,85 @@ public class MakepadActivity
 +    // Arco: one image from the system picker, handed to Rust as an upright JPEG at most
 +    // ARCO_MAX_SIDE pixels long through MakepadNative.arcoImagePicked.
 +    static final int ARCO_PICK_IMAGE = 0x4152;

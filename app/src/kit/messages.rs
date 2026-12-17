@@ -14,8 +14,9 @@
 // are kept.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use arco_mobile_core::{
@@ -109,6 +110,15 @@ struct ItemView {
     /// A cache key per picture the item carries, in order.
     pictures: Rc<Vec<String>>,
 }
+
+/// Characters whose glyphs the still list rasterizes ahead, per app run at most. At 64 device
+/// pixels per em (third_party/makepad-draw) the 4096² atlas holds about 3,000 CJK glyphs, and
+/// the text drawn on demand needs room too.
+const WARM_LIMIT: usize = 1_500;
+/// What one still frame may spend rasterizing glyphs ahead.
+const WARM_BUDGET: Duration = Duration::from_millis(6);
+/// Characters laid out together for that.
+const WARM_BATCH: usize = 48;
 
 /// The projection belongs to one open conversation. A scroll reads it without touching items.
 #[derive(Default)]
@@ -325,9 +335,10 @@ live_design! {
         list = <PortalList> {
             width: Fill, height: Fill
             auto_tail: false,
-            // A texture-backed row must never inherit another message's measured
-            // height or texture when both are laid out at the same position.
-            reuse_items: false,
+            // A row scrolled out lends its widget to the next row of the same kind, which
+            // fills every part of it again. Building a fresh widget tree for each row that
+            // scrolls in cost more than drawing it.
+            reuse_items: true,
             max_pull_down: 0.0,
             Tail = <View> { width: Fill, height: 4 }
             capture_overload: true
@@ -437,6 +448,16 @@ pub struct Messages {
     #[rust]
     jump_item: Option<String>,
 
+    /// Characters whose glyphs still frames already rasterized ahead.
+    #[rust]
+    warmed: HashSet<char>,
+    /// The line count and first visible line for which nothing was left to rasterize ahead.
+    #[rust]
+    warm_done: Option<(usize, usize)>,
+    /// The next frame, asked for to look again for glyphs to rasterize ahead.
+    #[rust]
+    warm_frame: NextFrame,
+
     /// Rows of the last draw, by list index.
     #[rust]
     drawn: HashMap<usize, DrawnRow>,
@@ -459,7 +480,7 @@ const PICTURE_SLOTS: [&[LiveId]; 4] = [ids!(img0), ids!(img1), ids!(img2), ids!(
 impl Widget for Messages {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.deref.handle_event(cx, event, scope);
-        if self.sync_jump.is_event(event).is_some() {
+        if self.sync_jump.is_event(event).is_some() || self.warm_frame.is_event(event).is_some() {
             self.redraw(cx);
         }
         if let Event::Signal = event
@@ -596,7 +617,7 @@ impl Messages {
             self.heights.split_off(&dirty);
         }
         let jump = std::mem::take(&mut self.follow);
-        // A cached pass, decoded image or keyboard can change row height even
+        // A decoded image or the keyboard can change row height even
         // when no timeline event arrived. Keep the end pinned until the user moves.
         let pinned = self.at_end && self.last_position == Some((first, scroll));
         list_ref.set_tail_range(false);
@@ -732,6 +753,22 @@ impl Messages {
         }
         self.drawn.retain(|_, row| std::mem::take(&mut row.visible));
         self.thumbs_changed = false;
+        // A glyph not in the atlas yet is rasterized by the frame that first draws it, and on
+        // OpenGL each frame that adds glyphs uploads the whole atlas. While the list is still,
+        // rasterize the glyphs of the rows around the viewport, so rows scrolled in later find
+        // theirs. A frame that moved asks for one more, which finds the list still once the
+        // movement ends; each still frame does a share and asks for the next.
+        let still = self.last_position == Some((first, scroll));
+        let place = (count, start);
+        if !working && self.warm_done != Some(place) {
+            if !still
+                || warm_glyphs(cx, &self.user_measure, &mut self.warmed, &self.rows, items, start)
+            {
+                self.warm_frame = cx.new_next_frame();
+            } else {
+                self.warm_done = Some(place);
+            }
+        }
     }
 
     fn view_of(&self, item: &Item) -> ItemView {
@@ -1181,6 +1218,85 @@ fn fits_user_row(row_width: f64, text_width: f64) -> bool {
     text_width.ceil() + 72.0 + 16.0 + 2.0 * 14.0 <= row_width
 }
 
+/// Line indices by distance from `start`, the first visible line: that line, then the lines
+/// below and above it in turn, so both directions of scrolling are covered first nearby.
+fn warm_order(start: usize, count: usize) -> impl Iterator<Item = usize> {
+    let start = start.min(count);
+    (0..count).flat_map(move |distance| {
+        let below = (start + distance < count).then_some(start + distance);
+        let above = start.checked_sub(distance + 1);
+        below.into_iter().chain(above)
+    })
+}
+
+/// The text a line draws, for rasterizing its glyphs ahead.
+fn line_text<'a>(rows: &'a Rows, items: &VecDeque<Item>, line: &Line) -> Option<&'a str> {
+    let (index, part) = match *line {
+        Line::Item(index) | Line::Step { index, .. } => (index, 0),
+        Line::Part { index, part, .. } | Line::StepPart { index, part, .. } => (index, part),
+        Line::Older | Line::Work { .. } | Line::Working => return None,
+    };
+    let view = rows.views.get(&items.get(index)?.id)?;
+    view.parts.get(part).map(String::as_str)
+}
+
+/// Rasterizes the glyphs of characters not seen yet in the lines nearest `start`, until
+/// [`WARM_BUDGET`] is spent. ASCII is left to the frames that draw it: it is a small set. Returns
+/// whether characters are left for another frame.
+fn warm_glyphs(
+    cx: &mut Cx2d,
+    draw: &DrawText,
+    warmed: &mut HashSet<char>,
+    rows: &Rows,
+    items: &VecDeque<Item>,
+    start: usize,
+) -> bool {
+    let started = Instant::now();
+    let dpi = cx.current_dpi_factor() as f32;
+    let mut batch = String::new();
+    let mut batched = 0;
+    for index in warm_order(start, rows.lines.len()) {
+        let Some(text) = line_text(rows, items, &rows.lines[index]) else {
+            continue;
+        };
+        for ch in text.chars() {
+            if warmed.len() >= WARM_LIMIT {
+                rasterize_ahead(cx, draw, &batch, dpi);
+                return false;
+            }
+            if ch.is_ascii() || ch.is_whitespace() || !warmed.insert(ch) {
+                continue;
+            }
+            batch.push(ch);
+            batched += 1;
+            if batched == WARM_BATCH {
+                rasterize_ahead(cx, draw, &batch, dpi);
+                batch.clear();
+                batched = 0;
+                if started.elapsed() >= WARM_BUDGET {
+                    return true;
+                }
+            }
+        }
+    }
+    rasterize_ahead(cx, draw, &batch, dpi);
+    false
+}
+
+/// Lays `text` out with the body font and rasterizes every glyph into the atlas. The atlas keys
+/// a glyph by font and outline only, as every glyph has one size there.
+fn rasterize_ahead(cx: &mut Cx2d, draw: &DrawText, text: &str, dpi: f32) {
+    if text.is_empty() {
+        return;
+    }
+    let laid_out = draw.layout(cx, 0.0, 0.0, None, false, Align::default(), text);
+    for row in &laid_out.rows {
+        for glyph in &row.glyphs {
+            let _ = glyph.rasterize(glyph.font_size_in_lpxs * dpi);
+        }
+    }
+}
+
 /// One part of the user's text in the bubble: square where it meets the parts before and after.
 fn fill_user_part(
     measure: &DrawText,
@@ -1435,6 +1551,14 @@ mod tests {
     use arco_mobile_core::proto::{
         ContentBlock, PermissionOption, PermissionOptionKind, ThreadEvent,
     };
+
+    #[test]
+    fn glyphs_are_warmed_nearest_the_viewport_first_in_both_directions() {
+        assert_eq!(warm_order(3, 7).collect::<Vec<_>>(), [3, 2, 4, 1, 5, 0, 6]);
+        assert_eq!(warm_order(0, 3).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(warm_order(5, 3).collect::<Vec<_>>(), [2, 1, 0]);
+        assert_eq!(warm_order(0, 0).count(), 0);
+    }
 
     #[test]
     fn incremental_rows_match_rebuilding_across_group_and_page_boundaries() {

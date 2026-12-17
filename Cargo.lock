@@ -1255,7 +1255,6 @@ dependencies = [
 [[package]]
 name = "makepad-draw"
 version = "1.0.0"
-source = "git+https://github.com/wyeworks/makepad?rev=1aa19396cc42763865deecbe8b5de2b5ddabc67a#1aa19396cc42763865deecbe8b5de2b5ddabc67a"
 dependencies = [
  "ab_glyph_rasterizer",
  "fxhash",

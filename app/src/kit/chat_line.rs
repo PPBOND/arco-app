@@ -125,8 +125,7 @@ live_design! {
         width: Fill, height: Fit,
         flow: Down, spacing: 8
         padding: {left: 16, right: 16, top: 8, bottom: 6},
-        body = <CachedView> {
-            dpi_factor: 1.9
+        body = <View> {
             width: Fill, height: Fit
             markdown = <MessageMarkdown> {}
         }
@@ -152,8 +151,7 @@ live_design! {
         width: Fill, height: Fit,
         flow: Down, spacing: 8
         padding: {left: 16, right: 16, top: 5, bottom: 6},
-        body = <CachedView> {
-            dpi_factor: 1.9
+        body = <View> {
             width: Fill, height: Fit
             markdown = <MessageMarkdown> {}
         }
@@ -249,8 +247,7 @@ live_design! {
                     }
                 }
             }
-            thought = <CachedView> {
-                dpi_factor: 1.9
+            thought = <View> {
                 width: Fill, height: Fit
                 text = <MutedMarkdown> {}
             }
@@ -282,8 +279,7 @@ live_design! {
                 }
             }
         }
-        thought = <CachedView> {
-            dpi_factor: 1.9
+        thought = <View> {
             width: Fill, height: Fit
             text = <MutedMarkdown> {}
         }

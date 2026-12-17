@@ -77,6 +77,7 @@ flowchart LR
 | `app/examples/dev_seed.rs` | Pairs a desktop development build with a local core |
 | `notices.py` | Writes THIRD_PARTY_NOTICES.txt for a build target from `cargo metadata` |
 | `fonts.py` | Replaces Makepad's Chinese and emoji fonts in a phone package with subsets |
+| `third_party/makepad-draw` | Makepad's draw crate with one smaller glyph size for every text, built in place of the git copy (see its README) |
 
 ## Behavior worth knowing
 
@@ -238,7 +239,7 @@ flowchart LR
 
 | Component | Version |
 | --- | --- |
-| Makepad | `wyeworks/makepad` at `1aa19396cc42763865deecbe8b5de2b5ddabc67a`, the revision Moly v0.2.4 ships on Android and iOS |
+| Makepad | `wyeworks/makepad` at `1aa19396cc42763865deecbe8b5de2b5ddabc67a`, the revision Moly v0.2.4 ships on Android and iOS; its `draw` crate from `third_party/makepad-draw` |
 | Moly Kit (adapted source) | `moly-ai/moly-ai` v0.2.4, commit `33b09e82` |
 | cargo-makepad | the same Makepad revision |
 

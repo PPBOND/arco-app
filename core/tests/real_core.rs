@@ -1063,6 +1063,18 @@ fn a_paired_phone_searches_manages_and_reads_git_history() {
             && session.workbench.archived.threads.is_empty()
             && session.recent.iter().any(|t| t.id == thread)
     });
+    // The same word finds it, by its new title, and a control conversation before the deletion,
+    // and only the control after it.
+    let control = finished_conversation(&mut phone, &workspace, "Renamed notes kept as control");
+    phone.session.end_search();
+    phone.session.search_threads("Renamed", None);
+    phone.until("the search before deleting", |session| {
+        !session.workbench.search.loading
+    });
+    let search = &phone.session.workbench.search;
+    assert!(search.error.is_none(), "{:?}", search.error);
+    assert!(search.hits.iter().any(|hit| hit.thread.id == thread));
+    assert!(search.hits.iter().any(|hit| hit.thread.id == control));
     phone.session.delete_thread(&thread).unwrap();
     phone.until("the deletion", |session| {
         session.workbench.changing.is_empty()
@@ -1073,16 +1085,13 @@ fn a_paired_phone_searches_manages_and_reads_git_history() {
     phone.until("the search after deleting", |session| {
         !session.workbench.search.loading
     });
+    let search = &phone.session.workbench.search;
+    assert!(search.error.is_none(), "{:?}", search.error);
     assert!(
-        phone
-            .session
-            .workbench
-            .search
-            .hits
-            .iter()
-            .all(|hit| hit.thread.id != thread),
+        search.hits.iter().all(|hit| hit.thread.id != thread),
         "a deleted conversation leaves search"
     );
+    assert!(search.hits.iter().any(|hit| hit.thread.id == control));
 
     // Projects: renamed, pinned, hidden and shown again; their idle conversations archived.
     phone.session.rename_project(&workspace, "Fixture").unwrap();
@@ -1093,6 +1102,26 @@ fn a_paired_phone_searches_manages_and_reads_git_history() {
             .iter()
             .any(|project| project.path == workspace && project.name == "Fixture")
     });
+    phone.session.pin_project(&workspace, true).unwrap();
+    phone.until("the pinned project", |session| {
+        session.workbench.changing_projects.is_empty()
+            && session
+                .projects
+                .iter()
+                .any(|project| project.path == workspace && project.pinned)
+    });
+    // Read from the host again, the project stays pinned.
+    phone.session.refresh();
+    phone.until("the project list read again", |session| {
+        session.pending_requests() == 0
+    });
+    assert!(
+        phone
+            .session
+            .projects
+            .iter()
+            .any(|project| project.path == workspace && project.pinned)
+    );
     phone.session.hide_project(&workspace, true).unwrap();
     phone.until("the hidden project", |session| {
         session.workbench.changing_projects.is_empty()
@@ -1162,6 +1191,75 @@ fn a_paired_phone_searches_manages_and_reads_git_history() {
     phone.until("the refused folder", |session| {
         session.workbench.folders.error.is_some()
     });
+
+    // A worktree beside the repository is listed, but outside every project the host refuses
+    // it, as it refuses to start a conversation there, until the computer adds it as a project.
+    fn worktree(repository: &str, args: &[&str], path: &std::path::Path) -> std::process::Output {
+        Command::new("git")
+            .current_dir(repository)
+            .args(["-c", "core.autocrlf=false", "worktree"])
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap()
+    }
+    /// Removes the worktree again, also after a failure: the fixture compares its files when it
+    /// stops.
+    struct Sibling<'a>(&'a str, PathBuf);
+    impl Drop for Sibling<'_> {
+        fn drop(&mut self) {
+            let _ = worktree(self.0, &["remove", "--force"], &self.1);
+        }
+    }
+    let sibling = Sibling(
+        &workspace,
+        PathBuf::from(&workspace).with_file_name("feature"),
+    );
+    let added = worktree(&workspace, &["add", "-q", "--detach"], &sibling.1);
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    phone.session.open_folders(&workspace);
+    phone.until("the worktree beside the project", |session| {
+        let folders = &session.workbench.folders;
+        !folders.loading
+            && folders.listing.is_some()
+            && folders
+                .worktrees
+                .as_ref()
+                .is_some_and(|worktrees| worktrees.worktrees.len() == 2)
+    });
+    let folders = &phone.session.workbench.folders;
+    let here = folders.listing.as_ref().unwrap().path.clone();
+    let feature = folders.worktrees.as_ref().unwrap().worktrees[1]
+        .path
+        .clone();
+    phone.session.browse_folders(&feature);
+    phone.until("the refused worktree", |session| {
+        session.workbench.folders.error.is_some()
+    });
+    let folders = &phone.session.workbench.folders;
+    assert!(
+        folders.error.as_deref().unwrap().contains("添加为项目"),
+        "{:?}",
+        folders.error
+    );
+    assert_eq!(folders.listing.as_ref().unwrap().path, here);
+    desk.call("projects.add", json!({"path": feature})).unwrap();
+    phone.session.browse_folders(&feature);
+    phone.until("the worktree added as a project", |session| {
+        let folders = &session.workbench.folders;
+        folders.error.is_none()
+            && folders
+                .listing
+                .as_ref()
+                .is_some_and(|listing| listing.path == feature)
+    });
+    desk.call("projects.remove", json!({"path": feature}))
+        .unwrap();
+    drop(sibling);
 
     // Git history: the fixture's commit, its files and one file's changes, and blame.
     phone.session.open_git(&workspace);
@@ -1352,11 +1450,15 @@ fn conversation_operations_reach_a_real_core() {
     phone.session.mention_query(None);
 
     // This host refuses to edit history while the agent's background work runs. The draft
-    // stays as it was.
+    // stays as it was. The request names the newest message seen when the edit was asked.
     phone.session.set_draft_text(&thread, "kept");
-    phone.session.edit_from(&user_item).unwrap();
+    let edit = phone.session.ask_edit(&user_item).unwrap();
+    phone.session.edit_from(&edit).unwrap();
     phone.until("the refused edit", |session| !ops(session).rolling_back);
     assert_eq!(phone.session.draft(&thread).unwrap().text, "kept");
+    let rollback = phone.sent_params("threads.rollback");
+    assert_eq!(rollback.len(), 1);
+    assert_eq!(rollback[0]["lastSeenUserMessageId"], user_item.as_str());
     phone.session.set_draft_text(&thread, "");
 
     // A queued message goes back into the composer.
@@ -1419,11 +1521,17 @@ fn conversation_operations_reach_a_real_core() {
         thread
     );
 
-    // A failed turn the user is looking at is acknowledged once.
+    // A failed turn is acknowledged once the chat screen shows it, and only once.
     phone
         .session
         .set_draft_text(&thread, "Show a reviewable failure");
     phone.session.send().unwrap();
+    phone.until("the failure on screen", |session| {
+        session.unacknowledged_failure().is_some()
+    });
+    assert!(phone.sent_params("threads.acknowledgeFailure").is_empty());
+    phone.session.acknowledge_seen_failure();
+    phone.session.acknowledge_seen_failure();
     phone.until("the acknowledged failure", |session| {
         session
             .thread
@@ -1436,11 +1544,14 @@ fn conversation_operations_reach_a_real_core() {
     });
     assert_eq!(phone.sent_params("threads.acknowledgeFailure").len(), 1);
 
-    // What the fake agent does not offer is refused on the phone.
+    // What the fake agent does not offer is refused on the phone, before anything is asked.
     assert_eq!(phone.session.fork(None), Err(Refusal::Unsupported));
     assert_eq!(
         phone.session.begin_rewind(&user_item),
         Err(Refusal::Unsupported)
     );
+    phone.flush();
+    assert!(phone.sent_params("threads.fork").is_empty());
+    assert!(phone.sent_params("threads.rewindFiles").is_empty());
     phone.connection.shutdown();
 }

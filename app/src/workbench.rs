@@ -120,7 +120,11 @@ pub struct Prompt {
 pub struct WorkUi {
     pub menu: Option<Menu>,
     pub prompt: Option<Prompt>,
+    /// The language the interface speaks.
     pub language: Language,
+    /// The language this run last saved to `prefs.json`; `None` before the first save. After a
+    /// failed save it differs from `language`, so choosing that language again saves it again.
+    pub saved_language: Option<Language>,
     pub git_tab: GitTab,
     /// The preview shows which commit changed each line.
     pub blame: bool,
@@ -160,7 +164,10 @@ pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path
             state.show(Screen::Search);
         }
         WorkAction::Search(text) => {
-            if let Some(session) = state.session_mut() {
+            // A typing pause can end after the user left the search.
+            if state.screen == Screen::Search
+                && let Some(session) = state.session_mut()
+            {
                 let project = session.workbench.search.project.clone();
                 session.search_threads(&text, project);
             }
@@ -458,7 +465,7 @@ pub fn titles(state: &AppState, screen: Screen) -> (String, String) {
         }
         Screen::Folders => (
             tr!("选择工作文件夹", "Choose the folder").to_owned(),
-            project(session.and_then(|s| s.workbench.folders.path.as_deref())),
+            project(session.and_then(|s| s.workbench.folders.shown_path())),
         ),
         _ => (String::new(), String::new()),
     }
@@ -539,31 +546,38 @@ pub fn load_language(data_dir: &Path) -> Language {
 
 /// Speaks `language` from now on. `System` follows the phone's preferred language.
 pub fn apply_language(language: Language) {
-    let english = match language {
+    i18n::set_english(is_english_for(language, platform::preferred_language));
+}
+
+/// Whether `language` speaks English. Only `System` asks the phone for its preferred language:
+/// Chinese, or English when the phone prefers another one, like the Kotlin and Swift apps.
+fn is_english_for(language: Language, preferred: impl FnOnce() -> Option<String>) -> bool {
+    match language {
         Language::Chinese => false,
         Language::English => true,
-        Language::System => {
-            platform::preferred_language().is_some_and(|tag| i18n::tag_is_english(&tag))
-        }
-    };
-    i18n::set_english(english);
+        Language::System => preferred().is_some_and(|tag| i18n::tag_is_english(&tag)),
+    }
 }
 
 fn set_language(state: &mut AppState, language: Language, data_dir: Option<&Path>) {
-    if state.work.language == language {
+    if state.work.language != language {
+        apply_language(language);
+        state.work.language = language;
+    }
+    // Choosing again retries a save that failed; the file still holds the last saved choice.
+    if state.work.saved_language == Some(language) {
         return;
     }
-    apply_language(language);
-    state.work.language = language;
     let saved = data_dir.map_or(Ok(()), |dir| save_language(dir, language));
-    if let Err(error) = saved {
-        state.toast(
+    match saved {
+        Ok(()) => state.work.saved_language = Some(language),
+        Err(error) => state.toast(
             trf!(
                 "语言已切换，但没能保存：{error}",
                 "The language changed but could not be saved: {error}"
             ),
             true,
-        );
+        ),
     }
 }
 
@@ -582,7 +596,80 @@ fn save_language(data_dir: &Path, language: Language) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use arco_mobile_core::{
+        hosts::HostRecord, net::NetEvent, pairing::HostOrigin, proto::rpc::AppInfo,
+        session::Session,
+    };
+    use serde_json::Value;
+
     use super::*;
+    use crate::{screens::search, state::Active};
+
+    /// The app connected to a host whose session is ready, with nothing sent yet.
+    fn connected() -> AppState {
+        let mut session = Session::new("device");
+        session.on_net(NetEvent::Ready {
+            info: AppInfo {
+                relay_actions_v1: false,
+                version: "1.1.5".into(),
+                protocol_version: 1,
+                platform: "windows".into(),
+                hostname: "desk".into(),
+                home_dir: "C:/Users/me".into(),
+                data_dir: "C:/Users/me/.arco".into(),
+                remote_client: true,
+            },
+            device_id: None,
+        });
+        session.take_outbox();
+        let record = HostRecord {
+            id: "host".into(),
+            origin: HostOrigin::parse("https://desk.example.test").unwrap(),
+            relay: None,
+            label: "desk".into(),
+            device_name: "Phone".into(),
+            device_id: "d".repeat(32),
+            paired_at: 1,
+            last_connected_at: None,
+        };
+        AppState {
+            active: Some(Active { record, session }),
+            ..Default::default()
+        }
+    }
+
+    /// The non-empty queries of the searches sent since the last look.
+    fn searches(state: &mut AppState) -> Vec<String> {
+        let outbox = state.session_mut().unwrap().take_outbox();
+        outbox
+            .into_iter()
+            .map(|outgoing| serde_json::from_str::<Value>(&outgoing.text).unwrap())
+            .filter(|frame| frame["method"] == "search.threads")
+            .map(|frame| frame["params"]["query"].as_str().unwrap().to_owned())
+            .filter(|query| !query.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn a_typing_pause_that_ends_after_leaving_the_search_sends_nothing() {
+        let mut state = connected();
+        dispatch(&mut state, WorkAction::OpenSearch(None), None);
+        let opening = state.work.search_opened;
+        assert!(search::is_open(&state, opening));
+        // Back from the search before the pause ends: the screen drops what was typed.
+        state.go_back();
+        left(&mut state, Screen::Search);
+        assert!(!search::is_open(&state, opening));
+        // The clock runs on; a pause that still reaches the app searches nothing either.
+        dispatch(&mut state, WorkAction::Search("parser".into()), None);
+        assert!(searches(&mut state).is_empty());
+        // Opened again, the old typing stays out and the new one searches.
+        dispatch(&mut state, WorkAction::OpenSearch(None), None);
+        assert!(!search::is_open(&state, opening));
+        assert!(search::is_open(&state, state.work.search_opened));
+        dispatch(&mut state, WorkAction::Search("parser".into()), None);
+        assert_eq!(searches(&mut state), ["parser"]);
+    }
 
     #[test]
     fn the_language_choice_survives_a_restart() {
@@ -598,6 +685,79 @@ mod tests {
         std::fs::write(dir.join(PREFS_FILE), "not json").unwrap();
         assert_eq!(load_language(&dir), Language::System);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_saved_language_follows_the_system() {
+        let dir = std::env::temp_dir().join(format!("arco-prefs-unknown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for text in [r#"{"language":"fr"}"#, r#"{"language":7}"#, "{}", "[]", ""] {
+            std::fs::write(dir.join(PREFS_FILE), text).unwrap();
+            assert_eq!(load_language(&dir), Language::System, "{text}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_language_that_could_not_be_saved_is_saved_when_chosen_again() {
+        let dir = std::env::temp_dir().join(format!("arco-prefs-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = r#"{"language":"system"}"#;
+        std::fs::write(dir.join(PREFS_FILE), old).unwrap();
+        // A folder where the temporary file goes makes the save fail.
+        let blocker = dir.join(format!("{PREFS_FILE}.tmp"));
+        std::fs::create_dir_all(&blocker).unwrap();
+        // Chinese only: tests share the interface language and expect Chinese text.
+        let mut state = AppState::default();
+        dispatch(
+            &mut state,
+            WorkAction::SetLanguage(Language::Chinese),
+            Some(&dir),
+        );
+        assert_eq!(state.work.language, Language::Chinese, "it applies at once");
+        assert!(state.toast.as_ref().is_some_and(|toast| toast.error));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(PREFS_FILE)).unwrap(),
+            old,
+            "the old file stays"
+        );
+        assert_eq!(load_language(&dir), Language::System);
+
+        // Once saving works again, the same choice saves it.
+        std::fs::remove_dir(&blocker).unwrap();
+        state.toast = None;
+        dispatch(
+            &mut state,
+            WorkAction::SetLanguage(Language::Chinese),
+            Some(&dir),
+        );
+        assert!(state.toast.is_none());
+        assert_eq!(load_language(&dir), Language::Chinese);
+        // Saved, the same choice writes nothing more.
+        std::fs::remove_file(dir.join(PREFS_FILE)).unwrap();
+        dispatch(
+            &mut state,
+            WorkAction::SetLanguage(Language::Chinese),
+            Some(&dir),
+        );
+        assert!(!dir.join(PREFS_FILE).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_language_mode_speaks_its_language() {
+        fn unasked() -> Option<String> {
+            panic!("asked the phone")
+        }
+        // A chosen language never asks the phone.
+        assert!(!is_english_for(Language::Chinese, unasked));
+        assert!(is_english_for(Language::English, unasked));
+        // The system mode follows the phone: Chinese, or English for any other language.
+        let system = |tag: Option<&str>| is_english_for(Language::System, || tag.map(Into::into));
+        assert!(system(Some("en-US")));
+        assert!(system(Some("de_DE.UTF-8")));
+        assert!(!system(Some("zh-Hans-CN")));
+        assert!(!system(None));
     }
 
     #[test]

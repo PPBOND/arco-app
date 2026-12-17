@@ -354,15 +354,32 @@ impl Session {
         }
     }
 
-    /// Takes deleted conversations out of every list, as `threads.removed` does.
-    fn forget_threads(&mut self, ids: &[String]) {
+    /// A deletion of this conversation that this phone asked for still waits for its answer.
+    pub(super) fn is_deleting(&self, thread_id: &str) -> bool {
+        self.pending.values().any(|pending| {
+            matches!(pending, Pending::Work(WorkPending::Thread { thread_id: id, change })
+                if id == thread_id && *change == Change::Delete)
+        })
+    }
+
+    /// Takes deleted conversations out of every list, for `threads.removed` and for this phone's
+    /// own deletion. Answers to requests sent before now cannot bring them back.
+    pub(super) fn forget_threads(&mut self, ids: &[String]) {
+        // A mark only matters while an older request waits for its answer.
+        let oldest = self.pending.keys().min().copied().unwrap_or(self.next_id);
+        let removals = &mut self.workbench.removals;
+        removals.retain(|_, after| oldest < *after);
+        for id in ids {
+            removals.entry(id.clone()).or_insert(self.next_id);
+        }
         self.list
             .threads
             .retain(|summary| !ids.contains(&summary.id));
         self.active.retain(|summary| !ids.contains(&summary.id));
         self.recent.retain(|summary| !ids.contains(&summary.id));
         self.workbench.removed(ids);
-        // The open conversation goes too, as `threads.removed` takes it.
+        // The open conversation closes without `threads.close`: the host drops the subscription
+        // when it announces the removal.
         self.thread.take_if(|thread| ids.contains(&thread.id));
         self.touch();
     }
@@ -726,6 +743,9 @@ impl Session {
         branches.generation += 1;
         branches.error = None;
         if !online {
+            branches.loading = false;
+            branches.error = Some(Refusal::Offline.to_string());
+            self.touch();
             return;
         }
         branches.loading = true;
@@ -737,6 +757,22 @@ impl Session {
             Self::work_reply(WorkKind::Branches),
             WorkPending::Branches { generation },
         );
+    }
+
+    /// After a reconnect: reads the history and the branches of the checkout the views show
+    /// again where the last attempt failed, for example offline.
+    pub(super) fn retry_git(&mut self) {
+        let git = &self.workbench.git;
+        if git.cwd.is_none() {
+            return;
+        }
+        let branches = git.branches.error.is_some() || git.branches.result.is_none();
+        if git.log.error.is_some() {
+            self.reload_log();
+        }
+        if branches {
+            self.load_branches();
+        }
     }
 
     /// Shows one commit: its message, author and changed files.
@@ -930,7 +966,7 @@ impl Session {
                         work.folders.path = Some(listing.path.clone());
                         work.folders.listing = Some(listing);
                     }
-                    Err(failure) => work.folders.error = Some(failure.to_string()),
+                    Err(failure) => work.folders.error = Some(folder_failure(&failure)),
                     Ok(_) => {}
                 }
             }
@@ -985,6 +1021,20 @@ impl Session {
             }
             _ => {}
         }
+    }
+}
+
+/// Why the picker cannot open a folder. The host lists for a paired device, and starts its
+/// conversations in, only folders inside the computer's projects; a worktree beside the
+/// repository is one that needs adding as a project first.
+fn folder_failure(failure: &Failure) -> String {
+    match failure.code() {
+        Some(ErrorCode::Unauthorized) => tr!(
+            "这个文件夹不在电脑上的项目里，不能在这里开始会话。请先在电脑上把它添加为项目。",
+            "This folder is outside the computer's projects, so no conversation can start here. Add it as a project on the computer first."
+        )
+        .to_owned(),
+        _ => failure.to_string(),
     }
 }
 

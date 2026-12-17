@@ -865,6 +865,26 @@ pub fn turn_end(
     parts.join(" · ")
 }
 
+/// The item has text to copy, checked without building it: a long message's menu asks on every
+/// change, the copy itself only once tapped.
+pub fn has_copy_text(item: &Item) -> bool {
+    let filled = |text: &str| !text.trim().is_empty();
+    match &item.kind {
+        ItemKind::UserMessage { content } => content.iter().any(|block| match block {
+            ContentBlock::Text { text } => filled(text),
+            ContentBlock::Image { .. } => true,
+            ContentBlock::File { .. } => false,
+        }),
+        ItemKind::AgentMessage { text, .. }
+        | ItemKind::Reasoning { text, .. }
+        | ItemKind::Notice { text, .. } => filled(text),
+        ItemKind::ToolCall(call) => filled(&tool_details(call)),
+        ItemKind::Plan { entries } => !entries.is_empty(),
+        ItemKind::Request(request) => filled(&request.title),
+        ItemKind::TurnEnd { .. } => false,
+    }
+}
+
 /// Plain text of an item for copying.
 pub fn copy_text(item: &Item) -> Option<String> {
     match &item.kind {

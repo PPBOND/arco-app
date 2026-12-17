@@ -390,7 +390,7 @@ impl OpenThread {
             prepended: 0,
             relay: None,
             generation,
-            ops: ThreadOps::default(),
+            ops: ThreadOps::new(generation),
         }
     }
 
@@ -428,6 +428,7 @@ impl OpenThread {
         let queued = |queue_id: &String| queue.iter().any(|message| &message.id == queue_id);
         self.cancelling.retain(queued);
         self.steering.retain(queued);
+        self.ops.returned.retain(queued);
         self.queue = queue;
     }
 
@@ -955,6 +956,7 @@ impl Session {
         if self.thread.is_some() {
             self.reopen_thread();
         }
+        self.retry_git();
         self.recover_attempts();
     }
 
@@ -1152,6 +1154,8 @@ impl Session {
 
     fn merge_summaries(&mut self, summaries: Vec<ThreadSummary>) {
         for summary in summaries {
+            // `on_reply` strips stale answers, so a summary here means the host lists it again.
+            self.workbench.removals.remove(&summary.id);
             self.workbench.upserted(&summary);
             if let Some(thread) = self.thread.as_mut()
                 && thread.id == summary.id
@@ -1216,6 +1220,7 @@ impl Session {
             .find(|summary| summary.id == thread_id)
             .cloned();
         self.thread = Some(thread);
+        self.adopt_ops();
         self.touch();
         self.send_open(thread_id.to_owned(), generation);
     }
@@ -1494,20 +1499,13 @@ impl Session {
             ServerEvent::ThreadCompleted { thread } => self.merge_summaries(vec![thread]),
             ServerEvent::ThreadsUpserted { threads } => self.merge_summaries(threads),
             ServerEvent::ThreadsRemoved { thread_ids } => {
-                self.list
-                    .threads
-                    .retain(|summary| !thread_ids.contains(&summary.id));
-                self.active
-                    .retain(|summary| !thread_ids.contains(&summary.id));
-                self.recent
-                    .retain(|summary| !thread_ids.contains(&summary.id));
-                self.workbench.removed(&thread_ids);
-                if let Some(thread) = self
-                    .thread
-                    .take_if(|thread| thread_ids.contains(&thread.id))
-                    // A deletion this phone asked for is reported when the host answers it.
-                    && !self.workbench.changing.contains(&thread.id)
-                {
+                // A deletion this phone asked for is reported when the host answers it.
+                let announce = self.thread.as_ref().is_some_and(|thread| {
+                    thread_ids.contains(&thread.id) && !self.is_deleting(&thread.id)
+                });
+                // Closes the open conversation too; the app then returns to the list.
+                self.forget_threads(&thread_ids);
+                if announce {
                     self.notify(
                         NoticeKind::Info,
                         tr!(
@@ -1516,7 +1514,6 @@ impl Session {
                         ),
                     );
                 }
-                self.touch();
             }
             ServerEvent::AgentsUpdated { agents } => {
                 self.agents = agents;
@@ -1542,6 +1539,7 @@ impl Session {
         let Some(pending) = self.pending.remove(&id) else {
             return;
         };
+        let result = result.map(|reply| self.workbench.strip_removed(id, reply));
         match pending {
             Pending::Agents(generation) => {
                 if generation != self.home_generation {
@@ -2001,11 +1999,13 @@ impl Session {
         if !IMAGE_TYPES.contains(&mime_type) || bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             return Err(Refusal::BadImage);
         }
+        // Messages on their way back into this draft keep the room for their images.
+        let returning = self.returning_images(key);
         let draft = self.drafts.entry(key.to_owned()).or_default();
         if draft.is_locked() {
             return Err(Refusal::Busy);
         }
-        if draft.images.len() >= MAX_IMAGES {
+        if draft.images.len() + returning >= MAX_IMAGES {
             return Err(Refusal::TooManyImages);
         }
         draft.images.push(DraftImage {
@@ -2291,6 +2291,14 @@ impl Session {
     /// was meant for, under a new `clientMessageId`. The user confirmed the duplicate risk.
     pub fn resend_unknown(&mut self, key: &str) -> Result<(), Refusal> {
         self.ready()?;
+        // Like a first send, it waits for an edit or a file rewind of its conversation.
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.id == key && thread.ops.restoring())
+        {
+            return Err(Refusal::Busy);
+        }
         let attempt = self
             .drafts
             .get_mut(key)
@@ -2426,9 +2434,10 @@ impl Session {
         if !thread.queue.iter().any(|message| message.id == queue_id) {
             return Err(Refusal::NotQueued);
         }
-        if thread.steering.contains(queue_id) || !thread.cancelling.insert(queue_id.to_owned()) {
+        if thread.is_queue_busy(queue_id) {
             return Err(Refusal::Busy);
         }
+        thread.cancelling.insert(queue_id.to_owned());
         let params = ThreadQueueCancelParams {
             thread_id: thread.id.clone(),
             queue_id: queue_id.to_owned(),
@@ -2455,9 +2464,10 @@ impl Session {
         if !thread.queue.iter().any(|message| message.id == queue_id) {
             return Err(Refusal::NotQueued);
         }
-        if thread.cancelling.contains(queue_id) || !thread.steering.insert(queue_id.to_owned()) {
+        if thread.is_queue_busy(queue_id) {
             return Err(Refusal::Busy);
         }
+        thread.steering.insert(queue_id.to_owned());
         let params = ThreadQueueCancelParams {
             thread_id: thread.id.clone(),
             queue_id: queue_id.to_owned(),
@@ -2967,8 +2977,8 @@ mod work;
 #[path = "thread_ops.rs"]
 mod thread_ops;
 pub use thread_ops::{
-    Children, Find, ItemActions, MENTION_FILES, Mentions, Rewind, RewindPhase, Side, SideEntry,
-    Suggestion, ThreadOps, accept_mention, mention_at,
+    Children, EditFrom, Find, ItemActions, MENTION_FILES, Mentions, Rewind, RewindPhase, Side,
+    SideEntry, Suggestion, ThreadOps, accept_mention, mention_at,
 };
 
 fn attempt_key(target: &Target) -> String {

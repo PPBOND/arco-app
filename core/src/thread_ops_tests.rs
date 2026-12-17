@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{
     net::NetEvent,
-    session::{Draft, NoticeKind, Refusal, SendMode, Session},
+    session::{Attempt, Delivery, Draft, NoticeKind, Refusal, SendMode, Session, Target},
 };
 
 const THREAD: &str = "fake:a";
@@ -254,6 +254,56 @@ fn ops(session: &Session) -> &ThreadOps {
     &session.thread.as_ref().unwrap().ops
 }
 
+/// Leaves the conversation and opens it again with the same history, as a new opening.
+fn reopen(session: &mut Session, thread: ThreadSummary) {
+    session.close_thread();
+    session.open_thread(&thread.id);
+    let (id, _) = request(&sent(session), "threads.open");
+    reply(
+        session,
+        id,
+        Ok(Reply::ThreadOpen(Box::new(snapshot(
+            history(),
+            thread,
+            false,
+        )))),
+    );
+}
+
+/// Applies one event of the open conversation.
+fn thread_event(session: &mut Session, seq: u64, event: ThreadEvent) {
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::Thread {
+        thread_id: THREAD.into(),
+        seq,
+        event,
+    })));
+}
+
+/// Asks to edit from `item_id` and confirms at once.
+fn edit_now(session: &mut Session, item_id: &str) -> Result<(), Refusal> {
+    let edit = session.ask_edit(item_id)?;
+    session.edit_from(&edit)
+}
+
+fn text(text: &str) -> Vec<ContentBlock> {
+    vec![ContentBlock::Text { text: text.into() }]
+}
+
+fn image() -> ContentBlock {
+    ContentBlock::Image {
+        mime_type: "image/png".into(),
+        data: Some("iVBORw==".into()),
+        uri: None,
+    }
+}
+
+/// A message with `count` inline images.
+fn with_images(words: &str, count: usize) -> Vec<ContentBlock> {
+    let mut content = text(words);
+    content.extend(std::iter::repeat_n(image(), count));
+    content
+}
+
 fn notices(session: &mut Session) -> Vec<(NoticeKind, String)> {
     session
         .take_notices()
@@ -373,8 +423,8 @@ fn a_fork_opens_on_this_screen_or_is_released() {
 fn editing_from_a_message_takes_it_out_and_back_into_the_composer() {
     let mut session = viewing(history());
     session.set_draft_text(THREAD, "typed meanwhile");
-    assert_eq!(session.edit_from("u3"), Err(Refusal::Unsupported));
-    session.edit_from("u2").unwrap();
+    assert_eq!(session.ask_edit("u3"), Err(Refusal::Unsupported));
+    edit_now(&mut session, "u2").unwrap();
     let (id, params) = request(&sent(&mut session), "threads.rollback");
     // The newest message on screen guards against a turn that arrived meanwhile.
     assert_eq!(
@@ -394,7 +444,7 @@ fn editing_from_a_message_takes_it_out_and_back_into_the_composer() {
 
     // A refusal leaves the draft alone; a lost answer keeps the text safe in the composer.
     let mut session = viewing(history());
-    session.edit_from("u1").unwrap();
+    edit_now(&mut session, "u1").unwrap();
     let (id, _) = request(&sent(&mut session), "threads.rollback");
     reply(&mut session, id, Err(rpc_error(ErrorCode::BadRequest)));
     assert!(
@@ -403,7 +453,7 @@ fn editing_from_a_message_takes_it_out_and_back_into_the_composer() {
             .is_none_or(|draft| draft.text.is_empty())
     );
     assert_eq!(notices(&mut session)[0].0, NoticeKind::Error);
-    session.edit_from("u1").unwrap();
+    edit_now(&mut session, "u1").unwrap();
     let (id, _) = request(&sent(&mut session), "threads.rollback");
     reply(&mut session, id, Err(Failure::Disconnected));
     assert_eq!(session.draft(THREAD).unwrap().text, "First");
@@ -414,7 +464,48 @@ fn editing_from_a_message_takes_it_out_and_back_into_the_composer() {
         summary(THREAD, ThreadStatus::Running),
         false,
     );
-    assert_eq!(running.edit_from("u2"), Err(Refusal::Running));
+    assert_eq!(running.ask_edit("u2"), Err(Refusal::Running));
+}
+
+#[test]
+fn an_edit_confirmed_after_a_newer_turn_names_the_message_seen_when_asked() {
+    let mut session = viewing(history());
+    let edit = session.ask_edit("u2").unwrap();
+    assert_eq!(edit.last_seen, "u3");
+    // While the question is open the computer sends u4 and its turn ends.
+    let mut running = summary(THREAD, ThreadStatus::Running);
+    running.updated_at = 2;
+    thread_event(&mut session, 2, ThreadEvent::Summary { thread: running });
+    thread_event(
+        &mut session,
+        3,
+        ThreadEvent::ItemAdded {
+            item: user("u4", 8, "t3", "From the desk"),
+        },
+    );
+    thread_event(
+        &mut session,
+        4,
+        ThreadEvent::ItemAdded {
+            item: end("e3", 9, "t3"),
+        },
+    );
+    let mut idle = summary(THREAD, ThreadStatus::Idle);
+    idle.updated_at = 3;
+    thread_event(&mut session, 5, ThreadEvent::Summary { thread: idle });
+    sent(&mut session);
+    // The confirmation still names u3, so the host refuses instead of taking u4 out too.
+    session.edit_from(&edit).unwrap();
+    let (_, params) = request(&sent(&mut session), "threads.rollback");
+    assert_eq!(params["lastSeenUserMessageId"], "u3");
+    assert_eq!(params["beforeTurnId"], "t2");
+
+    // A confirmation for another conversation is refused on the phone.
+    let mut other = viewing(history());
+    let mut elsewhere = other.ask_edit("u2").unwrap();
+    elsewhere.thread_id = "fake:other".into();
+    assert_eq!(other.edit_from(&elsewhere), Err(Refusal::Gone));
+    assert!(sent(&mut other).is_empty());
 }
 
 #[test]
@@ -448,7 +539,7 @@ fn restored_content_keeps_its_files_and_images() {
         ),
         end("e1", 2, "t1"),
     ]);
-    session.edit_from("u1").unwrap();
+    edit_now(&mut session, "u1").unwrap();
     let (id, _) = request(&sent(&mut session), "threads.rollback");
     reply(&mut session, id, Ok(Reply::Empty));
     let draft = session.draft(THREAD).unwrap();
@@ -464,7 +555,9 @@ fn restored_content_keeps_its_files_and_images() {
     );
 }
 
-fn preview(can_rewind: bool, skipped_links: u64) -> RewindFilesResult {
+/// What a check (`dryRun: true`) reports: the files a rewind would change. A check never
+/// skips links.
+fn preview(can_rewind: bool) -> RewindFilesResult {
     RewindFilesResult {
         can_rewind,
         dry_run: true,
@@ -472,45 +565,69 @@ fn preview(can_rewind: bool, skipped_links: u64) -> RewindFilesResult {
         files_changed: vec!["src/a.rs".into()],
         insertions: Some(3),
         deletions: Some(1),
+        skipped_links: 0,
+    }
+}
+
+/// What a real rewind (`dryRun: false`) reports: the files are back, except for those a link
+/// in their path made unsafe to restore.
+fn rewound(skipped_links: u64) -> RewindFilesResult {
+    RewindFilesResult {
+        can_rewind: true,
+        dry_run: false,
+        error: None,
+        files_changed: vec!["src/a.rs".into()],
+        insertions: Some(3),
+        deletions: Some(1),
         skipped_links,
     }
+}
+
+fn rewind_phase(session: &Session) -> Option<RewindPhase> {
+    ops(session)
+        .rewind
+        .as_ref()
+        .map(|rewind| rewind.phase.clone())
+}
+
+/// Checks the rewind to `item_id` and confirms it; returns the ID of the real rewind.
+fn rewinding(session: &mut Session, item_id: &str) -> u64 {
+    session.begin_rewind(item_id).unwrap();
+    let (id, _) = request(&sent(session), "threads.rewindFiles");
+    reply(session, id, Ok(Reply::RewindFiles(preview(true))));
+    session.confirm_rewind().unwrap();
+    let (id, params) = request(&sent(session), "threads.rewindFiles");
+    assert_eq!(params["dryRun"], false);
+    id
 }
 
 #[test]
 fn file_rewind_checks_first_and_reports_how_it_ended() {
     let mut session = viewing(history());
     session.begin_rewind("u2").unwrap();
-    assert_eq!(
-        ops(&session).rewind.as_ref().unwrap().phase,
-        RewindPhase::Checking
-    );
+    assert_eq!(rewind_phase(&session), Some(RewindPhase::Checking));
     assert_eq!(session.confirm_rewind(), Err(Refusal::Busy));
     let (id, params) = request(&sent(&mut session), "threads.rewindFiles");
     assert_eq!(
         params,
         json!({"threadId": THREAD, "userMessageId": "u2", "dryRun": true, "displaysSkippedLinks": true})
     );
-    reply(&mut session, id, Ok(Reply::RewindFiles(preview(true, 0))));
+    reply(&mut session, id, Ok(Reply::RewindFiles(preview(true))));
     assert_eq!(
-        ops(&session).rewind.as_ref().unwrap().phase,
-        RewindPhase::Ready(Some(preview(true, 0)))
+        rewind_phase(&session),
+        Some(RewindPhase::Ready(Some(preview(true))))
     );
     session.confirm_rewind().unwrap();
     let (id, params) = request(&sent(&mut session), "threads.rewindFiles");
     assert_eq!(params["dryRun"], false);
-    reply(&mut session, id, Ok(Reply::RewindFiles(preview(true, 2))));
-    assert_eq!(
-        ops(&session).rewind.as_ref().unwrap().phase,
-        RewindPhase::Skipped(2)
-    );
+    // Skipped links: the files are back except those, and the dialog says which.
+    reply(&mut session, id, Ok(Reply::RewindFiles(rewound(2))));
+    assert_eq!(rewind_phase(&session), Some(RewindPhase::Skipped(2)));
+    assert!(!ops(&session).restoring());
 
     // Done: the dialog closes and says so.
-    session.begin_rewind("u1").unwrap();
-    let (id, _) = request(&sent(&mut session), "threads.rewindFiles");
-    reply(&mut session, id, Ok(Reply::RewindFiles(preview(true, 0))));
-    session.confirm_rewind().unwrap();
-    let (id, _) = request(&sent(&mut session), "threads.rewindFiles");
-    reply(&mut session, id, Ok(Reply::RewindFiles(preview(true, 0))));
+    let id = rewinding(&mut session, "u1");
+    reply(&mut session, id, Ok(Reply::RewindFiles(rewound(0))));
     assert!(ops(&session).rewind.is_none());
     assert!(
         notices(&mut session)
@@ -521,7 +638,7 @@ fn file_rewind_checks_first_and_reports_how_it_ended() {
     // No checkpoint: nothing to confirm.
     session.begin_rewind("u1").unwrap();
     let (id, _) = request(&sent(&mut session), "threads.rewindFiles");
-    reply(&mut session, id, Ok(Reply::RewindFiles(preview(false, 0))));
+    reply(&mut session, id, Ok(Reply::RewindFiles(preview(false))));
     assert_eq!(
         ops(&session).rewind.as_ref().unwrap().phase,
         RewindPhase::Failed("No checkpoint".into())
@@ -561,6 +678,121 @@ fn file_rewind_checks_first_and_reports_how_it_ended() {
 }
 
 #[test]
+fn a_rewind_answer_for_the_other_phase_or_a_lost_one_is_no_success() {
+    let mut session = viewing(history());
+    // A real rewind answered as a check: whether the files changed is unknown.
+    let id = rewinding(&mut session, "u2");
+    reply(&mut session, id, Ok(Reply::RewindFiles(preview(true))));
+    let Some(RewindPhase::Failed(reason)) = rewind_phase(&session) else {
+        panic!("{:?}", rewind_phase(&session));
+    };
+    assert!(reason.contains("请在电脑上查看"), "{reason}");
+    assert!(notices(&mut session).is_empty(), "no success is claimed");
+    assert!(!ops(&session).restoring());
+
+    // A check answered as a real rewind offers nothing to confirm.
+    session.close_rewind();
+    session.begin_rewind("u2").unwrap();
+    let (id, _) = request(&sent(&mut session), "threads.rewindFiles");
+    reply(&mut session, id, Ok(Reply::RewindFiles(rewound(0))));
+    assert!(matches!(
+        rewind_phase(&session),
+        Some(RewindPhase::Failed(_))
+    ));
+    assert_eq!(session.confirm_rewind(), Err(Refusal::Busy));
+    assert!(sent(&mut session).is_empty());
+
+    // A lost answer to a real rewind is reported as unknown, not as a failure or a success.
+    session.close_rewind();
+    let id = rewinding(&mut session, "u2");
+    reply(&mut session, id, Err(Failure::Disconnected));
+    let Some(RewindPhase::Failed(reason)) = rewind_phase(&session) else {
+        panic!("{:?}", rewind_phase(&session));
+    };
+    assert!(reason.contains("无法确认"), "{reason}");
+    assert!(!ops(&session).restoring());
+}
+
+#[test]
+fn a_real_rewind_keeps_sending_locked_after_its_dialog_closes() {
+    let mut session = viewing(history());
+    // An answer the host could not confirm waits on the draft.
+    session.import_drafts(
+        [(
+            THREAD.to_owned(),
+            Draft {
+                text: "Earlier".into(),
+                attempt: Some(Attempt {
+                    client_message_id: "m1".into(),
+                    content: text("Earlier"),
+                    target: Target::Send {
+                        thread_id: THREAD.into(),
+                    },
+                    delivery: Delivery::Unknown,
+                }),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    );
+    let id = rewinding(&mut session, "u2");
+    // The dialog offers no cancel while the rewind runs; closing it hides it only.
+    session.close_rewind();
+    assert!(ops(&session).rewind.is_none());
+    assert!(ops(&session).restoring());
+    assert_eq!(session.resend_unknown(THREAD), Err(Refusal::Busy));
+    assert_eq!(session.ask_edit("u2"), Err(Refusal::Busy));
+    // Opening the rewind again shows the one on its way and sends nothing.
+    session.begin_rewind("u1").unwrap();
+    let shown = ops(&session).rewind.clone().unwrap();
+    assert_eq!(
+        (shown.item_id.as_str(), &shown.phase),
+        ("u2", &RewindPhase::Rewinding)
+    );
+    assert_eq!(session.confirm_rewind(), Err(Refusal::Busy));
+    assert!(sent(&mut session).is_empty());
+    // The answer settles it in the dialog shown again, and sending is free.
+    reply(&mut session, id, Ok(Reply::RewindFiles(rewound(0))));
+    assert!(ops(&session).rewind.is_none());
+    assert!(!ops(&session).restoring());
+    session.resend_unknown(THREAD).unwrap();
+    assert_eq!(
+        methods(&sent(&mut session)),
+        ["threads.send"],
+        "the explicit resend goes now"
+    );
+
+    // With the dialog closed each ending is reported once, and every one unlocks.
+    let endings: [(Result<Reply, Failure>, NoticeKind, &str); 3] = [
+        (
+            Ok(Reply::RewindFiles(rewound(0))),
+            NoticeKind::Info,
+            "文件已恢复",
+        ),
+        (
+            Err(rpc_error(ErrorCode::BadRequest)),
+            NoticeKind::Error,
+            "没能恢复文件",
+        ),
+        (Err(Failure::Disconnected), NoticeKind::Error, "无法确认"),
+    ];
+    for (ending, kind, says) in endings {
+        let mut session = viewing(history());
+        let id = rewinding(&mut session, "u2");
+        session.close_rewind();
+        session.set_draft_text(THREAD, "Next");
+        assert_eq!(session.send(), Err(Refusal::Busy));
+        reply(&mut session, id, ending);
+        let told = notices(&mut session);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, kind);
+        assert!(told[0].1.contains(says), "{told:?}");
+        assert!(ops(&session).rewind.is_none());
+        session.send().unwrap();
+    }
+}
+
+#[test]
 fn side_questions_keep_their_answers_beside_the_conversation() {
     let mut session = viewing_with(
         capabilities(),
@@ -568,14 +800,14 @@ fn side_questions_keep_their_answers_beside_the_conversation() {
         summary(THREAD, ThreadStatus::Running),
         false,
     );
-    // A running turn is no obstacle.
+    // A running turn is no obstacle; the question goes exactly as typed.
     assert_eq!(session.ask_side("  "), Err(Refusal::Empty));
     session.ask_side(" Why? ").unwrap();
     session.ask_side("And?").unwrap();
     let requests = sent(&mut session);
     assert_eq!(
         requests[0].2,
-        json!({"threadId": THREAD, "question": "Why?"})
+        json!({"threadId": THREAD, "question": " Why? "})
     );
     reply(
         &mut session,
@@ -590,7 +822,7 @@ fn side_questions_keep_their_answers_beside_the_conversation() {
         })),
     );
     let entries = &ops(&session).side.entries;
-    assert_eq!(entries[0].question, "Why?");
+    assert_eq!(entries[0].question, " Why? ");
     assert_eq!(entries[0].answer, Some(Ok("Because.".into())));
     assert!(matches!(entries[1].answer, Some(Err(_))));
 
@@ -614,6 +846,46 @@ fn side_questions_keep_their_answers_beside_the_conversation() {
         false,
     );
     assert_eq!(plain.ask_side("Why?"), Err(Refusal::Unsupported));
+}
+
+#[test]
+fn the_side_question_field_belongs_to_its_conversation() {
+    let mut session = viewing(history());
+    session.set_side_text("Only about A");
+    // Another conversation starts with an empty field.
+    session.open_thread("fake:b");
+    let (id, _) = request(&sent(&mut session), "threads.open");
+    reply(
+        &mut session,
+        id,
+        Ok(Reply::ThreadOpen(Box::new(snapshot(
+            history(),
+            summary("fake:b", ThreadStatus::Idle),
+            false,
+        )))),
+    );
+    assert_eq!(ops(&session).side.input, "");
+
+    // A refused question stays in the field.
+    let question = "  Why this?\n    indented line  ";
+    session.set_side_text(question);
+    session.on_net(NetEvent::Offline {
+        reason: "gone".into(),
+        retry_in: std::time::Duration::from_secs(1),
+    });
+    assert_eq!(session.ask_side(question), Err(Refusal::Offline));
+    assert_eq!(ops(&session).side.input, question);
+    // Once on its way it leaves the field, sent exactly as typed.
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
+    sent(&mut session);
+    session.ask_side(question).unwrap();
+    assert_eq!(ops(&session).side.input, "");
+    let (_, params) = request(&sent(&mut session), "threads.sideQuestion");
+    assert_eq!(params["question"], question);
+    assert_eq!(ops(&session).side.entries[0].question, question);
 }
 
 #[test]
@@ -644,11 +916,11 @@ fn find_searches_one_query_at_a_time_and_jumps_to_older_matches() {
             matches: vec![found("u1", 1)],
         })),
     );
-    // The text typed meanwhile is searched next.
+    // The text typed meanwhile is searched next; the answer for "Fir" is not shown for it.
     let (id, params) = request(&sent(&mut session), "threads.find");
     assert_eq!(params["query"], "First");
     let find = ops(&session).find.as_ref().unwrap();
-    assert_eq!((find.matched.as_str(), find.matches.len()), ("Fir", 1));
+    assert!(find.shown().is_empty() && find.matches.is_empty());
     assert!(find.searching());
     reply(
         &mut session,
@@ -657,7 +929,10 @@ fn find_searches_one_query_at_a_time_and_jumps_to_older_matches() {
             matches: vec![found("u1", 1)],
         })),
     );
-    assert!(!ops(&session).find.as_ref().unwrap().searching());
+    let find = ops(&session).find.as_ref().unwrap();
+    assert!(!find.searching());
+    assert_eq!((find.matched.as_str(), find.shown().len()), ("First", 1));
+    assert!(session.is_shown_match("u1"));
 
     // A match on a page that is not loaded loads the pages up to it first.
     session.jump_to("u1", 1);
@@ -682,6 +957,48 @@ fn find_searches_one_query_at_a_time_and_jumps_to_older_matches() {
     assert!(!notices(&mut session).is_empty());
     session.close_find();
     assert!(ops(&session).find.is_none());
+}
+
+#[test]
+fn find_shows_only_answers_to_the_query_in_the_field() {
+    let found = |item_id: &str| {
+        Ok(Reply::Find(ThreadFindResult {
+            matches: vec![ThreadFindMatch {
+                item_id: item_id.into(),
+                ordinal: 1,
+                count: 1,
+            }],
+        }))
+    };
+    // abc, cleared before its answer: the late answer lists nothing and cannot be tapped.
+    let mut session = viewing(history());
+    session.open_find();
+    session.find_text("abc");
+    let (id, _) = request(&sent(&mut session), "threads.find");
+    session.find_text("");
+    reply(&mut session, id, found("u1"));
+    let find = ops(&session).find.as_ref().unwrap();
+    assert!(find.matches.is_empty() && find.shown().is_empty());
+    assert!(!session.is_shown_match("u1"));
+    assert!(sent(&mut session).is_empty());
+
+    // A, then B, and B fails: A's matches never show under B, only B's error does.
+    session.find_text("A");
+    let (first, _) = request(&sent(&mut session), "threads.find");
+    session.find_text("B");
+    reply(&mut session, first, found("u1"));
+    assert!(ops(&session).find.as_ref().unwrap().shown().is_empty());
+    let (second, params) = request(&sent(&mut session), "threads.find");
+    assert_eq!(params["query"], "B");
+    reply(&mut session, second, Err(rpc_error(ErrorCode::Internal)));
+    let find = ops(&session).find.as_ref().unwrap();
+    assert!(find.error.is_some());
+    assert!(find.shown().is_empty());
+    assert!(!session.is_shown_match("u1"));
+    // Typing again drops the old error and searches the new text.
+    session.find_text("Bc");
+    assert!(ops(&session).find.as_ref().unwrap().error.is_none());
+    assert_eq!(methods(&sent(&mut session)), ["threads.find"]);
 }
 
 #[test]
@@ -718,7 +1035,6 @@ fn with_queue(session: &mut Session, queue: Vec<QueuedMessage>) {
 #[test]
 fn a_queued_message_goes_back_into_the_composer() {
     let mut session = viewing(history());
-    let text = |text: &str| vec![ContentBlock::Text { text: text.into() }];
     with_queue(
         &mut session,
         vec![
@@ -731,6 +1047,7 @@ fn a_queued_message_goes_back_into_the_composer() {
                     uri: Some("https://example.test/a.png".into()),
                 }],
             ),
+            queued("q3", text("Elsewhere")),
         ],
     );
     assert_eq!(session.edit_queued("q2"), Err(Refusal::ImageLost));
@@ -744,10 +1061,21 @@ fn a_queued_message_goes_back_into_the_composer() {
     reply(&mut session, id, Ok(Reply::Empty));
     assert_eq!(session.draft(THREAD).unwrap().text, "Queued\n\ndraft");
     assert!(ops(&session).editing.is_empty());
+    // Back in the draft, it can be sent; its queue row stays locked until the queue drops it.
+    assert!(!ops(&session).restoring());
+    assert_eq!(session.edit_queued("q1"), Err(Refusal::Busy));
+    thread_event(
+        &mut session,
+        3,
+        ThreadEvent::Queue {
+            messages: vec![queued("q3", text("Elsewhere"))],
+        },
+    );
+    assert!(!session.thread.as_ref().unwrap().is_queue_busy("q1"));
 
-    // Gone from the queue already: nothing comes back.
+    // Gone from the queue already: nothing comes back, and the row unlocks at once.
     session.set_draft_text(THREAD, "");
-    session.edit_queued("q1").unwrap();
+    session.edit_queued("q3").unwrap();
     let (id, _) = request(&sent(&mut session), "threads.editQueued");
     reply(&mut session, id, Err(rpc_error(ErrorCode::NotFound)));
     assert_eq!(session.draft(THREAD).unwrap().text, "");
@@ -755,12 +1083,145 @@ fn a_queued_message_goes_back_into_the_composer() {
         notices(&mut session).last().unwrap().1,
         Refusal::NotQueued.to_string()
     );
-    // A lost answer keeps the text in the composer and says to check.
-    session.edit_queued("q1").unwrap();
+    assert!(!session.thread.as_ref().unwrap().is_queue_busy("q3"));
+    // A lost answer keeps the text in the composer and says to check; the row stays usable.
+    session.edit_queued("q3").unwrap();
     let (id, _) = request(&sent(&mut session), "threads.editQueued");
     reply(&mut session, id, Err(Failure::Disconnected));
-    assert_eq!(session.draft(THREAD).unwrap().text, "Queued");
+    assert_eq!(session.draft(THREAD).unwrap().text, "Elsewhere");
     assert_eq!(notices(&mut session).last().unwrap().0, NoticeKind::Info);
+    assert!(!session.thread.as_ref().unwrap().is_queue_busy("q3"));
+}
+
+#[test]
+fn a_queue_entry_taken_back_stays_locked_until_the_queue_drops_it() {
+    let running = || {
+        let mut session = viewing_with(
+            capabilities(),
+            history(),
+            summary(THREAD, ThreadStatus::Running),
+            false,
+        );
+        session.agents[0].capabilities.mid_turn_input = true;
+        with_queue(
+            &mut session,
+            vec![queued("q1", text("One")), queued("q2", text("Two"))],
+        );
+        session
+    };
+    // Repeated taps and the other two operations wait for the take-back on its way.
+    let mut session = running();
+    session.edit_queued("q1").unwrap();
+    assert_eq!(session.edit_queued("q1"), Err(Refusal::Busy));
+    assert_eq!(session.cancel_queued("q1"), Err(Refusal::Busy));
+    assert_eq!(session.steer_queued("q1"), Err(Refusal::Busy));
+    assert_eq!(methods(&sent(&mut session)), ["threads.editQueued"]);
+    // ...and a take-back waits for a cancel or a steer on its way.
+    session.cancel_queued("q2").unwrap();
+    assert_eq!(session.edit_queued("q2"), Err(Refusal::Busy));
+
+    // The answer first: the row stays locked until the queue update drops it.
+    let mut session = running();
+    session.edit_queued("q1").unwrap();
+    let (id, _) = request(&sent(&mut session), "threads.editQueued");
+    reply(&mut session, id, Ok(Reply::Empty));
+    for refused in [
+        session.edit_queued("q1"),
+        session.cancel_queued("q1"),
+        session.steer_queued("q1"),
+    ] {
+        assert_eq!(refused, Err(Refusal::Busy));
+    }
+    assert!(sent(&mut session).is_empty());
+    thread_event(
+        &mut session,
+        3,
+        ThreadEvent::Queue {
+            messages: vec![queued("q2", text("Two"))],
+        },
+    );
+    assert!(!session.thread.as_ref().unwrap().is_queue_busy("q1"));
+    assert_eq!(session.edit_queued("q1"), Err(Refusal::NotQueued));
+    assert_eq!(session.draft(THREAD).unwrap().text, "One");
+
+    // The queue update first: nothing is left to lock when the answer arrives.
+    let mut session = running();
+    session.edit_queued("q1").unwrap();
+    let (id, _) = request(&sent(&mut session), "threads.editQueued");
+    thread_event(
+        &mut session,
+        3,
+        ThreadEvent::Queue {
+            messages: vec![queued("q2", text("Two"))],
+        },
+    );
+    assert!(ops(&session).restoring(), "still on its way");
+    reply(&mut session, id, Ok(Reply::Empty));
+    assert!(!session.thread.as_ref().unwrap().is_queue_busy("q1"));
+    assert!(!ops(&session).restoring());
+    assert_eq!(session.draft(THREAD).unwrap().text, "One");
+}
+
+#[test]
+fn messages_taken_back_keep_room_for_their_images() {
+    let session_with = |queue: Vec<QueuedMessage>| {
+        let mut session = viewing(history());
+        with_queue(&mut session, queue);
+        session
+    };
+    // 3 + 3: the second does not fit beside the first and stays queued.
+    let mut session = session_with(vec![
+        queued("q1", with_images("One", 3)),
+        queued("q2", with_images("Two", 3)),
+    ]);
+    session.edit_queued("q1").unwrap();
+    let (first, _) = request(&sent(&mut session), "threads.editQueued");
+    assert_eq!(session.edit_queued("q2"), Err(Refusal::ImageLost));
+    assert!(sent(&mut session).is_empty(), "q2 stays in the queue");
+    reply(&mut session, first, Ok(Reply::Empty));
+    assert_eq!(session.draft(THREAD).unwrap().images.len(), 3);
+    assert!(notices(&mut session).is_empty(), "no image was lost");
+
+    // 3 + 1: both fit, and all four come back.
+    let mut session = session_with(vec![
+        queued("q1", with_images("One", 3)),
+        queued("q2", with_images("Two", 1)),
+    ]);
+    session.edit_queued("q1").unwrap();
+    session.edit_queued("q2").unwrap();
+    let requests = sent(&mut session);
+    assert_eq!(
+        methods(&requests),
+        ["threads.editQueued", "threads.editQueued"]
+    );
+    // Their room is taken until they arrive.
+    assert_eq!(
+        session.attach_image(THREAD, "image/png", b"new"),
+        Err(Refusal::TooManyImages)
+    );
+    reply(&mut session, requests[1].0, Ok(Reply::Empty));
+    reply(&mut session, requests[0].0, Ok(Reply::Empty));
+    let draft = session.draft(THREAD).unwrap();
+    assert_eq!(draft.images.len(), 4);
+    assert_eq!(draft.text, "One\n\nTwo");
+    assert!(notices(&mut session).is_empty(), "no image was lost");
+
+    // An image added while one with three is on its way takes the last free place only.
+    let mut session = session_with(vec![queued("q1", with_images("One", 3))]);
+    session.edit_queued("q1").unwrap();
+    let (id, _) = request(&sent(&mut session), "threads.editQueued");
+    session.attach_image(THREAD, "image/png", b"new").unwrap();
+    assert_eq!(
+        session.attach_image(THREAD, "image/png", b"more"),
+        Err(Refusal::TooManyImages)
+    );
+    // Typing is not limited meanwhile.
+    session.set_draft_text(THREAD, "typed");
+    reply(&mut session, id, Ok(Reply::Empty));
+    let draft = session.draft(THREAD).unwrap();
+    assert_eq!(draft.images.len(), 4);
+    assert_eq!(draft.text, "One\n\ntyped");
+    assert!(notices(&mut session).is_empty(), "no image was lost");
 }
 
 #[test]
@@ -855,18 +1316,98 @@ fn sub_conversations_are_listed_by_their_parent() {
     let children = ops(&session).children.as_ref().unwrap();
     assert!(!children.loading);
     assert_eq!(children.threads[0].id, "fake:child");
+    assert_eq!(children.next_cursor, None);
+}
+
+fn child(index: usize) -> ThreadSummary {
+    let mut child = summary(&format!("fake:child{index}"), ThreadStatus::Idle);
+    child.parent = Some(arco_proto::ThreadParent {
+        thread_id: THREAD.into(),
+        call_id: None,
+        confidence: arco_proto::LinkConfidence::Exact,
+    });
+    child
+}
+
+fn children_page(indexes: std::ops::Range<usize>, next: Option<&str>) -> Result<Reply, Failure> {
+    Ok(Reply::ThreadsList(ThreadsListResult {
+        threads: indexes.map(child).collect(),
+        next_cursor: next.map(str::to_owned),
+    }))
+}
+
+#[test]
+fn sub_conversations_load_page_by_page() {
+    let mut session = viewing(history());
+    session.more_children();
+    assert!(sent(&mut session).is_empty(), "nothing listed yet");
+    session.show_children();
+    let (id, _) = request(&sent(&mut session), "threads.list");
+    reply(&mut session, id, children_page(0..50, Some("page-2")));
+    let children = ops(&session).children.as_ref().unwrap();
+    assert_eq!(children.threads.len(), 50);
+    assert_eq!(children.next_cursor.as_deref(), Some("page-2"));
+
+    // The 51st arrives with the next page; one listed again is not listed twice.
+    session.more_children();
+    session.more_children();
+    let requests = sent(&mut session);
+    assert_eq!(methods(&requests), ["threads.list"], "one page at a time");
+    assert_eq!(requests[0].2["parentId"], THREAD);
+    assert_eq!(requests[0].2["cursor"], "page-2");
+    reply(&mut session, requests[0].0, children_page(49..51, None));
+    let children = ops(&session).children.as_ref().unwrap();
+    assert_eq!(children.threads.len(), 51);
+    assert_eq!(children.threads[50].id, "fake:child50");
+    assert_eq!(children.next_cursor, None);
+    session.more_children();
+    assert!(sent(&mut session).is_empty(), "no more pages");
+
+    // A page that arrives after the parent changed, or after it opened again, is dropped.
+    let mut session = viewing(history());
+    session.show_children();
+    let (id, _) = request(&sent(&mut session), "threads.list");
+    reply(&mut session, id, children_page(0..50, Some("page-2")));
+    session.more_children();
+    let (late, _) = request(&sent(&mut session), "threads.list");
+    reopen(&mut session, summary(THREAD, ThreadStatus::Idle));
+    session.show_children();
+    let (fresh, _) = request(&sent(&mut session), "threads.list");
+    reply(&mut session, late, children_page(50..51, None));
+    let children = ops(&session).children.as_ref().unwrap();
+    assert!(children.loading && children.threads.is_empty());
+    reply(&mut session, fresh, children_page(0..2, None));
+    assert_eq!(ops(&session).children.as_ref().unwrap().threads.len(), 2);
+}
+
+/// A connected, visible session showing `THREAD` after its turn failed.
+fn viewing_failure() -> (Session, ThreadSummary) {
+    let mut failed = summary(THREAD, ThreadStatus::Error);
+    failed.unseen_failure_id = Some("failure-1".into());
+    let session = viewing_with(capabilities(), history(), failed.clone(), false);
+    (session, failed)
 }
 
 #[test]
 fn a_failure_on_screen_is_acknowledged_once() {
-    let mut failed = summary(THREAD, ThreadStatus::Error);
-    failed.unseen_failure_id = Some("failure-1".into());
-    let mut session = Session::new("device-1");
-    session.on_net(NetEvent::Ready {
-        info: info(),
-        device_id: None,
-    });
-    session.agents = vec![agent(capabilities())];
+    let (mut session, failed) = viewing_failure();
+    // Events alone do not tell the host: only the chat screen knows the failure is in view.
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
+        threads: vec![failed.clone()],
+    })));
+    assert!(sent(&mut session).is_empty());
+    assert_eq!(session.unacknowledged_failure(), Some("failure-1"));
+    session.acknowledge_seen_failure();
+    let (id, params) = request(&sent(&mut session), "threads.acknowledgeFailure");
+    assert_eq!(
+        params,
+        json!({"threadId": THREAD, "failureId": "failure-1"})
+    );
+    // Drawing again, or opening the conversation again while the answer is on its way, does
+    // not ask again.
+    session.acknowledge_seen_failure();
+    assert!(sent(&mut session).is_empty());
+    session.close_thread();
     session.open_thread(THREAD);
     let (open, _) = request(&sent(&mut session), "threads.open");
     reply(
@@ -878,15 +1419,8 @@ fn a_failure_on_screen_is_acknowledged_once() {
             false,
         )))),
     );
-    let (id, params) = request(&sent(&mut session), "threads.acknowledgeFailure");
-    assert_eq!(
-        params,
-        json!({"threadId": THREAD, "failureId": "failure-1"})
-    );
-    // Further events do not ask again.
-    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
-        threads: vec![failed.clone()],
-    })));
+    assert_eq!(session.unacknowledged_failure(), None);
+    session.acknowledge_seen_failure();
     assert!(sent(&mut session).is_empty());
     let mut seen = failed.clone();
     seen.unseen_failure_id = None;
@@ -899,34 +1433,24 @@ fn a_failure_on_screen_is_acknowledged_once() {
     assert_eq!(shown.unseen_failure_id, None);
 
     // In the background the user sees nothing; a lost request is asked again later.
-    let mut hidden = Session::new("device-1");
-    hidden.on_net(NetEvent::Ready {
-        info: info(),
-        device_id: None,
-    });
+    let (mut hidden, failed) = viewing_failure();
     hidden.set_visible(false);
-    hidden.open_thread(THREAD);
-    let (open, _) = request(&sent(&mut hidden), "threads.open");
-    reply(
-        &mut hidden,
-        open,
-        Ok(Reply::ThreadOpen(Box::new(snapshot(
-            history(),
-            failed.clone(),
-            false,
-        )))),
-    );
+    sent(&mut hidden);
+    assert_eq!(hidden.unacknowledged_failure(), None);
+    hidden.acknowledge_seen_failure();
     assert!(!methods(&sent(&mut hidden)).contains(&"threads.acknowledgeFailure"));
     hidden.set_visible(true);
-    let upsert = |session: &mut Session| {
-        session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
-            threads: vec![failed.clone()],
-        })));
-    };
-    upsert(&mut hidden);
+    hidden.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
+        threads: vec![failed.clone()],
+    })));
+    assert!(
+        !methods(&sent(&mut hidden)).contains(&"threads.acknowledgeFailure"),
+        "not until the screen shows it"
+    );
+    hidden.acknowledge_seen_failure();
     let (id, _) = request(&sent(&mut hidden), "threads.acknowledgeFailure");
     reply(&mut hidden, id, Err(Failure::NotSent));
-    upsert(&mut hidden);
+    hidden.acknowledge_seen_failure();
     assert!(methods(&sent(&mut hidden)).contains(&"threads.acknowledgeFailure"));
 }
 
@@ -940,8 +1464,172 @@ fn drafts_stay_untouched_when_nothing_comes_back() {
             .map(|draft: &Draft| draft.text.as_str()),
         Some("mine")
     );
-    session.edit_from("u2").unwrap();
+    edit_now(&mut session, "u2").unwrap();
     let (id, _) = request(&sent(&mut session), "threads.rollback");
     reply(&mut session, id, Err(rpc_error(ErrorCode::Busy)));
     assert_eq!(session.draft(THREAD).unwrap().text, "mine");
+}
+
+#[test]
+fn a_conversation_opened_again_ignores_answers_to_the_earlier_opening() {
+    let idle = || summary(THREAD, ThreadStatus::Idle);
+    let checked = |file: &str| {
+        let mut result = preview(true);
+        result.files_changed = vec![file.into()];
+        Ok(Reply::RewindFiles(result))
+    };
+    // The earlier check answers first, then the new one; and the other way round.
+    for earlier_first in [true, false] {
+        let mut session = viewing(history());
+        session.begin_rewind("u1").unwrap();
+        let (earlier, _) = request(&sent(&mut session), "threads.rewindFiles");
+        reopen(&mut session, idle());
+        session.begin_rewind("u2").unwrap();
+        let (later, _) = request(&sent(&mut session), "threads.rewindFiles");
+        if earlier_first {
+            reply(&mut session, earlier, checked("for-u1.rs"));
+            assert_eq!(rewind_phase(&session), Some(RewindPhase::Checking));
+            reply(&mut session, later, checked("for-u2.rs"));
+        } else {
+            reply(&mut session, later, checked("for-u2.rs"));
+            reply(&mut session, earlier, checked("for-u1.rs"));
+        }
+        let Some(RewindPhase::Ready(Some(shown))) = rewind_phase(&session) else {
+            panic!("{:?}", rewind_phase(&session));
+        };
+        assert_eq!(shown.files_changed, ["for-u2.rs"]);
+        // Confirming rewinds what the dialog shows, to u2.
+        session.confirm_rewind().unwrap();
+        let (_, params) = request(&sent(&mut session), "threads.rewindFiles");
+        assert_eq!(params["userMessageId"], "u2");
+    }
+
+    // A side question, a find and a fork of the earlier opening stay with it.
+    let mut session = viewing(history());
+    session.ask_side("Earlier?").unwrap();
+    session.open_find();
+    session.find_text("First");
+    session.fork(None).unwrap();
+    let requests = sent(&mut session);
+    reopen(&mut session, idle());
+    session.ask_side("Later?").unwrap();
+    session.open_find();
+    session.find_text("First");
+    let (find, _) = request(&sent(&mut session), "threads.find");
+    let (side, _) = request(&requests, "threads.sideQuestion");
+    reply(
+        &mut session,
+        side,
+        Ok(Reply::SideAnswer(ThreadSideQuestionResult {
+            answer: "For the earlier one.".into(),
+        })),
+    );
+    assert_eq!(ops(&session).side.entries[0].answer, None);
+    let (old_find, _) = request(&requests, "threads.find");
+    reply(
+        &mut session,
+        old_find,
+        Ok(Reply::Find(ThreadFindResult {
+            matches: vec![ThreadFindMatch {
+                item_id: "u1".into(),
+                ordinal: 1,
+                count: 1,
+            }],
+        })),
+    );
+    let find_now = ops(&session).find.as_ref().unwrap();
+    assert!(find_now.searching() && find_now.matches.is_empty());
+    reply(
+        &mut session,
+        find,
+        Ok(Reply::Find(ThreadFindResult {
+            matches: Vec::new(),
+        })),
+    );
+    let (fork, _) = request(&requests, "threads.fork");
+    reply(
+        &mut session,
+        fork,
+        Ok(Reply::Thread(ThreadResult {
+            thread: summary("fake:fork", ThreadStatus::Idle),
+        })),
+    );
+    assert_eq!(session.take_forked(), None, "the screen does not move");
+    let (_, params) = request(&sent(&mut session), "threads.close");
+    assert_eq!(params["threadId"], "fake:fork");
+}
+
+#[test]
+fn edits_of_an_earlier_opening_still_settle_and_lock_sending() {
+    let mut session = viewing(history());
+    with_queue(&mut session, vec![queued("q1", text("Queued"))]);
+    session.edit_queued("q1").unwrap();
+    let (taken, _) = request(&sent(&mut session), "threads.editQueued");
+    reopen(&mut session, summary(THREAD, ThreadStatus::Idle));
+    // The new opening waits for it too.
+    session.set_draft_text(THREAD, "typed");
+    assert!(ops(&session).restoring());
+    assert_eq!(session.send(), Err(Refusal::Busy));
+    reply(&mut session, taken, Ok(Reply::Empty));
+    assert!(!ops(&session).restoring());
+    assert_eq!(session.draft(THREAD).unwrap().text, "Queued\n\ntyped");
+
+    // An edit from a message settles in the draft even if the user left meanwhile.
+    edit_now(&mut session, "u2").unwrap();
+    let (edit, _) = request(&sent(&mut session), "threads.rollback");
+    session.close_thread();
+    sent(&mut session);
+    reply(&mut session, edit, Ok(Reply::Empty));
+    assert_eq!(
+        session.draft(THREAD).unwrap().text,
+        "Second\n\nQueued\n\ntyped"
+    );
+    assert!(sent(&mut session).is_empty(), "nothing reloads off screen");
+}
+
+#[test]
+fn settling_before_a_disconnect_puts_unanswered_edits_back_into_the_drafts() {
+    // The host carried out the edit, but its answer never reached the phone.
+    let mut session = viewing(history());
+    session.set_draft_text(THREAD, "typed");
+    edit_now(&mut session, "u2").unwrap();
+    request(&sent(&mut session), "threads.rollback");
+    session.settle_unanswered();
+    assert!(sent(&mut session).is_empty(), "nothing is sent again");
+    assert_eq!(session.draft(THREAD).unwrap().text, "Second\n\ntyped");
+    assert_eq!(notices(&mut session)[0].0, NoticeKind::Info);
+    assert!(!ops(&session).restoring());
+    // A reconnect starts a new session from the drafts saved then, without resending.
+    let saved = session.export_drafts();
+    let mut again = Session::new("device-1");
+    again.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
+    again.import_drafts(saved);
+    assert_eq!(again.draft(THREAD).unwrap().text, "Second\n\ntyped");
+    let methods_now = methods(&sent(&mut again))
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert!(
+        !methods_now.iter().any(|method| [
+            "threads.send",
+            "threads.rollback",
+            "threads.editQueued"
+        ]
+        .contains(&method.as_str())),
+        "{methods_now:?}"
+    );
+
+    // The same for a queued message taken back.
+    let mut session = viewing(history());
+    with_queue(&mut session, vec![queued("q1", with_images("Queued", 1))]);
+    session.edit_queued("q1").unwrap();
+    request(&sent(&mut session), "threads.editQueued");
+    session.settle_unanswered();
+    let draft = session.draft(THREAD).unwrap();
+    assert_eq!((draft.text.as_str(), draft.images.len()), ("Queued", 1));
+    assert!(session.export_drafts().contains_key(THREAD));
+    assert_eq!(notices(&mut session)[0].0, NoticeKind::Info);
 }

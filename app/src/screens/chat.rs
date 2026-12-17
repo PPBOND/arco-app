@@ -28,7 +28,7 @@ use crate::{
     },
     screens::{
         chat_actions::{self, ChatAction, FindRow, SideRow},
-        sheet::{self, SheetHit},
+        sheet::{self, SheetHit, SheetRow},
     },
     state::{AppAction, AppState, ImageKey, Picker},
     style,
@@ -135,6 +135,13 @@ pub struct ChatScreen {
     view: View,
     #[rust]
     filled: Option<(u64, u64)>,
+    /// The sheet's rows, rebuilt only when the app or the session changed: a line's menu reads
+    /// the history to decide what it offers, too much for every frame of a scroll.
+    #[rust]
+    sheet_rows: Vec<SheetRow>,
+    /// The app and session revisions the rows were built at.
+    #[rust]
+    sheet_built: Option<(u64, u64)>,
     /// What each sheet row did when it was last drawn.
     #[rust]
     sheet_hits: Vec<SheetHit>,
@@ -538,11 +545,13 @@ impl Widget for ChatScreen {
         let mut controls_changed = false;
         if let Some(state) = scope.data.get::<AppState>()
             && let Some(session) = state.session()
-            && self.filled != Some((state.revision, session.controls_revision()))
         {
-            controls_changed = true;
-            self.fill(cx, state);
-            self.filled = Some((state.revision, session.controls_revision()));
+            self.build_sheet(cx, state, session);
+            if self.filled != Some((state.revision, session.controls_revision())) {
+                controls_changed = true;
+                self.fill(cx, state);
+                self.filled = Some((state.revision, session.controls_revision()));
+            }
         }
         let picker_uid = self.portal_list(ids!(picker.list)).widget_uid();
         let questions_uid = self.portal_list(ids!(questions.list)).widget_uid();
@@ -556,8 +565,7 @@ impl Widget for ChatScreen {
             };
             let uid = widget.widget_uid();
             if uid == picker_uid {
-                let (_, rows) = sheet::picker_rows(state);
-                self.sheet_hits = sheet::draw_rows(cx, &widget, &rows);
+                self.sheet_hits = sheet::draw_rows(cx, &widget, &self.sheet_rows);
             } else if uid == questions_uid {
                 draw_questions(cx, &widget, state);
             } else if uid == queue_uid {
@@ -575,11 +583,34 @@ impl Widget for ChatScreen {
         if std::mem::take(&mut self.focus_find) {
             self.text_input(ids!(find.query)).set_key_focus(cx);
         }
+        // The failed turn is on screen now; the host stops flagging it once told.
+        if scope
+            .data
+            .get::<AppState>()
+            .is_some_and(chat_actions::failure_in_view)
+        {
+            let action = AppAction::Chat(ChatAction::SeenFailure);
+            cx.widget_action(self.widget_uid(), &scope.path, action);
+        }
         DrawStep::done()
     }
 }
 
 impl ChatScreen {
+    /// Builds the open sheet's title, rows and height again once the app or the session changed
+    /// since they were built.
+    fn build_sheet(&mut self, cx: &mut Cx, state: &AppState, session: &Session) {
+        let built = (state.revision, session.revision());
+        if self.sheet_built == Some(built) {
+            return;
+        }
+        self.sheet_built = Some(built);
+        let (title, rows) = sheet::picker_rows(state);
+        style::set_label(cx, &self.label(ids!(picker.title)), &title);
+        sheet::fit_list(cx, &self.view(ids!(picker)), &rows);
+        self.sheet_rows = rows;
+    }
+
     /// How many characters of 10-point text fit across the screen, less `margin`.
     fn columns(&self, cx: &Cx, margin: f64) -> usize {
         let width = self.view.area().rect(cx).size.x;
@@ -654,13 +685,14 @@ impl ChatScreen {
         if self.button(ids!(side.clear)).clicked(actions) {
             push(ChatAction::ClearSide);
         }
+        // The session keeps the field's text for this conversation and empties it once the
+        // question is on its way; a refused question stays.
         let input = self.text_input(ids!(side.input));
+        if let Some(text) = input.changed(actions) {
+            push(ChatAction::SideText(text));
+        }
         if self.button(ids!(side.ask)).clicked(actions) || input.returned(actions).is_some() {
-            let question = input.text();
-            if !question.trim().is_empty() {
-                input.set_text(cx, "");
-            }
-            push(ChatAction::AskSide(question));
+            push(ChatAction::AskSide(input.text()));
         }
         if self.view(ids!(rewind.scrim)).finger_up(actions).is_some()
             || self.button(ids!(rewind.cancel)).clicked(actions)
@@ -866,17 +898,12 @@ impl ChatScreen {
         fill_tray_footer(cx, &self.view, host, project, context.as_deref());
         self.fill_panels(cx, state, session, thread);
 
+        // Its title and rows are built in `build_sheet`.
         let picker = state
             .picker
             .as_ref()
             .filter(|picker| !picker.on_new_thread());
-        let sheet_view = self.view(ids!(picker));
-        sheet_view.set_visible(cx, picker.is_some());
-        if picker.is_some() {
-            let (title, rows) = sheet::picker_rows(state);
-            style::set_label(cx, &self.label(ids!(picker.title)), &title);
-            sheet::fit_list(cx, &sheet_view, &rows);
-        }
+        self.view(ids!(picker)).set_visible(cx, picker.is_some());
         self.view(ids!(questions))
             .set_visible(cx, state.questions.is_some());
         if state.questions.is_some() {
@@ -928,13 +955,15 @@ fn draw_queue(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState, changed: bool
         );
         let cancelling = thread.cancelling.contains(&message.id);
         let steering = thread.steering.contains(&message.id);
-        let editing = thread.ops.editing.contains(&message.id);
-        let idle = state.is_ready() && thread.writable() && !cancelling && !steering && !editing;
+        // Locked while it returns, and once back until the queue drops it.
+        let busy = thread.is_queue_busy(&message.id);
+        let returning = busy && !cancelling && !steering;
+        let idle = state.is_ready() && thread.writable() && !busy;
         let edit = row.button(ids!(edit));
         style::set_button(
             cx,
             &edit,
-            if editing {
+            if returning {
                 tr!("退回中…", "Returning…")
             } else {
                 tr!("编辑", "Edit")

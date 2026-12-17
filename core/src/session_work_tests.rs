@@ -342,6 +342,114 @@ fn deleting_the_open_conversation_closes_it_with_one_notice() {
     assert_eq!(notices, ["这个会话已在电脑上删除。"]);
 }
 
+fn notice_texts(session: &mut Session) -> Vec<String> {
+    session
+        .take_notices()
+        .into_iter()
+        .map(|notice| notice.text)
+        .collect()
+}
+
+fn removed_on_host(session: &mut Session, id: &str) {
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsRemoved {
+        thread_ids: vec![id.into()],
+    })));
+}
+
+#[test]
+fn a_removal_on_the_host_is_announced_while_another_change_waits() {
+    let mut session = ready();
+    session.recent = vec![summary("t", "/w")];
+    session.open_thread("t");
+    sent(&mut session);
+    session.take_notices();
+    session.rename_thread("t", "New").unwrap();
+    let (rename, _) = only(&mut session, "threads.update");
+    // The computer deletes it while the rename waits: only a deletion of this phone is quiet.
+    removed_on_host(&mut session, "t");
+    assert!(session.thread.is_none(), "the open conversation closes");
+    assert!(sent(&mut session).is_empty(), "the host already dropped it");
+    assert_eq!(notice_texts(&mut session), ["这个会话已在电脑上删除。"]);
+    let mut renamed = summary("t", "/w");
+    renamed.title = "New".into();
+    reply(
+        &mut session,
+        rename,
+        Ok(Reply::Thread(ThreadResult { thread: renamed })),
+    );
+    assert!(notice_texts(&mut session).is_empty());
+    assert!(session.find_summary("t").is_none());
+    assert!(session.workbench.changing.is_empty());
+}
+
+#[test]
+fn answers_from_before_a_removal_do_not_bring_the_conversation_back() {
+    let mut session = ready();
+    session.recent = vec![summary("t", "/w"), summary("u", "/w")];
+    // A pin, a search and the home's lists leave before the host removes the conversation.
+    session.pin_thread("t", true).unwrap();
+    let (pin, _) = only(&mut session, "threads.update");
+    session.search_threads("t", None);
+    let (search, _) = only(&mut session, "search.threads");
+    session.refresh();
+    let recent = sent(&mut session)
+        .into_iter()
+        .find(|(_, method, params)| method == "threads.list" && params["limit"] == RECENT_PAGE)
+        .unwrap()
+        .0;
+    removed_on_host(&mut session, "t");
+
+    reply(
+        &mut session,
+        recent,
+        Ok(Reply::ThreadsList(ThreadsListResult {
+            threads: vec![summary("t", "/w"), summary("u", "/w")],
+            next_cursor: None,
+        })),
+    );
+    reply(
+        &mut session,
+        search,
+        work(WorkReply::Search(vec![hit("t", "/w"), hit("u", "/w")])),
+    );
+    // Last, so nothing replaces what it would have added.
+    let mut pinned = summary("t", "/w");
+    pinned.pinned = true;
+    reply(
+        &mut session,
+        pin,
+        Ok(Reply::Thread(ThreadResult { thread: pinned })),
+    );
+    let recent: Vec<_> = session.recent.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(recent, ["u"]);
+    assert!(session.find_summary("t").is_none());
+    let hits: Vec<_> = session
+        .workbench
+        .search
+        .hits
+        .iter()
+        .map(|hit| hit.thread.id.as_str())
+        .collect();
+    assert_eq!(hits, ["u"]);
+    assert!(session.workbench.changing.is_empty(), "the pin settled");
+
+    // A request sent after the removal gets the host's present answer.
+    session.search_threads("tt", None);
+    let (fresh, _) = only(&mut session, "search.threads");
+    reply(
+        &mut session,
+        fresh,
+        work(WorkReply::Search(vec![hit("t", "/w")])),
+    );
+    assert_eq!(session.workbench.search.hits.len(), 1);
+    // Restored on the computer afterwards, it is listed again.
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ThreadsUpserted {
+        threads: vec![summary("t", "/w")],
+    })));
+    assert!(session.recent.iter().any(|t| t.id == "t"));
+    assert!(session.workbench.removals.is_empty());
+}
+
 #[test]
 fn changes_need_a_connection() {
     let mut session = Session::new("device-1");
@@ -455,6 +563,19 @@ fn project_changes_update_the_project_and_hide_its_conversations() {
     assert!(methods.contains(&"projects.list".to_owned()), "{methods:?}");
     assert!(methods.contains(&"threads.list".to_owned()), "{methods:?}");
 
+    // A pin changes only `pinned`, and the project shows as the host answers.
+    session.pin_project("/x", true).unwrap();
+    let (id, params) = only(&mut session, "projects.update");
+    assert_eq!(
+        params,
+        json!({"path": "/x", "name": null, "pinned": true, "hidden": null})
+    );
+    let mut pinned = project("/x", false);
+    pinned.pinned = true;
+    reply(&mut session, id, work(WorkReply::Project(Box::new(pinned))));
+    assert!(session.projects.iter().any(|p| p.path == "/x" && p.pinned));
+    assert!(session.workbench.changing_projects.is_empty());
+
     session.rename_project("/x", "  Renamed ").unwrap();
     let (_, params) = only(&mut session, "projects.update");
     assert_eq!(params["name"], "Renamed");
@@ -530,6 +651,64 @@ fn the_history_pages_and_starts_over_when_head_moves() {
     let (_, params) = only(&mut session, "workspace.gitLog");
     assert_eq!(params["scope"], "all");
     assert_eq!(params["start"], 0);
+}
+
+#[test]
+fn history_opened_offline_says_so_and_reads_again_after_reconnecting() {
+    let mut session = Session::new("device-1");
+    session.open_git("/w");
+    assert!(session.take_outbox().is_empty());
+    let offline = Refusal::Offline.to_string();
+    let git = &session.workbench.git;
+    assert!(!git.branches.loading, "nothing is being read");
+    assert_eq!(git.branches.error.as_deref(), Some(offline.as_str()));
+    assert_eq!(git.log.error.as_deref(), Some(offline.as_str()));
+
+    // Connected again: both views read the checkout they show.
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
+    let requests: Vec<_> = sent(&mut session)
+        .into_iter()
+        .filter(|(_, method, _)| method.starts_with("workspace.git"))
+        .collect();
+    let methods: Vec<_> = requests.iter().map(|(_, m, _)| m.as_str()).collect();
+    assert_eq!(methods, ["workspace.gitLog", "workspace.gitBranches"]);
+    assert!(requests.iter().all(|(_, _, params)| params["cwd"] == "/w"));
+    assert!(session.workbench.git.branches.loading);
+    let branches = serde_json::from_value(json!({
+        "isRepo": true, "current": "main", "branches": ["main"]
+    }))
+    .unwrap();
+    reply(
+        &mut session,
+        requests[1].0,
+        work(WorkReply::Branches(branches)),
+    );
+    reply(
+        &mut session,
+        requests[0].0,
+        work(WorkReply::GitLog(log_page("s1", 0, &["a"], true))),
+    );
+    let git = &session.workbench.git;
+    assert!(git.branches.error.is_none() && git.branches.result.is_some());
+    assert!(git.log.error.is_none() && !git.log.commits.is_empty());
+
+    // Another reconnect reads nothing again: both views have their answers.
+    session.on_net(NetEvent::Offline {
+        reason: "gone".into(),
+        retry_in: std::time::Duration::from_secs(1),
+    });
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
+    assert!(
+        sent(&mut session)
+            .iter()
+            .all(|(_, method, _)| !method.starts_with("workspace.git"))
+    );
 }
 
 #[test]
@@ -618,6 +797,100 @@ fn the_folder_picker_lists_folders_and_the_worktrees_of_its_opening() {
     assert_eq!(folders.path.as_deref(), Some("/w/src"));
     let names: Vec<_> = folders.folders().map(|entry| entry.name.as_str()).collect();
     assert_eq!(names, ["sub"]);
+}
+
+fn worktree(path: &str, is_main: bool) -> arco_proto::rpc::WorktreeInfo {
+    arco_proto::rpc::WorktreeInfo {
+        path: path.into(),
+        branch: Some("main".into()),
+        head: None,
+        is_main,
+        is_current: is_main,
+        detached: false,
+    }
+}
+
+#[test]
+fn a_worktree_outside_the_projects_is_refused_before_it_replaces_the_form() {
+    let mut session = ready();
+    session.projects = vec![project("/repo", false)];
+    session.begin_new_thread("/repo");
+    let key = new_thread_key("/repo");
+    session.set_draft_text(&key, "keep me");
+    session.open_folders("/repo");
+    let requests = sent(&mut session);
+    reply(
+        &mut session,
+        requests[0].0,
+        work(WorkReply::Folders(listing("/repo"))),
+    );
+    // `/feature` sits beside the repository, outside every project; `/repo/wt` inside it.
+    reply(
+        &mut session,
+        requests[1].0,
+        work(WorkReply::Worktrees(WorktreesResult {
+            is_repo: true,
+            main_root: Some("/repo".into()),
+            worktrees: vec![
+                worktree("/repo", true),
+                worktree("/feature", false),
+                worktree("/repo/wt", false),
+            ],
+        })),
+    );
+
+    // Opening a worktree lists it first, and the host refuses one outside its projects.
+    session.browse_folders("/feature");
+    let (id, params) = only(&mut session, "fs.list");
+    assert_eq!(params, json!({"path": "/feature"}));
+    reply(
+        &mut session,
+        id,
+        Err(Failure::Rpc {
+            code: ErrorCode::Unauthorized,
+            message: "Path is outside known project roots".into(),
+        }),
+    );
+    let folders = &session.workbench.folders;
+    assert!(
+        folders
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("请先在电脑上把它添加为项目"),
+        "{:?}",
+        folders.error
+    );
+    assert_eq!(folders.listing.as_ref().unwrap().path, "/repo");
+    assert_eq!(session.new_thread.cwd.as_deref(), Some("/repo"));
+    assert_eq!(session.draft(&key).unwrap().text, "keep me");
+
+    // A worktree inside a project lists like any folder, ready to be picked.
+    session.browse_folders("/repo/wt");
+    let (id, _) = only(&mut session, "fs.list");
+    reply(
+        &mut session,
+        id,
+        work(WorkReply::Folders(listing("/repo/wt"))),
+    );
+    let folders = &session.workbench.folders;
+    assert!(folders.error.is_none());
+    assert_eq!(folders.listing.as_ref().unwrap().path, "/repo/wt");
+    // Other refusals keep the host's words.
+    session.browse_folders("/repo/gone");
+    let (id, _) = only(&mut session, "fs.list");
+    reply(
+        &mut session,
+        id,
+        Err(Failure::Rpc {
+            code: ErrorCode::NotFound,
+            message: "No such folder".into(),
+        }),
+    );
+    assert_eq!(
+        session.workbench.folders.error.as_deref(),
+        Some("No such folder")
+    );
 }
 
 /// A listing with one subfolder and one file.

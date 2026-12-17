@@ -201,10 +201,11 @@ impl SettingsScreen {
             set_label(cx, &self.view(id).label(ids!(text)), title);
             set_label(cx, &self.view(id).label(ids!(count)), "");
         }
+        // Each language keeps its own name in both interfaces, so it can be found in either.
         for (id, language, label) in [
             (ids!(system), Language::System, tr!("跟随系统", "System")),
-            (ids!(chinese), Language::Chinese, "中文"),
-            (ids!(english), Language::English, "English"),
+            (ids!(chinese), Language::Chinese, tr!("中文", "中文")),
+            (ids!(english), Language::English, tr!("English", "English")),
         ] {
             let button = self.button(id);
             style::set_button(cx, &button, label);

@@ -144,9 +144,11 @@ flowchart LR
 - **Conversation operations.** A long press on a line opens what it offers, like Kettu's message
   menu: copy; fork from here (`threads.fork` at the turn, once the turn ended), which opens the new
   conversation; edit from here (`threads.rollback`), which asks first and takes the message and every
-  later turn out of the conversation, while `lastSeenUserMessageId` lets the host refuse if a newer
-  message arrived; and rewind files to the message (`threads.rewindFiles`), which lists what would
-  change first when the agent can check (`dryRun`). Only what the agent reports (`fork`,
+  later turn out of the conversation, while `lastSeenUserMessageId` names the newest message seen
+  when asking, so the host refuses if a newer one arrived before the confirmation; and rewind files
+  to the message (`threads.rewindFiles`), which lists what would change first when the agent can
+  check (`dryRun`). Closing the dialog does not stop a rewind under way, and sending waits until it
+  ends. Only what the agent reports (`fork`,
   `historyEdit`) is offered, and only while no turn runs. A message taken back from the queue or edited
   from goes into the draft ahead of what the user typed, and sending waits until it is there; when
   the answer is lost the text stays in the draft and the user is told to check. Tapping the title
@@ -154,9 +156,12 @@ flowchart LR
   older page loads the pages up to it before the list jumps there), side questions
   (`threads.sideQuestion`, answered beside the conversation without interrupting a turn), forking the
   whole conversation, the parent conversation and the sub-conversations (`threads.list` with
-  `parentId`). Typing `@` in the composer offers the agent's own entries (`agents.mentions`) and
-  project files (`fs.find`, one search at a time); a file goes along as a `file` block. A failed turn
-  is acknowledged (`threads.acknowledgeFailure`) once the user sees it on screen.
+  `parentId`, a page at a time). Typing `@` in the composer offers the agent's own entries
+  (`agents.mentions`) and project files (`fs.find`, one search at a time); a file goes along as a
+  `file` block. A failed turn is acknowledged (`threads.acknowledgeFailure`) once the chat screen
+  shows it in the foreground, not while another screen or a picture covers the conversation.
+  Disconnecting settles edits still waiting for an answer as unknown: their text goes back into
+  the draft, and nothing is resent.
 - **Model, effort and other options.** The composer shows the model with its reasoning effort,
   and the access mode, found by the category the agent reports (`model`, `thought_level`, `mode`).
   The model sheet lists the first four models (the chosen one always among them) with "More
@@ -215,6 +220,9 @@ flowchart LR
 - **Folders for a new conversation.** The new-conversation form opens a folder picker
   (`fs.list`) at its project: subfolders, the repository's worktrees (`workspace.worktrees`) and
   the other projects. A paired phone stays inside known projects; the draft belongs to the folder.
+  A worktree opens like a folder, so the host checks it before it can be chosen; one outside the
+  computer's projects, such as a worktree beside the repository, must be added as a project on the
+  computer first.
 - **Git history.** From a project's menu or its files: commits of HEAD or of every branch and
   tag in pages (`workspace.gitLog`, starting over when the snapshot moves), local branches
   (`workspace.gitBranches`), a commit with its message and files (`workspace.gitCommit`) and one
@@ -265,8 +273,9 @@ listing, Git status, a diff and a refused path, a new conversation with streamin
 a model change, active conversations, queue cancellation, promoting a queued message, steering
 and stopping a desktop turn, receipt recovery without resending, the refusal of a desktop-only method
 for a paired device, and revocation. A second test searches, renames, pins, archives, restores and
-deletes a conversation, renames, hides and shows a project and archives its idle conversations,
-browses folders and worktrees (and is refused above a project's root), reads the Git history, a
+deletes a conversation, renames, pins, hides and shows a project and archives its idle conversations,
+browses folders and worktrees (and is refused above a project's root, and in a worktree beside the
+repository until the computer adds it as a project), reads the Git history, a
 commit, its diff and blame, shows this phone's pairing, and checks that adding and removing
 projects and creating worktrees are refused to a paired device. A third test covers the
 conversation operations: a side question, find, `@` suggestions, taking a queued message back into

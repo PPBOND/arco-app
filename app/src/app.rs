@@ -5,14 +5,13 @@ use std::{collections::BTreeMap, fs, path::PathBuf, sync::mpsc, time::Instant};
 use arco_mobile_core::{
     drafts::DraftStore,
     hosts::{HostBook, HostRecord, RelayHost, SecretStore},
-    i18n,
     net::{self, Connection, Endpoint, NetEvent, RelayRoute, Route},
     now_ms,
     pairing::{self, HostOrigin, PairFailure, PairRequest},
     proto::{RequestBody, RequestResolution, rpc::AuthSession},
     random,
     relay::{self, RelayPairFailure, RelaySecret},
-    session::{Link, NoticeKind, Refusal, Session},
+    session::{Link, Notice, NoticeKind, Refusal, Session},
     tr, trf,
 };
 use makepad_widgets::*;
@@ -411,12 +410,9 @@ impl AppMain for App {
 
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
-        // Chinese unless the phone prefers another language, like the Kotlin and Swift apps.
-        let english = platform::preferred_language().is_some_and(|tag| i18n::tag_is_english(&tag));
-        i18n::set_english(english);
         let data_dir = data_dir(cx);
         let _ = fs::create_dir_all(&data_dir);
-        // A language chosen in Settings wins over the phone's.
+        // A language chosen in Settings, or else the phone's: Chinese unless it prefers another.
         self.state.work.language = crate::workbench::load_language(&data_dir);
         crate::workbench::apply_language(self.state.work.language);
         let book = match HostBook::open(&data_dir) {
@@ -528,9 +524,10 @@ impl MatchEvent for App {
             text_only = streaming && controls == active.session.controls_revision()
                 && paired.is_empty() && relay_codes.is_empty() && relay_paired.is_empty();
             if !text_only && previous.is_some_and(|old| old != active.session.action_context()) {
+                // An edit from a message was asked about the history then on screen.
                 if matches!(
                     self.state.confirm,
-                    Some(Confirm::Stop { .. } | Confirm::DangerOption { .. })
+                    Some(Confirm::Stop { .. } | Confirm::DangerOption { .. } | Confirm::Chat(_))
                 ) {
                     self.state.confirm = None;
                     self.state.toast(
@@ -1064,7 +1061,11 @@ impl App {
                     self.back(cx);
                 }
             }
-            AppAction::Chat(action) => chat_actions::dispatch(&mut self.state, action),
+            AppAction::Chat(action) => {
+                if let Some(next) = chat_actions::dispatch(&mut self.state, action) {
+                    self.dispatch(cx, next);
+                }
+            }
             AppAction::Confirmed => self.confirmed(),
             AppAction::Cancelled => {
                 self.state.confirm = None;
@@ -1376,6 +1377,13 @@ impl App {
     }
 
     fn disconnect(&mut self) {
+        // What the host may already have done settles before the session goes: content of
+        // edits on their way returns to the drafts saved next, and the user is told to check.
+        if let Some(session) = self.state.session_mut() {
+            session.settle_unanswered();
+            let notices = session.take_notices();
+            self.show_notices(&notices);
+        }
         self.save_typed_drafts();
         if let Some(runtime) = self.runtime.as_mut() {
             // Dropping stops the thread without waiting for it.
@@ -1998,15 +2006,7 @@ impl App {
             && active.record.device_id.is_empty()
             && !active.session.device_id().is_empty())
         .then(|| active.session.device_id().to_owned());
-        if let Some(notice) = notices
-            .iter()
-            .rev()
-            .find(|notice| notice.kind == NoticeKind::Error)
-            .or_else(|| notices.last())
-        {
-            self.state
-                .toast(notice.text.clone(), notice.kind == NoticeKind::Error);
-        }
+        self.show_notices(&notices);
         if let Some(started) = started {
             self.on_started(started);
         }
@@ -2072,6 +2072,19 @@ impl App {
             {
                 active.record = record.clone();
             }
+        }
+    }
+
+    /// Shows the session's notices as one toast: the last error, or else the last notice.
+    fn show_notices(&mut self, notices: &[Notice]) {
+        if let Some(notice) = notices
+            .iter()
+            .rev()
+            .find(|notice| notice.kind == NoticeKind::Error)
+            .or_else(|| notices.last())
+        {
+            self.state
+                .toast(notice.text.clone(), notice.kind == NoticeKind::Error);
         }
     }
 

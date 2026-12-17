@@ -3,11 +3,13 @@
 //! questions, finding text, taking a queued message back into the composer, `@` suggestions, its
 //! sub-conversations, and telling the host that the user saw a failed turn.
 //!
-//! Each answer is matched to the conversation and to the operation's own serial, not to the
-//! snapshot generation: the host has already acted on the request, so its outcome still applies
-//! after the conversation reloaded. A queued message taken back and a message edited from go back
-//! into the conversation's draft, ahead of what the user typed meanwhile, so their text is never
-//! lost; until they are back the draft cannot be sent.
+//! Each answer is matched to the opening of the conversation it was sent from and to the
+//! operation's own serial, not to the snapshot generation: the host has already acted on the
+//! request, so its outcome still applies after the conversation reloaded, but a conversation
+//! opened again never shows what an earlier opening asked for. A queued message taken back and a
+//! message edited from go back into the conversation's draft, ahead of what the user typed
+//! meanwhile, so their text is never lost; until they are back, and until a file rewind settled,
+//! the draft cannot be sent. Opening the conversation again keeps waiting for them.
 //!
 //! This is a child module of [`crate::session`], so it reads the session's own state directly.
 
@@ -38,7 +40,7 @@ const FIRST_TARGETS: usize = 6;
 /// Agent entries it lists for a typed query.
 const MATCHED_TARGETS: usize = 30;
 
-/// What the open conversation's operations show and wait for. It belongs to one open
+/// What the open conversation's operations show and wait for. It belongs to one opening of a
 /// conversation and goes away with it.
 #[derive(Debug, Clone, Default)]
 pub struct ThreadOps {
@@ -52,22 +54,39 @@ pub struct ThreadOps {
     pub mentions: Mentions,
     /// Queued messages on their way back into the composer.
     pub editing: HashSet<String>,
+    /// Queued messages already back in the composer that the queue still lists until its next
+    /// update. Nothing else may act on them meanwhile.
+    pub(super) returned: HashSet<String>,
     /// An edit from an earlier message is on its way.
     pub rolling_back: bool,
     /// A fork is on its way.
     pub forking: bool,
+    /// The real file rewind on its way, kept apart from its dialog: closing the dialog does not
+    /// stop it on the host.
+    rewinding: Option<Rewind>,
     forked: Option<ThreadSummary>,
     jump: Option<Jump>,
     jumped: Option<String>,
     /// The failure this phone told the host the user saw.
     acknowledged: Option<String>,
+    /// The session generation the conversation opened with. A snapshot reload keeps it; opening
+    /// the conversation again gets a new one, so answers to an earlier opening are told apart.
+    opened: u64,
     serial: u64,
 }
 
 impl ThreadOps {
-    /// Content is on its way back into the draft, so the draft must not be sent before it arrives.
+    pub(super) fn new(opened: u64) -> Self {
+        Self {
+            opened,
+            ..Self::default()
+        }
+    }
+
+    /// Content is on its way back into the draft, or the files are being put back, so the draft
+    /// must not be sent before that settles.
     pub fn restoring(&self) -> bool {
-        self.rolling_back || !self.editing.is_empty()
+        self.rolling_back || !self.editing.is_empty() || self.rewinding.is_some()
     }
 
     fn next_serial(&mut self) -> u64 {
@@ -92,7 +111,8 @@ pub struct ItemActions {
 pub struct Find {
     /// What the find field holds.
     pub query: String,
-    /// The query the matches belong to.
+    /// The query the matches belong to. Matches and errors only ever answer the query in the
+    /// field: a changed query drops them, and an answer to an earlier one is not shown.
     pub matched: String,
     /// Oldest first.
     pub matches: Vec<ThreadFindMatch>,
@@ -105,6 +125,16 @@ impl Find {
     pub fn searching(&self) -> bool {
         self.sent.is_some()
     }
+
+    /// The matches to list and to jump to: those of the query in the field now, none while they
+    /// answer another one.
+    pub fn shown(&self) -> &[ThreadFindMatch] {
+        if self.matched == self.query.trim() {
+            &self.matches
+        } else {
+            &[]
+        }
+    }
 }
 
 /// Side questions (`threads.sideQuestion`): answered from the conversation's context, never
@@ -115,6 +145,9 @@ pub struct Side {
     pub open: bool,
     /// Oldest first.
     pub entries: Vec<SideEntry>,
+    /// The question being typed. It belongs to this conversation on this host, and it leaves the
+    /// field only once the question is on its way.
+    pub input: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,14 +180,26 @@ pub enum RewindPhase {
     Failed(String),
 }
 
-/// The conversations the open one started (`threads.list` with `parentId`).
+/// The conversations the open one started (`threads.list` with `parentId`), a page at a time.
 #[derive(Debug, Clone, Default)]
 pub struct Children {
     pub loading: bool,
     /// Newest first.
     pub threads: Vec<ThreadSummary>,
     pub error: Option<String>,
+    /// Where the next page starts, while the host has more.
+    pub next_cursor: Option<String>,
     serial: u64,
+}
+
+/// An edit from a user message as the user was asked to confirm it: the conversation, the
+/// message, and the newest user message on screen when the question was asked. The host refuses
+/// the edit if a newer message arrived since (`lastSeenUserMessageId`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditFrom {
+    pub thread_id: String,
+    pub item_id: String,
+    pub last_seen: String,
 }
 
 /// What the composer's `@` menu offers: the agent's own entries (`agents.mentions`) and project
@@ -193,48 +238,57 @@ struct Jump {
     asked_at: Option<u64>,
 }
 
-/// What an operation waits for. Its answer is matched by conversation and serial.
+/// What an operation waits for. Its answer is matched by the opening of the conversation it was
+/// sent from (`opened`, see [`ThreadOps`]) and, where several can be on their way, by serial.
+/// Generations are unique within the session, so `opened` also names the conversation.
 #[derive(Debug, Clone)]
 pub(super) enum OpsPending {
     Fork {
-        thread_id: String,
+        opened: u64,
     },
     Edit {
         thread_id: String,
+        opened: u64,
         content: Vec<ContentBlock>,
     },
     Rewind {
         thread_id: String,
+        opened: u64,
         serial: u64,
+        item_id: String,
         dry_run: bool,
     },
     Side {
-        thread_id: String,
+        opened: u64,
         serial: u64,
     },
     Find {
-        thread_id: String,
+        opened: u64,
         serial: u64,
         query: String,
     },
     EditQueued {
         thread_id: String,
+        opened: u64,
         queue_id: String,
         content: Vec<ContentBlock>,
     },
     Targets {
-        thread_id: String,
+        opened: u64,
     },
     Files {
-        thread_id: String,
+        opened: u64,
         query: String,
     },
     Children {
-        thread_id: String,
+        opened: u64,
         serial: u64,
+        /// A later page, added to the ones listed.
+        more: bool,
     },
     Acknowledge {
         thread_id: String,
+        opened: u64,
         failure_id: String,
     },
 }
@@ -338,10 +392,20 @@ fn latest_user_message(timeline: &Timeline) -> Option<&Item> {
         .find(|item| matches!(item.kind, ItemKind::UserMessage { .. }))
 }
 
+/// The images of sent content that can come back into a draft: those carried inline.
+fn inline_images(content: &[ContentBlock]) -> usize {
+    content
+        .iter()
+        .filter(|block| matches!(block, ContentBlock::Image { data: Some(_), .. }))
+        .count()
+}
+
 /// How a rewind answer ends.
 enum Rewound {
     Phase(RewindPhase),
     Done,
+    /// Whether the files changed is not known; the user checks on the computer.
+    Unknown(String),
 }
 
 fn rewind_outcome(dry_run: bool, result: Result<Reply, Failure>) -> Rewound {
@@ -353,6 +417,15 @@ fn rewind_outcome(dry_run: bool, result: Result<Reply, Failure>) -> Rewound {
         .to_owned()
     };
     match result {
+        // Only an answer for the phase that was asked settles it: a check never reports a
+        // rewind, and a rewind never reports a check.
+        Ok(Reply::RewindFiles(result)) if result.dry_run != dry_run => Rewound::Unknown(
+            tr!(
+                "电脑的回答与请求不符，无法确认文件是否改变，请在电脑上查看。",
+                "The host's answer does not match the request, so it is unclear whether the files changed. Check on the computer."
+            )
+            .to_owned(),
+        ),
         Ok(Reply::RewindFiles(result)) if !result.can_rewind => Rewound::Phase(
             RewindPhase::Failed(result.error.unwrap_or_else(unavailable)),
         ),
@@ -364,13 +437,13 @@ fn rewind_outcome(dry_run: bool, result: Result<Reply, Failure>) -> Rewound {
         }
         Ok(Reply::RewindFiles(_)) => Rewound::Done,
         Ok(_) => Rewound::Phase(RewindPhase::Failed(unavailable())),
-        Err(failure) if !dry_run && failure.is_uncertain() => Rewound::Phase(RewindPhase::Failed(
+        Err(failure) if !dry_run && failure.is_uncertain() => Rewound::Unknown(
             tr!(
                 "连接断开了，无法确认文件是否已恢复，请在电脑上查看。",
                 "The connection dropped; check on the computer whether the files were restored."
             )
             .to_owned(),
-        )),
+        ),
         Err(failure) => Rewound::Phase(RewindPhase::Failed(failure.to_string())),
     }
 }
@@ -444,6 +517,86 @@ impl Session {
                 .is_some_and(|summary| summary.resumable)
     }
 
+    /// The operations of the conversation on screen, while it is still the opening `opened`.
+    fn ops_for(&mut self, opened: u64) -> Option<&mut ThreadOps> {
+        self.thread
+            .as_mut()
+            .map(|thread| &mut thread.ops)
+            .filter(|ops| ops.opened == opened)
+    }
+
+    /// Hands the edits and the file rewind an earlier opening of the open conversation sent to
+    /// this opening: they change the conversation, so sending waits for them here too, and their
+    /// answers settle here. Everything else an earlier opening asked for stays behind with it.
+    pub(super) fn adopt_ops(&mut self) {
+        let Some(thread) = self.thread.as_mut() else {
+            return;
+        };
+        let ops = &mut thread.ops;
+        for pending in self.pending.values_mut() {
+            match pending {
+                Pending::Ops(OpsPending::Edit {
+                    thread_id, opened, ..
+                }) if *thread_id == thread.id => {
+                    *opened = ops.opened;
+                    ops.rolling_back = true;
+                }
+                Pending::Ops(OpsPending::EditQueued {
+                    thread_id,
+                    opened,
+                    queue_id,
+                    ..
+                }) if *thread_id == thread.id => {
+                    *opened = ops.opened;
+                    ops.editing.insert(queue_id.clone());
+                }
+                Pending::Ops(OpsPending::Rewind {
+                    thread_id,
+                    opened,
+                    serial,
+                    item_id,
+                    dry_run: false,
+                }) if *thread_id == thread.id => {
+                    *opened = ops.opened;
+                    // Later serials of this opening stay above the one carried over.
+                    ops.serial = ops.serial.max(*serial);
+                    ops.rewinding = Some(Rewind {
+                        item_id: item_id.clone(),
+                        phase: RewindPhase::Rewinding,
+                        serial: *serial,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Settles what the host may already have done for this phone before the app drops the
+    /// session, as a dropped connection would: an edit's or a queued message's content goes back
+    /// into its draft and a real file rewind is reported unknown, each telling the user to check.
+    /// Nothing is sent again.
+    pub fn settle_unanswered(&mut self) {
+        let mut ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                matches!(
+                    pending,
+                    Pending::Ops(
+                        OpsPending::Edit { .. }
+                            | OpsPending::EditQueued { .. }
+                            | OpsPending::Rewind { dry_run: false, .. }
+                    )
+                )
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        for id in ids {
+            self.on_reply(id, Err(Failure::Disconnected));
+        }
+    }
+
     // --- fork ---------------------------------------------------------------------------------
 
     /// Forks the open conversation into a new one, up to the end of `turn_id` or all of it. The
@@ -464,15 +617,15 @@ impl Session {
         if thread.ops.forking {
             return Err(Refusal::Busy);
         }
-        let thread_id = thread.id.clone();
         let params = ThreadForkParams {
-            thread_id: thread_id.clone(),
+            thread_id: thread.id.clone(),
             turn_id: turn_id.map(str::to_owned),
         };
+        let opened = thread.ops.opened;
         if let Some(thread) = self.thread.as_mut() {
             thread.ops.forking = true;
         }
-        let pending = Pending::Ops(OpsPending::Fork { thread_id });
+        let pending = Pending::Ops(OpsPending::Fork { opened });
         self.request("threads.fork", &params, ReplyKind::Thread, pending);
         self.touch();
         Ok(())
@@ -498,9 +651,11 @@ impl Session {
         }
     }
 
-    fn on_forked(&mut self, thread_id: &str, result: Result<Reply, Failure>) {
-        if let Some(thread) = self.thread.as_mut().filter(|thread| thread.id == thread_id) {
-            thread.ops.forking = false;
+    /// Only the opening that asked moves to the fork. Anywhere else, the same conversation
+    /// opened again included, the fork is announced and its subscription released.
+    fn on_forked(&mut self, opened: u64, result: Result<Reply, Failure>) {
+        if let Some(ops) = self.ops_for(opened) {
+            ops.forking = false;
         }
         let summary = match result {
             Ok(Reply::Thread(result)) => result.thread,
@@ -517,8 +672,8 @@ impl Session {
             }
         };
         self.merge_summaries(vec![summary.clone()]);
-        match self.thread.as_mut().filter(|thread| thread.id == thread_id) {
-            Some(thread) => thread.ops.forked = Some(summary),
+        match self.ops_for(opened) {
+            Some(ops) => ops.forked = Some(summary),
             None => {
                 self.release_thread(&summary.id);
                 self.notify(
@@ -535,11 +690,10 @@ impl Session {
 
     // --- edit from a message --------------------------------------------------------------------
 
-    /// Takes the user message `item_id` and everything after it out of the conversation
-    /// (`threads.rollback`) and puts the message back into the composer. The host refuses if a
-    /// newer message arrived meanwhile: `lastSeenUserMessageId` names the newest one on screen.
-    /// Files on disk stay as they are.
-    pub fn edit_from(&mut self, item_id: &str) -> Result<(), Refusal> {
+    /// The open conversation and its user message `item_id`, when the conversation can be edited
+    /// from that message now: the message opened its turn, and nothing else is on its way back
+    /// into the draft or sending from it.
+    fn edit_start(&self, item_id: &str) -> Result<(&super::OpenThread, &Item), Refusal> {
         let rollback = self
             .open_capabilities()
             .is_some_and(|caps| caps.history_edit.rollback_conversation);
@@ -552,13 +706,12 @@ impl Session {
         }
         let timeline = thread.timeline.as_ref().ok_or(Refusal::Syncing)?;
         let item = timeline.item(item_id).ok_or(Refusal::Gone)?;
-        let (ItemKind::UserMessage { content }, Some(turn_id)) = (&item.kind, &item.turn_id) else {
-            return Err(Refusal::Unsupported);
-        };
-        if !opens_turn(timeline, item_id) {
+        let opens = matches!(item.kind, ItemKind::UserMessage { .. })
+            && item.turn_id.is_some()
+            && opens_turn(timeline, item_id);
+        if !opens {
             return Err(Refusal::Unsupported);
         }
-        let latest = latest_user_message(timeline).ok_or(Refusal::Gone)?;
         if self
             .drafts
             .get(&thread.id)
@@ -566,13 +719,46 @@ impl Session {
         {
             return Err(Refusal::Busy);
         }
+        Ok((thread, item))
+    }
+
+    /// What the confirmation of an edit from `item_id` shows, with the newest user message on
+    /// screen now. [`Self::edit_from`] sends that message's ID, so the host refuses the edit if
+    /// a newer message arrives before the user confirms.
+    pub fn ask_edit(&self, item_id: &str) -> Result<EditFrom, Refusal> {
+        let (thread, _) = self.edit_start(item_id)?;
+        let latest = thread
+            .timeline
+            .as_ref()
+            .and_then(latest_user_message)
+            .ok_or(Refusal::Gone)?;
+        Ok(EditFrom {
+            thread_id: thread.id.clone(),
+            item_id: item_id.to_owned(),
+            last_seen: latest.id.clone(),
+        })
+    }
+
+    /// Takes the confirmed user message and everything after it out of the conversation
+    /// (`threads.rollback`) and puts the message back into the composer. The host refuses if a
+    /// newer message than the one the confirmation saw arrived: `lastSeenUserMessageId` names
+    /// it. Files on disk stay as they are.
+    pub fn edit_from(&mut self, edit: &EditFrom) -> Result<(), Refusal> {
+        let (thread, item) = self.edit_start(&edit.item_id)?;
+        if thread.id != edit.thread_id {
+            return Err(Refusal::Gone);
+        }
+        let (ItemKind::UserMessage { content }, Some(turn_id)) = (&item.kind, &item.turn_id) else {
+            return Err(Refusal::Unsupported);
+        };
         let params = ThreadRollbackParams {
             thread_id: thread.id.clone(),
             before_turn_id: turn_id.clone(),
-            last_seen_user_message_id: latest.id.clone(),
+            last_seen_user_message_id: edit.last_seen.clone(),
         };
         let pending = Pending::Ops(OpsPending::Edit {
             thread_id: thread.id.clone(),
+            opened: thread.ops.opened,
             content: content.clone(),
         });
         if let Some(thread) = self.thread.as_mut() {
@@ -583,15 +769,18 @@ impl Session {
         Ok(())
     }
 
+    /// Settles an edit in the draft of the conversation it was sent from, wherever the user is
+    /// now; only the opening that waits for it unlocks and reloads.
     fn on_edited(
         &mut self,
         thread_id: &str,
+        opened: u64,
         content: &[ContentBlock],
         result: Result<Reply, Failure>,
     ) {
-        let open = match self.thread.as_mut().filter(|thread| thread.id == thread_id) {
-            Some(thread) => {
-                thread.ops.rolling_back = false;
+        let open = match self.ops_for(opened) {
+            Some(ops) => {
+                ops.rolling_back = false;
                 true
             }
             None => false,
@@ -674,7 +863,8 @@ impl Session {
     // --- rewind files -------------------------------------------------------------------------
 
     /// Opens the file rewind to the user message `item_id`. An agent that can check first
-    /// reports which files would change; [`Self::confirm_rewind`] then puts them back.
+    /// reports which files would change; [`Self::confirm_rewind`] then puts them back. While a
+    /// real rewind is still on its way, its dialog shows again instead and nothing is sent.
     pub fn begin_rewind(&mut self, item_id: &str) -> Result<(), Refusal> {
         let edits = self
             .open_capabilities()
@@ -692,16 +882,14 @@ impl Session {
         if !matches!(item.kind, ItemKind::UserMessage { .. }) {
             return Err(Refusal::Unsupported);
         }
-        if thread
-            .ops
-            .rewind
-            .as_ref()
-            .is_some_and(|rewind| rewind.phase == RewindPhase::Rewinding)
-        {
-            return Err(Refusal::Busy);
-        }
         let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
+        if let Some(rewinding) = thread.ops.rewinding.clone() {
+            thread.ops.rewind = Some(rewinding);
+            self.touch();
+            return Ok(());
+        }
         let thread_id = thread.id.clone();
+        let opened = thread.ops.opened;
         let serial = thread.ops.next_serial();
         let phase = if edits.preview_rewind_files {
             RewindPhase::Checking
@@ -714,16 +902,20 @@ impl Session {
             serial,
         });
         if edits.preview_rewind_files {
-            self.send_rewind(thread_id, item_id, serial, true);
+            self.send_rewind(thread_id, opened, item_id, serial, true);
         }
         self.touch();
         Ok(())
     }
 
-    /// Puts the files back to the checkpoint the rewind dialog shows.
+    /// Puts the files back to the checkpoint the rewind dialog shows. Until the host answers,
+    /// nothing is sent from the composer, whether or not the dialog stays open.
     pub fn confirm_rewind(&mut self) -> Result<(), Refusal> {
         self.editable_thread()?;
         let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
+        if thread.ops.restoring() {
+            return Err(Refusal::Busy);
+        }
         let serial = thread.ops.next_serial();
         let rewind = thread.ops.rewind.as_mut().ok_or(Refusal::NotPending)?;
         let ready = matches!(&rewind.phase, RewindPhase::Ready(preview)
@@ -734,13 +926,16 @@ impl Session {
         rewind.phase = RewindPhase::Rewinding;
         rewind.serial = serial;
         let item_id = rewind.item_id.clone();
+        thread.ops.rewinding = Some(rewind.clone());
         let thread_id = thread.id.clone();
-        self.send_rewind(thread_id, &item_id, serial, false);
+        let opened = thread.ops.opened;
+        self.send_rewind(thread_id, opened, &item_id, serial, false);
         self.touch();
         Ok(())
     }
 
-    /// Closes the rewind dialog. A rewind already on its way still reports how it ended.
+    /// Closes the rewind dialog. A rewind already on its way goes on on the host and still
+    /// reports how it ended.
     pub fn close_rewind(&mut self) {
         if let Some(thread) = self.thread.as_mut()
             && thread.ops.rewind.take().is_some()
@@ -749,7 +944,14 @@ impl Session {
         }
     }
 
-    fn send_rewind(&mut self, thread_id: String, item_id: &str, serial: u64, dry_run: bool) {
+    fn send_rewind(
+        &mut self,
+        thread_id: String,
+        opened: u64,
+        item_id: &str,
+        serial: u64,
+        dry_run: bool,
+    ) {
         let params = ThreadRewindFilesParams {
             thread_id: thread_id.clone(),
             user_message_id: item_id.to_owned(),
@@ -758,7 +960,9 @@ impl Session {
         };
         let pending = Pending::Ops(OpsPending::Rewind {
             thread_id,
+            opened,
             serial,
+            item_id: item_id.to_owned(),
             dry_run,
         });
         self.request(
@@ -769,18 +973,35 @@ impl Session {
         );
     }
 
+    /// Settles a rewind answer. A real rewind releases the composer however it ended; the dialog
+    /// shows the answer only when it is still open on the same message and phase.
     fn on_rewound(
         &mut self,
-        thread_id: &str,
+        opened: u64,
         serial: u64,
+        item_id: &str,
         dry_run: bool,
         result: Result<Reply, Failure>,
     ) {
         let outcome = rewind_outcome(dry_run, result);
-        let thread = self.thread.as_mut().filter(|thread| thread.id == thread_id);
-        let shown = thread.and_then(|thread| {
-            let rewind = thread.ops.rewind.as_mut()?;
-            (rewind.serial == serial).then_some(&mut thread.ops.rewind)
+        let shown = self.ops_for(opened).and_then(|ops| {
+            if !dry_run
+                && ops
+                    .rewinding
+                    .as_ref()
+                    .is_some_and(|rewinding| rewinding.serial == serial)
+            {
+                ops.rewinding = None;
+            }
+            let asked = if dry_run {
+                RewindPhase::Checking
+            } else {
+                RewindPhase::Rewinding
+            };
+            let rewind = ops.rewind.as_ref()?;
+            let same =
+                rewind.serial == serial && rewind.item_id == item_id && rewind.phase == asked;
+            same.then_some(&mut ops.rewind)
         });
         let rewound = tr!("文件已恢复", "Files rewound");
         match (shown, outcome) {
@@ -789,7 +1010,12 @@ impl Session {
                 self.notify(NoticeKind::Info, rewound);
             }
             (Some(Some(rewind)), Rewound::Phase(phase)) => rewind.phase = phase,
-            // The dialog closed: only the outcome of a real rewind still matters.
+            (Some(Some(rewind)), Rewound::Unknown(text)) => {
+                rewind.phase = RewindPhase::Failed(text);
+            }
+            // The dialog closed: only the outcome of a real rewind still matters, and an answer
+            // that may have changed files is always reported.
+            (_, Rewound::Unknown(text)) => self.notify(NoticeKind::Error, text),
             (_, Rewound::Done) if !dry_run => self.notify(NoticeKind::Info, rewound),
             (_, Rewound::Phase(RewindPhase::Skipped(count))) if !dry_run => {
                 self.notify(NoticeKind::Info, skipped_text(count));
@@ -821,11 +1047,21 @@ impl Session {
         }
     }
 
-    /// Asks a side question about the open conversation. It never enters the conversation and
-    /// leaves a running turn alone.
+    /// Keeps what the side question field holds, for the open conversation only.
+    pub fn set_side_text(&mut self, text: &str) {
+        if let Some(thread) = self.thread.as_mut()
+            && thread.ops.side.input != text
+        {
+            thread.ops.side.input = text.to_owned();
+            self.touch();
+        }
+    }
+
+    /// Asks a side question about the open conversation, exactly as typed. It never enters the
+    /// conversation and leaves a running turn alone. The field empties once it is on its way;
+    /// a refused question stays in it.
     pub fn ask_side(&mut self, question: &str) -> Result<(), Refusal> {
-        let question = question.trim();
-        if question.is_empty() {
+        if question.trim().is_empty() {
             return Err(Refusal::Empty);
         }
         self.ready()?;
@@ -839,12 +1075,13 @@ impl Session {
             answer: None,
             serial,
         });
-        let thread_id = thread.id.clone();
+        thread.ops.side.input.clear();
         let params = ThreadSideQuestionParams {
-            thread_id: thread_id.clone(),
+            thread_id: thread.id.clone(),
             question: question.to_owned(),
         };
-        let pending = Pending::Ops(OpsPending::Side { thread_id, serial });
+        let opened = thread.ops.opened;
+        let pending = Pending::Ops(OpsPending::Side { opened, serial });
         self.request(
             "threads.sideQuestion",
             &params,
@@ -863,20 +1100,13 @@ impl Session {
         }
     }
 
-    fn on_side_answer(&mut self, thread_id: &str, serial: u64, result: Result<Reply, Failure>) {
-        let Some(entry) = self
-            .thread
-            .as_mut()
-            .filter(|thread| thread.id == thread_id)
-            .and_then(|thread| {
-                thread
-                    .ops
-                    .side
-                    .entries
-                    .iter_mut()
-                    .find(|entry| entry.serial == serial)
-            })
-        else {
+    fn on_side_answer(&mut self, opened: u64, serial: u64, result: Result<Reply, Failure>) {
+        let Some(entry) = self.ops_for(opened).and_then(|ops| {
+            ops.side
+                .entries
+                .iter_mut()
+                .find(|entry| entry.serial == serial)
+        }) else {
             return;
         };
         entry.answer = Some(match result {
@@ -903,7 +1133,8 @@ impl Session {
         }
     }
 
-    /// Searches the open conversation, history not loaded yet included, for `query`.
+    /// Searches the open conversation, history not loaded yet included, for `query`. The matches
+    /// and the error of the previous query go at once: they do not answer this one.
     pub fn find_text(&mut self, query: &str) {
         let Some(find) = self
             .thread
@@ -915,12 +1146,16 @@ impl Session {
         if find.query == query {
             return;
         }
+        let changed = find.query.trim() != query.trim();
         find.query = query.to_owned();
-        if query.trim().is_empty() {
+        if changed {
             find.matches.clear();
             find.matched.clear();
             find.error = None;
-        } else if !find.searching() {
+        }
+        // A new query, or one whose search failed, is searched (again).
+        let search = changed || find.error.is_some();
+        if search && !query.trim().is_empty() && !find.searching() {
             self.send_find();
         }
         self.touch();
@@ -946,43 +1181,54 @@ impl Session {
             query: query.clone(),
         };
         let pending = Pending::Ops(OpsPending::Find {
-            thread_id: thread.id.clone(),
+            opened: thread.ops.opened,
             serial,
             query,
         });
         self.request("threads.find", &params, ReplyKind::Find, pending);
     }
 
+    /// Shows an answer only while the field still holds its query; otherwise the text typed
+    /// meanwhile is searched next.
     fn on_found(
         &mut self,
-        thread_id: &str,
+        opened: u64,
         serial: u64,
         query: String,
         result: Result<Reply, Failure>,
     ) {
         let Some(find) = self
-            .thread
-            .as_mut()
-            .filter(|thread| thread.id == thread_id)
-            .and_then(|thread| thread.ops.find.as_mut())
+            .ops_for(opened)
+            .and_then(|ops| ops.find.as_mut())
             .filter(|find| find.sent == Some(serial))
         else {
             return;
         };
         find.sent = None;
+        let latest = find.query.trim();
+        if latest != query {
+            if !latest.is_empty() {
+                self.send_find();
+            }
+            return;
+        }
         match result {
             Ok(Reply::Find(result)) => {
                 find.matches = result.matches;
-                find.matched = query.clone();
+                find.matched = query;
                 find.error = None;
             }
             Ok(_) => {}
             Err(failure) => find.error = Some(failure.to_string()),
         }
-        let latest = find.query.trim();
-        if !latest.is_empty() && latest != query {
-            self.send_find();
-        }
+    }
+
+    /// The find match the user tapped is one of those shown for the query in the field now.
+    pub fn is_shown_match(&self, item_id: &str) -> bool {
+        self.thread
+            .as_ref()
+            .and_then(|thread| thread.ops.find.as_ref())
+            .is_some_and(|find| find.shown().iter().any(|found| found.item_id == item_id))
     }
 
     /// Brings an item into view: at once when it is loaded, otherwise after the older pages up
@@ -1044,9 +1290,30 @@ impl Session {
 
     // --- queue --------------------------------------------------------------------------------
 
+    /// Images of edited and queued messages on their way back into the draft `key`. They keep
+    /// their room in the draft until they arrive, so neither another message taken back nor a
+    /// new image can take it.
+    pub(super) fn returning_images(&self, key: &str) -> usize {
+        self.pending
+            .values()
+            .map(|pending| match pending {
+                Pending::Ops(
+                    OpsPending::Edit {
+                        thread_id, content, ..
+                    }
+                    | OpsPending::EditQueued {
+                        thread_id, content, ..
+                    },
+                ) if thread_id == key => inline_images(content),
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// Takes a waiting message out of the queue (`threads.editQueued`) and back into the
     /// composer, ahead of anything typed meanwhile. Sending waits until it is back. A message
-    /// with an image that could not come back stays queued.
+    /// with an image that could not come back, or with more images than the draft has room for
+    /// beside those already on their way back, stays queued.
     pub fn edit_queued(&mut self, queue_id: &str) -> Result<(), Refusal> {
         self.ready()?;
         let thread = self.thread.as_ref().ok_or(Refusal::NoThread)?;
@@ -1056,27 +1323,21 @@ impl Session {
             .iter()
             .find(|message| message.id == queue_id)
             .ok_or(Refusal::NotQueued)?;
-        if thread.cancelling.contains(queue_id)
-            || thread.steering.contains(queue_id)
-            || thread.ops.editing.contains(queue_id)
-            || thread.ops.rolling_back
-        {
+        if thread.is_queue_busy(queue_id) || thread.ops.rolling_back {
             return Err(Refusal::Busy);
         }
         let draft = self.drafts.get(&thread.id);
         if draft.is_some_and(super::Draft::is_locked) {
             return Err(Refusal::Busy);
         }
-        let images = message
-            .content
-            .iter()
-            .filter(|block| matches!(block, ContentBlock::Image { .. }))
-            .count();
         let lost = message
             .content
             .iter()
             .any(|block| matches!(block, ContentBlock::Image { data: None, .. }));
-        if lost || images + draft.map_or(0, |draft| draft.images.len()) > MAX_IMAGES {
+        let room = MAX_IMAGES
+            .saturating_sub(draft.map_or(0, |draft| draft.images.len()))
+            .saturating_sub(self.returning_images(&thread.id));
+        if lost || inline_images(&message.content) > room {
             return Err(Refusal::ImageLost);
         }
         let params = ThreadQueueCancelParams {
@@ -1085,6 +1346,7 @@ impl Session {
         };
         let pending = Pending::Ops(OpsPending::EditQueued {
             thread_id: thread.id.clone(),
+            opened: thread.ops.opened,
             queue_id: queue_id.to_owned(),
             content: message.content.clone(),
         });
@@ -1096,15 +1358,27 @@ impl Session {
         Ok(())
     }
 
+    /// Settles a message taken back, in the draft of its conversation wherever the user is now.
+    /// The opening that waits for it keeps the queue entry locked after a success until the
+    /// queue stops listing it; a refusal unlocks it at once.
     fn on_queued_edit(
         &mut self,
         thread_id: &str,
+        opened: u64,
         queue_id: &str,
         content: &[ContentBlock],
         result: Result<Reply, Failure>,
     ) {
-        if let Some(thread) = self.thread.as_mut().filter(|thread| thread.id == thread_id) {
+        if let Some(thread) = self
+            .thread
+            .as_mut()
+            .filter(|thread| thread.ops.opened == opened)
+        {
             thread.ops.editing.remove(queue_id);
+            let listed = thread.queue.iter().any(|message| message.id == queue_id);
+            if result.is_ok() && listed {
+                thread.ops.returned.insert(queue_id.to_owned());
+            }
         }
         let failure = match result {
             Ok(_) => {
@@ -1160,7 +1434,7 @@ impl Session {
             .summary
             .as_ref()
             .and_then(|summary| Some((summary.agent_id.clone(), summary.cwd.clone()?)));
-        let thread_id = thread.id.clone();
+        let opened = thread.ops.opened;
         let ask_targets = targets && !mentions.targets_asked;
         let ask_files = mentions.files_sent.is_none() && mentions.files_query.as_deref() != query;
         self.touch();
@@ -1175,43 +1449,48 @@ impl Session {
                 agent_id,
                 cwd: cwd.clone(),
             };
-            let pending = Pending::Ops(OpsPending::Targets {
-                thread_id: thread_id.clone(),
-            });
+            let pending = Pending::Ops(OpsPending::Targets { opened });
             self.request("agents.mentions", &params, ReplyKind::Mentions, pending);
         }
         if ask_files {
-            self.send_files(thread_id, cwd, query.to_owned());
+            self.send_files(cwd, query.to_owned());
         }
     }
 
-    fn send_files(&mut self, thread_id: String, cwd: String, query: String) {
-        if let Some(thread) = self.thread.as_mut() {
-            thread.ops.mentions.files_sent = Some(query.clone());
-        }
+    fn send_files(&mut self, cwd: String, query: String) {
+        let Some(thread) = self.thread.as_mut() else {
+            return;
+        };
+        thread.ops.mentions.files_sent = Some(query.clone());
+        let opened = thread.ops.opened;
         let params = FsFindParams {
             cwd,
             query: query.clone(),
             limit: Some(MENTION_FILES),
             files_only: None,
         };
-        let pending = Pending::Ops(OpsPending::Files { thread_id, query });
+        let pending = Pending::Ops(OpsPending::Files { opened, query });
         self.request("fs.find", &params, ReplyKind::FileMatches, pending);
     }
 
-    fn on_targets(&mut self, thread_id: &str, result: Result<Reply, Failure>) {
-        let Some(thread) = self.thread.as_mut().filter(|thread| thread.id == thread_id) else {
+    fn on_targets(&mut self, opened: u64, result: Result<Reply, Failure>) {
+        let Some(ops) = self.ops_for(opened) else {
             return;
         };
         // Without the agent's entries the menu still offers files.
-        thread.ops.mentions.targets = Some(match result {
+        ops.mentions.targets = Some(match result {
             Ok(Reply::Mentions(result)) => result.targets,
             _ => Vec::new(),
         });
     }
 
-    fn on_files(&mut self, thread_id: &str, query: String, result: Result<Reply, Failure>) {
-        let Some(thread) = self.thread.as_mut().filter(|thread| thread.id == thread_id) else {
+    fn on_files(&mut self, opened: u64, query: String, result: Result<Reply, Failure>) {
+        let ready = self.ready().is_ok();
+        let Some(thread) = self
+            .thread
+            .as_mut()
+            .filter(|thread| thread.ops.opened == opened)
+        else {
             return;
         };
         let mentions = &mut thread.ops.mentions;
@@ -1225,8 +1504,8 @@ impl Session {
             .summary
             .as_ref()
             .and_then(|summary| summary.cwd.clone());
-        if let (Some(latest), Some(cwd), true) = (latest, cwd, self.ready().is_ok()) {
-            self.send_files(thread_id.to_owned(), cwd, latest);
+        if let (Some(latest), Some(cwd), true) = (latest, cwd, ready) {
+            self.send_files(cwd, latest);
         }
     }
 
@@ -1271,13 +1550,11 @@ impl Session {
 
     // --- sub-conversations --------------------------------------------------------------------
 
-    /// Lists the conversations the open one started.
+    /// Lists the conversations the open one started, from their first page.
     pub fn show_children(&mut self) {
-        let ready = self.ready();
         let Some(thread) = self.thread.as_mut() else {
             return;
         };
-        let serial = thread.ops.next_serial();
         let threads = thread
             .ops
             .children
@@ -1285,31 +1562,71 @@ impl Session {
             .map(|children| children.threads)
             .unwrap_or_default();
         thread.ops.children = Some(Children {
-            loading: ready.is_ok(),
             threads,
-            error: ready.err().map(|refusal| refusal.to_string()),
-            serial,
+            ..Children::default()
         });
-        let thread_id = thread.id.clone();
+        self.send_children(None);
+    }
+
+    /// Lists the next page of the sub-conversations, while the host has more.
+    pub fn more_children(&mut self) {
+        let cursor = self
+            .thread
+            .as_ref()
+            .and_then(|thread| thread.ops.children.as_ref())
+            .filter(|children| !children.loading)
+            .and_then(|children| children.next_cursor.clone());
+        if cursor.is_some() {
+            self.send_children(cursor);
+        }
+    }
+
+    /// Asks for the page of sub-conversations at `cursor`, or the first page. Only the answer to
+    /// the latest request counts.
+    fn send_children(&mut self, cursor: Option<String>) {
+        let ready = self.ready();
+        let Some(thread) = self.thread.as_mut() else {
+            return;
+        };
+        let serial = thread.ops.next_serial();
+        let opened = thread.ops.opened;
+        let parent_id = thread.id.clone();
+        let Some(children) = thread.ops.children.as_mut() else {
+            return;
+        };
+        children.serial = serial;
+        children.loading = ready.is_ok();
+        children.error = ready.err().map(|refusal| refusal.to_string());
         self.touch();
         if ready.is_err() {
             return;
         }
+        let more = cursor.is_some();
         let params = ThreadsListParams {
-            parent_id: Some(thread_id.clone()),
+            parent_id: Some(parent_id),
             limit: Some(LIST_PAGE),
+            cursor,
             ..Default::default()
         };
-        let pending = Pending::Ops(OpsPending::Children { thread_id, serial });
+        let pending = Pending::Ops(OpsPending::Children {
+            opened,
+            serial,
+            more,
+        });
         self.request("threads.list", &params, ReplyKind::ThreadsList, pending);
     }
 
-    fn on_children(&mut self, thread_id: &str, serial: u64, result: Result<Reply, Failure>) {
+    /// A first page replaces the list; a later one adds the conversations not listed yet.
+    fn on_children(
+        &mut self,
+        opened: u64,
+        serial: u64,
+        more: bool,
+        result: Result<Reply, Failure>,
+    ) {
         let Some(children) = self
-            .thread
-            .as_mut()
-            .filter(|thread| thread.id == thread_id)
-            .and_then(|thread| thread.ops.children.as_mut())
+            .ops_for(opened)
+            .and_then(|ops| ops.children.as_mut())
             .filter(|children| children.serial == serial)
         else {
             return;
@@ -1317,7 +1634,20 @@ impl Session {
         children.loading = false;
         match result {
             Ok(Reply::ThreadsList(page)) => {
-                children.threads = page.threads;
+                if !more {
+                    children.threads.clear();
+                }
+                let mut known: HashSet<String> = children
+                    .threads
+                    .iter()
+                    .map(|child| child.id.clone())
+                    .collect();
+                children.threads.extend(
+                    page.threads
+                        .into_iter()
+                        .filter(|child| known.insert(child.id.clone())),
+                );
+                children.next_cursor = page.next_cursor;
                 children.error = None;
             }
             Ok(_) => {}
@@ -1327,29 +1657,41 @@ impl Session {
 
     // --- failures -----------------------------------------------------------------------------
 
-    /// Tells the host the user has seen the failed turn of the open conversation: once per
-    /// failure, while the screen is visible and the conversation is loaded.
-    fn acknowledge_seen_failure(&mut self) {
+    /// The failed turn the open conversation shows that this phone has not told the host about,
+    /// when it could tell it now: the app is in the foreground, connected, and the conversation
+    /// is loaded. One failure of one conversation is told once, an earlier opening included.
+    pub fn unacknowledged_failure(&self) -> Option<&str> {
         if !self.visible || self.ready().is_err() {
-            return;
+            return None;
         }
+        let thread = self.thread.as_ref()?;
+        if thread.timeline.is_none() || thread.loading {
+            return None;
+        }
+        let failure_id = thread
+            .summary
+            .as_ref()
+            .filter(|summary| summary.status == ThreadStatus::Error)?
+            .unseen_failure_id
+            .as_deref()?;
+        let on_its_way = self.pending.values().any(|pending| {
+            matches!(pending, Pending::Ops(OpsPending::Acknowledge { thread_id, failure_id: told, .. })
+                if *thread_id == thread.id && told == failure_id)
+        });
+        let told = on_its_way || thread.ops.acknowledged.as_deref() == Some(failure_id);
+        (!told).then_some(failure_id)
+    }
+
+    /// Tells the host the user has seen the failed turn of the open conversation. The chat
+    /// screen calls it once it drew the conversation in the foreground: a failure that arrives
+    /// while another screen covers the conversation waits until it is in view.
+    pub fn acknowledge_seen_failure(&mut self) {
+        let Some(failure_id) = self.unacknowledged_failure().map(str::to_owned) else {
+            return;
+        };
         let Some(thread) = self.thread.as_mut() else {
             return;
         };
-        if thread.timeline.is_none() || thread.loading {
-            return;
-        }
-        let Some(failure_id) = thread
-            .summary
-            .as_ref()
-            .filter(|summary| summary.status == ThreadStatus::Error)
-            .and_then(|summary| summary.unseen_failure_id.clone())
-        else {
-            return;
-        };
-        if thread.ops.acknowledged.as_ref() == Some(&failure_id) {
-            return;
-        }
         thread.ops.acknowledged = Some(failure_id.clone());
         let params = ThreadAcknowledgeFailureParams {
             thread_id: thread.id.clone(),
@@ -1357,6 +1699,7 @@ impl Session {
         };
         let pending = Pending::Ops(OpsPending::Acknowledge {
             thread_id: thread.id.clone(),
+            opened: thread.ops.opened,
             failure_id,
         });
         self.request(
@@ -1365,11 +1708,13 @@ impl Session {
             ReplyKind::Thread,
             pending,
         );
+        self.touch();
     }
 
     fn on_acknowledged(
         &mut self,
         thread_id: &str,
+        opened: u64,
         failure_id: &str,
         result: Result<Reply, Failure>,
     ) {
@@ -1387,55 +1732,75 @@ impl Session {
                     self.merge_summaries(vec![result.thread]);
                 }
             }
-            // Never reached the host: tell it again once connected.
-            Err(Failure::Disconnected | Failure::NotSent) => thread.ops.acknowledged = None,
+            // Never reached the host: tell it again once connected and in view.
+            Err(Failure::Disconnected | Failure::NotSent) => {
+                if let Some(ops) = self.ops_for(opened) {
+                    ops.acknowledged = None;
+                }
+            }
             _ => {}
         }
     }
 
     // --- wiring -------------------------------------------------------------------------------
 
-    /// Runs after every event from the connection: continues a jump to an older match and
-    /// acknowledges a failure the user now sees.
+    /// Runs after every event from the connection: continues a jump to an older match.
     pub(super) fn after_net(&mut self) {
         self.advance_jump();
-        self.acknowledge_seen_failure();
     }
 
     pub(super) fn on_ops_reply(&mut self, pending: OpsPending, result: Result<Reply, Failure>) {
         match pending {
-            OpsPending::Fork { thread_id } => self.on_forked(&thread_id, result),
-            OpsPending::Edit { thread_id, content } => {
-                self.on_edited(&thread_id, &content, result);
-            }
+            OpsPending::Fork { opened } => self.on_forked(opened, result),
+            OpsPending::Edit {
+                thread_id,
+                opened,
+                content,
+            } => self.on_edited(&thread_id, opened, &content, result),
             OpsPending::Rewind {
-                thread_id,
+                opened,
                 serial,
+                item_id,
                 dry_run,
-            } => self.on_rewound(&thread_id, serial, dry_run, result),
-            OpsPending::Side { thread_id, serial } => {
-                self.on_side_answer(&thread_id, serial, result);
-            }
+                ..
+            } => self.on_rewound(opened, serial, &item_id, dry_run, result),
+            OpsPending::Side { opened, serial } => self.on_side_answer(opened, serial, result),
             OpsPending::Find {
-                thread_id,
+                opened,
                 serial,
                 query,
-            } => self.on_found(&thread_id, serial, query, result),
+            } => self.on_found(opened, serial, query, result),
             OpsPending::EditQueued {
                 thread_id,
+                opened,
                 queue_id,
                 content,
-            } => self.on_queued_edit(&thread_id, &queue_id, &content, result),
-            OpsPending::Targets { thread_id } => self.on_targets(&thread_id, result),
-            OpsPending::Files { thread_id, query } => self.on_files(&thread_id, query, result),
-            OpsPending::Children { thread_id, serial } => {
-                self.on_children(&thread_id, serial, result);
-            }
+            } => self.on_queued_edit(&thread_id, opened, &queue_id, &content, result),
+            OpsPending::Targets { opened } => self.on_targets(opened, result),
+            OpsPending::Files { opened, query } => self.on_files(opened, query, result),
+            OpsPending::Children {
+                opened,
+                serial,
+                more,
+            } => self.on_children(opened, serial, more, result),
             OpsPending::Acknowledge {
                 thread_id,
+                opened,
                 failure_id,
-            } => self.on_acknowledged(&thread_id, &failure_id, result),
+            } => self.on_acknowledged(&thread_id, opened, &failure_id, result),
         }
+    }
+}
+
+impl super::OpenThread {
+    /// A cancel, a steer or a take-back of this queued message has not settled yet. The three
+    /// wait for each other, and a message already back in the composer waits until the queue
+    /// stops listing it.
+    pub fn is_queue_busy(&self, queue_id: &str) -> bool {
+        self.cancelling.contains(queue_id)
+            || self.steering.contains(queue_id)
+            || self.ops.editing.contains(queue_id)
+            || self.ops.returned.contains(queue_id)
     }
 }
 

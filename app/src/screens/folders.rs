@@ -117,7 +117,7 @@ fn rows(state: &AppState) -> Vec<Row> {
         return Vec::new();
     };
     let folders = &session.workbench.folders;
-    let here = folders.path.as_deref().unwrap_or_default();
+    let here = folders.shown_path().unwrap_or_default();
     let mut rows = Vec::new();
     let subfolders: Vec<_> = folders.folders().collect();
     if !subfolders.is_empty() {
@@ -150,10 +150,13 @@ fn rows(state: &AppState) -> Vec<Row> {
             if worktree.path == here {
                 detail.push_str(tr!(" · 当前", " · here"));
             }
+            // A worktree beside the repository can sit outside every project, where the host
+            // refuses to start a conversation. Opening it lets the host check it first, and only
+            // a folder it listed can be picked.
             Row::Worktree {
                 name: super::tail(&worktree.path, 40),
                 detail,
-                action: WorkAction::PickFolder(worktree.path.clone()),
+                action: WorkAction::BrowseFolder(worktree.path.clone()),
             }
         }));
     }
@@ -281,12 +284,7 @@ impl FoldersScreen {
         };
         let folders = &session.workbench.folders;
         let width = cx.turtle().rect().size.x;
-        let path = folders
-            .listing
-            .as_ref()
-            .map(|listing| listing.path.as_str())
-            .or(folders.path.as_deref())
-            .unwrap_or_default();
+        let path = folders.shown_path().unwrap_or_default();
         set_label(
             cx,
             &self.label(ids!(path)),
@@ -345,4 +343,76 @@ fn fill_row(cx: &mut Cx2d, item: &WidgetRef, name: &str, detail: &str, width: f6
         &item.label(ids!(detail)),
         &text::one_line(detail, text::columns(width - 110.0, 8.75)),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use arco_mobile_core::{
+        hosts::HostRecord,
+        pairing::HostOrigin,
+        proto::rpc::{WorktreeInfo, WorktreesResult},
+        session::Session,
+    };
+    use serde_json::json;
+
+    use super::*;
+    use crate::state::Active;
+
+    fn worktree(path: &str, is_main: bool) -> WorktreeInfo {
+        WorktreeInfo {
+            path: path.into(),
+            branch: Some("main".into()),
+            head: None,
+            is_main,
+            is_current: is_main,
+            detached: false,
+        }
+    }
+
+    #[test]
+    fn worktrees_open_for_the_host_to_check_before_one_can_be_picked() {
+        let mut session = Session::new("device");
+        let folders = &mut session.workbench.folders;
+        folders.listing = Some(
+            serde_json::from_value(json!({"path": "/repo", "parent": null, "entries": []}))
+                .unwrap(),
+        );
+        // The host just refused to list the worktree beside the repository.
+        folders.path = Some("/feature".into());
+        folders.worktrees = Some(WorktreesResult {
+            is_repo: true,
+            main_root: Some("/repo".into()),
+            worktrees: vec![worktree("/repo", true), worktree("/feature", false)],
+        });
+        let record = HostRecord {
+            id: "host".into(),
+            origin: HostOrigin::parse("https://desk.example.test").unwrap(),
+            relay: None,
+            label: "desk".into(),
+            device_name: "Phone".into(),
+            device_id: "d".repeat(32),
+            paired_at: 1,
+            last_connected_at: None,
+        };
+        let state = AppState {
+            active: Some(Active { record, session }),
+            ..Default::default()
+        };
+        let worktrees: Vec<_> = rows(&state)
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Worktree { detail, action, .. } => Some((detail, action)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(worktrees.len(), 2);
+        // Nothing is picked unseen: each worktree opens, and the host lists it or refuses.
+        assert!(matches!(&worktrees[0].1, WorkAction::BrowseFolder(path) if path == "/repo"));
+        assert!(matches!(&worktrees[1].1, WorkAction::BrowseFolder(path) if path == "/feature"));
+        // "Here" is the folder on screen, not the refused one, and so is the title.
+        assert!(worktrees[0].0.ends_with("当前"), "{}", worktrees[0].0);
+        assert!(!worktrees[1].0.contains("当前"), "{}", worktrees[1].0);
+        let (_, subtitle) = crate::workbench::titles(&state, crate::state::Screen::Folders);
+        assert_eq!(subtitle, "repo");
+    }
 }

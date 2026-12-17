@@ -15,7 +15,7 @@ use makepad_widgets::*;
 
 use crate::{
     screens::{menu, threads::fill_agent_mark},
-    state::{AppAction, AppState},
+    state::{AppAction, AppState, Screen},
     style::{self, set_label},
     text,
     workbench::WorkAction,
@@ -148,6 +148,17 @@ impl Widget for SearchScreen {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
         let uid = self.widget_uid();
+        // Makepad delivers timer events to hidden screens too: typing on a search that left the
+        // screen, or on an earlier opening of it, never searches.
+        let open = scope
+            .data
+            .get::<AppState>()
+            .is_some_and(|state| is_open(state, self.focused));
+        if !open && (self.typed.is_some() || !self.timer.is_empty()) {
+            cx.stop_timer(self.timer);
+            self.timer = Timer::default();
+            self.typed = None;
+        }
         if self.timer.is_event(event).is_some() {
             self.timer = Timer::default();
             if let Some(text) = self.typed.take() {
@@ -231,6 +242,12 @@ impl Widget for SearchScreen {
         }
         DrawStep::done()
     }
+}
+
+/// Whether the search screen is on screen and still in its opening number `opening`, the one
+/// the typed text belongs to.
+pub fn is_open(state: &AppState, opening: u64) -> bool {
+    state.screen == Screen::Search && state.work.search_opened == opening
 }
 
 impl SearchScreen {

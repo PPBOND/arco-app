@@ -3,7 +3,7 @@
 //! pairing on the host. [`Session`](crate::session::Session) sends the requests; this module
 //! keeps their answers and decodes them on the connection thread.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use arco_proto::{
     Project, ThreadSummary,
@@ -16,7 +16,7 @@ use arco_proto::{
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 
-use crate::rpc::Failure;
+use crate::rpc::{Failure, Reply};
 
 /// Hits a search of every project asks for.
 pub const SEARCH_LIMIT: u32 = 50;
@@ -99,9 +99,40 @@ pub struct Workbench {
     pub changing: HashSet<String>,
     /// Projects with a change in flight, by path.
     pub changing_projects: HashSet<String>,
+    /// Removed conversations, each with the first request ID sent after its removal arrived.
+    /// Answers to earlier requests may list it from before the removal.
+    pub(crate) removals: HashMap<String, u64>,
 }
 
 impl Workbench {
+    /// Takes the conversations removed after request `id` was sent out of its answer, so a list
+    /// or summary the host made before a removal cannot bring one back. A summary of such a
+    /// conversation answers as empty.
+    pub(crate) fn strip_removed(&self, id: u64, reply: Reply) -> Reply {
+        if self.removals.is_empty() {
+            return reply;
+        }
+        let gone = |thread_id: &String| {
+            self.removals
+                .get(thread_id)
+                .is_some_and(|after| id < *after)
+        };
+        match reply {
+            Reply::ThreadsList(mut page) => {
+                page.threads.retain(|thread| !gone(&thread.id));
+                Reply::ThreadsList(page)
+            }
+            Reply::Thread(result) if gone(&result.thread.id) => Reply::Empty,
+            Reply::Work(mut work) => {
+                if let WorkReply::Search(hits) = work.as_mut() {
+                    hits.retain(|hit| !gone(&hit.thread.id));
+                }
+                Reply::Work(work)
+            }
+            reply => reply,
+        }
+    }
+
     /// A conversation the host changed: search hits and the archived list show it as it is now.
     pub(crate) fn upserted(&mut self, summary: &ThreadSummary) {
         for hit in &mut self.search.hits {
@@ -282,6 +313,15 @@ pub struct Folders {
 }
 
 impl Folders {
+    /// The folder on screen: the last listing, or the folder asked for until one arrives. A
+    /// folder the host refused leaves the last listing on screen.
+    pub fn shown_path(&self) -> Option<&str> {
+        self.listing
+            .as_ref()
+            .map(|listing| listing.path.as_str())
+            .or(self.path.as_deref())
+    }
+
     /// The subfolders of the folder on screen, without Git's own `.git`.
     pub fn folders(&self) -> impl Iterator<Item = &FsEntry> {
         self.listing

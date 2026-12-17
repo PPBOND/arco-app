@@ -7,8 +7,8 @@
 //! module lays it out, like Kettu's conversation sheets, and turns taps into [`ChatAction`]s.
 
 use arco_mobile_core::{
-    proto::{ContentBlock, Item, ItemKind},
-    session::{Refusal, Rewind, RewindPhase, Session, Suggestion},
+    proto::{ContentBlock, Item, ItemKind, rpc::RewindFilesResult},
+    session::{EditFrom, Refusal, Rewind, RewindPhase, Session, Suggestion},
     tr, trf,
 };
 use makepad_widgets::*;
@@ -251,6 +251,8 @@ const REWIND_FILES: usize = 8;
 /// What the user asked of the open conversation.
 #[derive(Debug, Clone)]
 pub enum ChatAction {
+    /// Copy the text of an item, by its ID: the text is taken when the copy runs.
+    Copy(String),
     /// Fork the conversation: up to the end of a turn, or all of it.
     Fork(Option<String>),
     /// Ask before taking a user message and everything after it out of the conversation.
@@ -271,12 +273,18 @@ pub enum ChatAction {
     },
     OpenSide,
     CloseSide,
+    /// The side question field changed.
+    SideText(String),
     AskSide(String),
     ClearSide,
     /// List the conversations the open one started.
     Children,
+    /// List their next page.
+    MoreChildren,
     /// The `@` word at the composer's caret changed.
     Mention(Option<String>),
+    /// The chat screen drew a failed turn in the foreground.
+    SeenFailure,
 }
 
 /// The sheets of the chat screen this module fills.
@@ -293,8 +301,9 @@ pub enum ChatSheet {
 /// Questions asked before a conversation operation runs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChatConfirm {
-    /// Take this user message and everything after it out of the conversation.
-    Edit { item_id: String },
+    /// Take this user message and everything after it out of the conversation, as long as the
+    /// newest message is still the one seen when asking.
+    Edit(EditFrom),
 }
 
 /// A long press on a line opens its menu.
@@ -354,8 +363,12 @@ fn item_rows(session: &Session, item_id: &str) -> (String, Vec<SheetRow>) {
     };
     let actions = session.item_actions(item_id);
     let mut rows = Vec::new();
-    if let Some(text) = crate::render::copy_text(item).filter(|text| !text.trim().is_empty()) {
-        rows.push(choice(tr!("复制", "Copy"), "", AppAction::CopyText(text)));
+    if crate::render::has_copy_text(item) {
+        rows.push(choice(
+            tr!("复制", "Copy"),
+            "",
+            chat(ChatAction::Copy(item_id.to_owned())),
+        ));
     }
     if let Some(turn_id) = actions.fork_turn {
         rows.push(choice(
@@ -502,11 +515,25 @@ fn children_rows(session: &Session) -> (String, Vec<SheetRow>) {
         None
     };
     rows.extend(note.map(SheetRow::Note));
+    if !children.loading && children.next_cursor.is_some() {
+        rows.push(choice(
+            tr!("加载更多", "Load more"),
+            "",
+            chat(ChatAction::MoreChildren),
+        ));
+    }
     (title, rows)
 }
 
+/// The text of an item of the open conversation for copying, taken when the copy runs.
+pub fn copy_text(session: &Session, item_id: &str) -> Option<String> {
+    let item = session.thread.as_ref()?.timeline.as_ref()?.item(item_id)?;
+    crate::render::copy_text(item)
+}
+
 /// Carries out a [`ChatAction`] on the open conversation, telling the user why it was refused.
-pub fn dispatch(state: &mut AppState, action: ChatAction) {
+/// A copy returns the action that puts the text on the clipboard.
+pub fn dispatch(state: &mut AppState, action: ChatAction) -> Option<AppAction> {
     if matches!(
         action,
         ChatAction::Fork(_)
@@ -518,9 +545,22 @@ pub fn dispatch(state: &mut AppState, action: ChatAction) {
         state.picker = None;
     }
     let result = match action {
+        ChatAction::Copy(item_id) => {
+            if let Some(text) = state
+                .session()
+                .and_then(|session| copy_text(session, &item_id))
+            {
+                return Some(AppAction::CopyText(text));
+            }
+            Some(Err(Refusal::Gone))
+        }
         ChatAction::AskEdit(item_id) => {
-            state.confirm = Some(Confirm::Chat(ChatConfirm::Edit { item_id }));
-            None
+            // The confirmation keeps the newest message seen now, for the host to check.
+            let asked = state.session().map(|session| session.ask_edit(&item_id));
+            if let Some(Ok(edit)) = &asked {
+                state.confirm = Some(Confirm::Chat(ChatConfirm::Edit(edit.clone())));
+            }
+            asked.map(|asked| asked.map(|_| ()))
         }
         ChatAction::Children => {
             state.picker = Some(Picker::Chat(ChatSheet::Children));
@@ -534,6 +574,7 @@ pub fn dispatch(state: &mut AppState, action: ChatAction) {
     if let Some(Err(refusal)) = result {
         state.toast(refusal.to_string(), true);
     }
+    None
 }
 
 fn run(session: &mut Session, action: ChatAction) -> Result<(), Refusal> {
@@ -547,19 +588,26 @@ fn run(session: &mut Session, action: ChatAction) -> Result<(), Refusal> {
         ChatAction::OpenFind => session.open_find(),
         ChatAction::CloseFind => session.close_find(),
         ChatAction::FindText(query) => session.find_text(&query),
-        ChatAction::Jump { item_id, ordinal } => session.jump_to(&item_id, ordinal),
+        // Only a match listed for the query in the field now; an older answer's rows are gone.
+        ChatAction::Jump { item_id, ordinal } if session.is_shown_match(&item_id) => {
+            session.jump_to(&item_id, ordinal);
+        }
+        ChatAction::Jump { .. } => {}
         ChatAction::OpenSide => session.open_side(),
         ChatAction::CloseSide => session.close_side(),
+        ChatAction::SideText(text) => session.set_side_text(&text),
         ChatAction::ClearSide => session.clear_side(),
+        ChatAction::MoreChildren => session.more_children(),
         ChatAction::Mention(query) => session.mention_query(query.as_deref()),
-        ChatAction::AskEdit(_) | ChatAction::Children => {}
+        ChatAction::SeenFailure => session.acknowledge_seen_failure(),
+        ChatAction::Copy(_) | ChatAction::AskEdit(_) | ChatAction::Children => {}
     }
     Ok(())
 }
 
 pub fn confirm_text(confirm: &ChatConfirm) -> (String, &'static str) {
     match confirm {
-        ChatConfirm::Edit { .. } => (
+        ChatConfirm::Edit(_) => (
             tr!(
                 "从这条消息开始编辑？这条消息会放回输入框，它和之后的所有轮次会移出会话。电脑上的文件改动不会撤销。",
                 "Edit from this message? It goes back to the composer, and it and every later turn leave the conversation. File changes on the computer stay."
@@ -572,9 +620,7 @@ pub fn confirm_text(confirm: &ChatConfirm) -> (String, &'static str) {
 
 pub fn confirmed(state: &mut AppState, confirm: ChatConfirm) {
     let result = match confirm {
-        ChatConfirm::Edit { item_id } => state
-            .session_mut()
-            .map(|session| session.edit_from(&item_id)),
+        ChatConfirm::Edit(edit) => state.session_mut().map(|session| session.edit_from(&edit)),
     };
     if let Some(Err(refusal)) = result {
         state.toast(refusal.to_string(), true);
@@ -614,6 +660,17 @@ pub fn apply_outcomes(state: &mut AppState) {
         )
     };
     state.toast(text, false);
+}
+
+/// The open conversation's failed turn is in view and the host has not been told yet: the chat
+/// screen shows it with the app in the foreground, and no picture covers it. Another screen, the
+/// file browser for one, keeps the conversation open but out of view.
+pub fn failure_in_view(state: &AppState) -> bool {
+    state.screen == Screen::Chat
+        && state.viewer.is_none()
+        && state
+            .session()
+            .is_some_and(|session| session.unacknowledged_failure().is_some())
 }
 
 /// Back closes the topmost panel of the chat screen first. `false` when none was open.
@@ -673,7 +730,8 @@ fn message_line(item: &Item) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The find bar's matches, newest first, each with the line it found when that is loaded.
+/// The find bar's matches for the query in the field, newest first, each with the line it found
+/// when that is loaded. A tap is checked against the same matches.
 pub fn find_rows(session: &Session, columns: usize) -> Vec<FindRow> {
     let Some(thread) = session.thread.as_ref() else {
         return Vec::new();
@@ -682,7 +740,7 @@ pub fn find_rows(session: &Session, columns: usize) -> Vec<FindRow> {
         return Vec::new();
     };
     let timeline = thread.timeline.as_ref();
-    find.matches
+    find.shown()
         .iter()
         .rev()
         .map(|found| {
@@ -867,13 +925,21 @@ pub fn side_rows(session: &Session) -> Vec<SideRow> {
 }
 
 pub fn fill_side(cx: &mut Cx, panel: &ViewRef, session: &Session, rows: usize) {
-    let open = session
+    let Some(side) = session
         .thread
         .as_ref()
-        .is_some_and(|thread| thread.ops.side.open);
-    panel.set_visible(cx, open);
-    if !open {
+        .map(|thread| &thread.ops.side)
+        .filter(|side| side.open)
+    else {
+        panel.set_visible(cx, false);
         return;
+    };
+    panel.set_visible(cx, true);
+    // The field shows what was typed for this conversation; the session empties it once a
+    // question is on its way.
+    let input = panel.text_input(ids!(input));
+    if input.text() != side.input {
+        input.set_text(cx, &side.input);
     }
     style::set_label(cx, &panel.label(ids!(title)), tr!("旁问", "Side question"));
     style::set_label(
@@ -890,7 +956,7 @@ pub fn fill_side(cx: &mut Cx, panel: &ViewRef, session: &Session, rows: usize) {
     style::set_button(cx, &panel.button(ids!(ask)), tr!("提问", "Ask"));
     style::set_placeholder(
         cx,
-        &panel.text_input(ids!(input)),
+        &input,
         tr!(
             "提一个问题，不写进会话…",
             "Ask without adding to the conversation…"
@@ -936,43 +1002,66 @@ pub fn draw_side(cx: &mut Cx2d, widget: &WidgetRef, rows: &[SideRow]) {
 
 // --- file rewind -------------------------------------------------------------------------------
 
-/// The rewind dialog for its phase: what would change, the confirmation, or how it ended.
-pub fn fill_rewind(cx: &mut Cx, panel: &ViewRef, rewind: Option<&Rewind>) {
-    panel.set_visible(cx, rewind.is_some());
-    let Some(rewind) = rewind else {
-        return;
-    };
+/// What the rewind dialog says in one phase.
+struct RewindText<'a> {
+    title: &'static str,
+    body: String,
+    /// The files a check found.
+    files: Option<&'a RewindFilesResult>,
+    /// The confirm button's label and whether it can be tapped.
+    confirm: Option<(&'static str, bool)>,
+    /// The button that closes the dialog. Once the rewind runs it can no longer cancel it.
+    dismiss: &'static str,
+}
+
+fn rewind_text(phase: &RewindPhase) -> RewindText<'_> {
     let ask = tr!("恢复文件？", "Rewind files?");
     let keep = tr!(
         "受跟踪的文件会回到这条消息之前的样子，会话内容保留。",
         "Tracked files go back to how they were before this message. The conversation stays."
     );
-    let (title, body, files, confirm) = match &rewind.phase {
-        RewindPhase::Checking => (
+    let (cancel, close) = (tr!("取消", "Cancel"), tr!("关闭", "Close"));
+    let text = |title, body: String, files, confirm, dismiss| RewindText {
+        title,
+        body,
+        files,
+        confirm,
+        dismiss,
+    };
+    match phase {
+        RewindPhase::Checking => text(
             ask,
             tr!("正在检查检查点…", "Checking the checkpoint…").to_owned(),
             None,
             Some((tr!("恢复文件", "Rewind files"), false)),
+            cancel,
         ),
-        RewindPhase::Ready(Some(preview)) if preview.files_changed.is_empty() => (
+        RewindPhase::Ready(Some(preview)) if preview.files_changed.is_empty() => text(
             ask,
             tr!("没有文件会改变。", "No files would change.").to_owned(),
             None,
             None,
+            close,
         ),
-        RewindPhase::Ready(preview) => (
+        RewindPhase::Ready(preview) => text(
             ask,
             keep.to_owned(),
             preview.as_ref(),
             Some((tr!("恢复文件", "Rewind files"), true)),
+            cancel,
         ),
-        RewindPhase::Rewinding => (
-            ask,
-            keep.to_owned(),
+        RewindPhase::Rewinding => text(
+            tr!("正在恢复文件", "Rewinding files"),
+            tr!(
+                "电脑正在恢复文件。关闭这个窗口不会停止恢复；恢复结束前不能发送消息。",
+                "The computer is putting the files back. Closing this does not stop it; sending waits until it ends."
+            )
+            .to_owned(),
             None,
             Some((tr!("正在恢复…", "Rewinding…"), false)),
+            close,
         ),
-        RewindPhase::Skipped(count) => (
+        RewindPhase::Skipped(count) => text(
             tr!("文件已恢复", "Files rewound"),
             trf!(
                 "有 {count} 个文件的路径上有链接，恢复不安全，已保持原样。",
@@ -980,9 +1069,26 @@ pub fn fill_rewind(cx: &mut Cx, panel: &ViewRef, rewind: Option<&Rewind>) {
             ),
             None,
             None,
+            close,
         ),
-        RewindPhase::Failed(reason) => (ask, reason.clone(), None, None),
+        RewindPhase::Failed(reason) => text(ask, reason.clone(), None, None, close),
+    }
+}
+
+/// The rewind dialog for its phase: what would change, the confirmation, the rewind running, or
+/// how it ended.
+pub fn fill_rewind(cx: &mut Cx, panel: &ViewRef, rewind: Option<&Rewind>) {
+    panel.set_visible(cx, rewind.is_some());
+    let Some(rewind) = rewind else {
+        return;
     };
+    let RewindText {
+        title,
+        body,
+        files,
+        confirm,
+        dismiss,
+    } = rewind_text(&rewind.phase);
     style::set_label(cx, &panel.label(ids!(title)), title);
     style::set_label(cx, &panel.label(ids!(body)), &body);
     panel.view(ids!(files_box)).set_visible(cx, files.is_some());
@@ -1016,12 +1122,7 @@ pub fn fill_rewind(cx: &mut Cx, panel: &ViewRef, rewind: Option<&Rewind>) {
         }
         style::set_label(cx, &panel.label(ids!(files)), &lines.join("\n"));
     }
-    let cancel = if confirm.is_some() {
-        tr!("取消", "Cancel")
-    } else {
-        tr!("关闭", "Close")
-    };
-    style::set_button(cx, &panel.button(ids!(cancel)), cancel);
+    style::set_button(cx, &panel.button(ids!(cancel)), dismiss);
     panel
         .view(ids!(confirm_box))
         .set_visible(cx, confirm.is_some());
@@ -1035,8 +1136,373 @@ pub fn fill_rewind(cx: &mut Cx, panel: &ViewRef, rewind: Option<&Rewind>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arco_mobile_core::proto::{ThreadSource, ThreadStatus, ThreadSummary};
+    use arco_mobile_core::{
+        net::NetEvent,
+        proto::{
+            AgentAuth, AgentCapabilities, AgentInfo, AgentKind, AuthState, HistoryEditCapabilities,
+            StopReason, ThreadEvent, ThreadSource, ThreadStatus, ThreadSummary,
+            rpc::{AppInfo, ServerEvent, ThreadFindMatch, ThreadOpenResult},
+        },
+        rpc::Reply,
+        session::Outgoing,
+    };
     use crate::workbench::WorkAction;
+
+    const THREAD: &str = "fake:a";
+
+    fn summary(status: ThreadStatus) -> ThreadSummary {
+        ThreadSummary {
+            id: THREAD.into(),
+            agent_id: "fake".into(),
+            native_id: "a".into(),
+            title: "Title".into(),
+            preview: None,
+            cwd: Some("/work".into()),
+            created_at: None,
+            updated_at: 0,
+            source: ThreadSource::Arco,
+            origin: None,
+            status,
+            live: true,
+            resumable: true,
+            parent: None,
+            child_count: 0,
+            model: None,
+            archived: false,
+            pinned: false,
+            internal: false,
+            unseen_failure_id: None,
+        }
+    }
+
+    fn item(id: &str, ordinal: u64, turn: &str, kind: ItemKind) -> Item {
+        Item {
+            id: id.into(),
+            ordinal,
+            ts: None,
+            turn_id: Some(turn.into()),
+            kind,
+        }
+    }
+
+    fn user(id: &str, ordinal: u64, turn: &str, text: &str) -> Item {
+        let content = vec![ContentBlock::Text { text: text.into() }];
+        item(id, ordinal, turn, ItemKind::UserMessage { content })
+    }
+
+    fn end(id: &str, ordinal: u64, turn: &str) -> Item {
+        let kind = ItemKind::TurnEnd {
+            stop_reason: StopReason::EndTurn,
+            usage: None,
+            duration_ms: None,
+        };
+        item(id, ordinal, turn, kind)
+    }
+
+    fn history() -> Vec<Item> {
+        vec![
+            user("u1", 1, "t1", "First"),
+            end("e1", 2, "t1"),
+            user("u2", 3, "t2", "Second"),
+            end("e2", 4, "t2"),
+        ]
+    }
+
+    /// Methods of the requests waiting to leave.
+    fn methods(outbox: &[Outgoing]) -> Vec<String> {
+        outbox
+            .iter()
+            .map(|outgoing| {
+                let frame: serde_json::Value = serde_json::from_str(&outgoing.text).unwrap();
+                frame["method"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    /// The app connected to a host, on the chat screen of `THREAD` with `items`, its agent
+    /// able to edit history.
+    fn chatting(thread: ThreadSummary, items: Vec<Item>) -> AppState {
+        let mut session = Session::new("device");
+        session.on_net(NetEvent::Ready {
+            info: AppInfo {
+                relay_actions_v1: false,
+                version: "1.1.5".into(),
+                protocol_version: 1,
+                platform: "windows".into(),
+                hostname: "desk".into(),
+                home_dir: "C:/Users/me".into(),
+                data_dir: "C:/Users/me/.arco".into(),
+                remote_client: true,
+            },
+            device_id: None,
+        });
+        session.agents = vec![AgentInfo {
+            id: "fake".into(),
+            name: "Fake".into(),
+            kind: AgentKind::Acp,
+            installed: true,
+            path: None,
+            version: None,
+            auth: AgentAuth {
+                state: AuthState::Ok,
+                methods: Vec::new(),
+                account: None,
+                provider: None,
+                endpoint: None,
+            },
+            capabilities: AgentCapabilities {
+                resume: true,
+                history_edit: HistoryEditCapabilities {
+                    rollback_conversation: true,
+                    rewind_files: true,
+                    preview_rewind_files: true,
+                    delete_conversation: None,
+                },
+                ..Default::default()
+            },
+            error: None,
+            rate_limits: Vec::new(),
+            rate_limits_updated_at: None,
+            rate_limits_source: None,
+            rate_limits_external: false,
+        }];
+        session.open_thread(THREAD);
+        let open = session
+            .take_outbox()
+            .into_iter()
+            .find(|outgoing| outgoing.text.contains("threads.open"))
+            .unwrap();
+        let snapshot = ThreadOpenResult {
+            thread,
+            items,
+            has_more: false,
+            seq: 1,
+            options: Vec::new(),
+            commands: Vec::new(),
+            usage: Default::default(),
+            queue: Vec::new(),
+        };
+        session.on_net(NetEvent::Reply {
+            id: open.id,
+            result: Ok(Reply::ThreadOpen(Box::new(snapshot))),
+        });
+        session.take_outbox();
+        let record = arco_mobile_core::hosts::HostRecord {
+            id: "host".into(),
+            origin: arco_mobile_core::pairing::HostOrigin::parse("https://desk.example.test")
+                .unwrap(),
+            relay: None,
+            label: "desk".into(),
+            device_name: "Phone".into(),
+            device_id: "d".repeat(32),
+            paired_at: 1,
+            last_connected_at: None,
+        };
+        AppState {
+            active: Some(crate::state::Active { record, session }),
+            screen: Screen::Chat,
+            ..Default::default()
+        }
+    }
+
+    fn session_in(state: &mut AppState) -> &mut Session {
+        state.session_mut().unwrap()
+    }
+
+    #[test]
+    fn a_line_menu_copies_by_item_id_and_takes_the_text_on_tap() {
+        let long = "word ".repeat(20_000);
+        let reply = item(
+            "a1",
+            2,
+            "t1",
+            ItemKind::AgentMessage {
+                text: long.clone(),
+                streaming: true,
+            },
+        );
+        let mut state = chatting(
+            summary(ThreadStatus::Running),
+            vec![user("u1", 1, "t1", "First"), reply],
+        );
+        let (_, rows) = item_rows(state.session().unwrap(), "a1");
+        // The row carries the item's ID, not its text.
+        assert!(rows.iter().any(|row| matches!(row,
+            SheetRow::Choice { action: AppAction::Chat(ChatAction::Copy(id)), .. } if id == "a1")));
+        // The text grows after the menu was built; the tap copies what is there then.
+        session_in(&mut state).on_net(NetEvent::Event(Box::new(ServerEvent::Thread {
+            thread_id: THREAD.into(),
+            seq: 2,
+            event: ThreadEvent::TextDelta {
+                item_id: "a1".into(),
+                delta: "end".into(),
+            },
+        })));
+        let copied = dispatch(&mut state, ChatAction::Copy("a1".into()));
+        assert!(matches!(copied, Some(AppAction::CopyText(text)) if text == format!("{long}end")));
+        // A line that left the conversation copies nothing and says so.
+        assert!(dispatch(&mut state, ChatAction::Copy("gone".into())).is_none());
+        assert!(state.toast.is_some_and(|toast| toast.error));
+        // An empty line offers no copy.
+        let blank = item(
+            "a2",
+            3,
+            "t1",
+            ItemKind::AgentMessage {
+                text: "  ".into(),
+                streaming: false,
+            },
+        );
+        assert!(!crate::render::has_copy_text(&blank));
+    }
+
+    #[test]
+    fn asking_to_edit_keeps_the_newest_message_seen_then() {
+        let mut state = chatting(summary(ThreadStatus::Idle), history());
+        dispatch(&mut state, ChatAction::AskEdit("u1".into()));
+        let Some(Confirm::Chat(ChatConfirm::Edit(edit))) = state.confirm.clone() else {
+            panic!("{:?}", state.confirm);
+        };
+        assert_eq!(
+            (edit.item_id.as_str(), edit.last_seen.as_str()),
+            ("u1", "u2")
+        );
+        // A newer message arrives before the user confirms; the edit still names u2.
+        for (seq, item) in [(2, user("u3", 5, "t3", "Newer")), (3, end("e3", 6, "t3"))] {
+            session_in(&mut state).on_net(NetEvent::Event(Box::new(ServerEvent::Thread {
+                thread_id: THREAD.into(),
+                seq,
+                event: ThreadEvent::ItemAdded { item },
+            })));
+        }
+        session_in(&mut state).take_outbox();
+        state.confirm = None;
+        confirmed(&mut state, ChatConfirm::Edit(edit));
+        let outbox = session_in(&mut state).take_outbox();
+        assert_eq!(methods(&outbox), ["threads.rollback"]);
+        let frame: serde_json::Value = serde_json::from_str(&outbox[0].text).unwrap();
+        assert_eq!(frame["params"]["lastSeenUserMessageId"], "u2");
+    }
+
+    #[test]
+    fn the_rewind_dialog_offers_close_while_the_rewind_runs() {
+        let running = rewind_text(&RewindPhase::Rewinding);
+        assert_eq!(running.dismiss, "关闭");
+        assert_eq!(running.confirm, Some(("正在恢复…", false)));
+        assert!(running.body.contains("不会停止"), "{}", running.body);
+        // Before anything changed on the computer, closing cancels.
+        assert_eq!(rewind_text(&RewindPhase::Checking).dismiss, "取消");
+        assert_eq!(rewind_text(&RewindPhase::Ready(None)).dismiss, "取消");
+        assert_eq!(rewind_text(&RewindPhase::Skipped(1)).dismiss, "关闭");
+
+        // Closing the dialog of a running rewind and opening it again shows the same rewind,
+        // asks nothing new, and keeps the composer locked.
+        let mut state = chatting(summary(ThreadStatus::Idle), history());
+        let session = session_in(&mut state);
+        session.begin_rewind("u2").unwrap();
+        session.take_outbox();
+        let thread = session.thread.as_mut().unwrap();
+        let rewind = thread.ops.rewind.as_mut().unwrap();
+        rewind.phase = RewindPhase::Ready(None);
+        session.confirm_rewind().unwrap();
+        assert_eq!(methods(&session.take_outbox()), ["threads.rewindFiles"]);
+        assert!(close_panel(&mut state));
+        dispatch(&mut state, ChatAction::Rewind("u1".into()));
+        let session = state.session_mut().unwrap();
+        let shown = session.thread.as_ref().unwrap().ops.rewind.clone().unwrap();
+        assert_eq!(shown.phase, RewindPhase::Rewinding);
+        assert_eq!(rewind_text(&shown.phase).dismiss, "关闭");
+        assert!(session.take_outbox().is_empty());
+        assert!(session.thread.as_ref().unwrap().ops.restoring());
+    }
+
+    #[test]
+    fn sub_conversations_offer_the_next_page() {
+        let mut state = chatting(summary(ThreadStatus::Idle), history());
+        let session = session_in(&mut state);
+        session.show_children();
+        let ask = session.take_outbox();
+        let child = |id: &str| ThreadSummary {
+            id: id.into(),
+            ..summary(ThreadStatus::Idle)
+        };
+        session.on_net(NetEvent::Reply {
+            id: ask[0].id,
+            result: Ok(Reply::ThreadsList(
+                arco_mobile_core::proto::rpc::ThreadsListResult {
+                    threads: vec![child("fake:c1")],
+                    next_cursor: Some("page-2".into()),
+                },
+            )),
+        });
+        let more = |state: &AppState| {
+            let (_, rows) = children_rows(state.session().unwrap());
+            rows.iter().any(|row| {
+                matches!(
+                    row,
+                    SheetRow::Choice {
+                        action: AppAction::Chat(ChatAction::MoreChildren),
+                        ..
+                    }
+                )
+            })
+        };
+        assert!(more(&state));
+        dispatch(&mut state, ChatAction::MoreChildren);
+        assert_eq!(
+            methods(&session_in(&mut state).take_outbox()),
+            ["threads.list"]
+        );
+        // While the page loads there is nothing more to ask.
+        assert!(!more(&state));
+    }
+
+    #[test]
+    fn stale_find_matches_are_neither_listed_nor_jumped_to() {
+        let mut state = chatting(summary(ThreadStatus::Idle), history());
+        let session = session_in(&mut state);
+        session.open_find();
+        let find = session.thread.as_mut().unwrap().ops.find.as_mut().unwrap();
+        // Matches of "First" while the field holds "Second".
+        find.query = "Second".into();
+        find.matched = "First".into();
+        find.matches = vec![ThreadFindMatch {
+            item_id: "u1".into(),
+            ordinal: 1,
+            count: 1,
+        }];
+        assert!(find_rows(state.session().unwrap(), 40).is_empty());
+        dispatch(
+            &mut state,
+            ChatAction::Jump {
+                item_id: "u1".into(),
+                ordinal: 1,
+            },
+        );
+        assert_eq!(session_in(&mut state).take_jump(), None);
+    }
+
+    #[test]
+    fn a_failure_counts_as_seen_only_on_the_chat_screen_and_once() {
+        let mut failed = summary(ThreadStatus::Error);
+        failed.unseen_failure_id = Some("failure-1".into());
+        let mut state = chatting(failed, history());
+        // On the file page the conversation is open but out of view.
+        state.screen = Screen::Files;
+        assert!(!failure_in_view(&state));
+        // A picture over the conversation hides it too.
+        state.screen = Screen::Chat;
+        state.viewer = Some(crate::state::ImageKey::Preview);
+        assert!(!failure_in_view(&state));
+        // Back on the conversation it is seen, once.
+        state.viewer = None;
+        assert!(failure_in_view(&state));
+        dispatch(&mut state, ChatAction::SeenFailure);
+        dispatch(&mut state, ChatAction::SeenFailure);
+        let outbox = session_in(&mut state).take_outbox();
+        assert_eq!(methods(&outbox), ["threads.acknowledgeFailure"]);
+        assert!(!failure_in_view(&state));
+    }
 
     #[test]
     fn menu_entries_carry_their_actions() {

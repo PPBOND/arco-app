@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use arco_mobile_core::{
     proto::rpc::{GitCommitResult, GitRefLabel, GitReviewRowKind},
     tr, trf,
-    workbench::short_id,
+    workbench::{Branches, short_id},
 };
 use makepad_widgets::*;
 
@@ -437,32 +437,47 @@ impl GitLogScreen {
                     trf!("{} 个提交", "{} commits", log.commits.len())
                 }
             }
-            GitTab::Branches => {
-                let branches = &git.branches;
-                match (&branches.error, &branches.result) {
-                    (Some(error), _) => error.clone(),
-                    (None, Some(result)) if !result.is_repo => tr!(
-                        "这个文件夹不是 Git 仓库。",
-                        "This folder is not a Git repository."
-                    )
-                    .to_owned(),
-                    (None, Some(result)) => match &result.current {
-                        Some(current) => trf!(
-                            "{} 个本地分支，当前在 {current}",
-                            "{} local branches; on {current}",
-                            result.branches.len()
-                        ),
-                        None => trf!(
-                            "{} 个本地分支，当前不在任何分支上",
-                            "{} local branches; HEAD is detached",
-                            result.branches.len()
-                        ),
-                    },
-                    (None, None) => tr!("正在读取分支…", "Reading the branches…").to_owned(),
-                }
-            }
+            GitTab::Branches => branches_status(&git.branches),
         };
         set_label(cx, &self.label(ids!(status.text)), &text);
+    }
+}
+
+/// What the branches tab says: read, being read, not read, or failed. Branches read before stay
+/// listed while they are read again or cannot be, and the line says so.
+fn branches_status(branches: &Branches) -> String {
+    match (&branches.error, &branches.result) {
+        (Some(error), Some(_)) => trf!(
+            "显示的是之前读取的分支：{error}",
+            "Showing the branches read before: {error}"
+        ),
+        (Some(error), None) => error.clone(),
+        (None, Some(_)) if branches.loading => tr!(
+            "正在更新，显示的是之前读取的分支。",
+            "Updating; showing the branches read before."
+        )
+        .to_owned(),
+        (None, Some(result)) if !result.is_repo => tr!(
+            "这个文件夹不是 Git 仓库。",
+            "This folder is not a Git repository."
+        )
+        .to_owned(),
+        (None, Some(result)) => match &result.current {
+            Some(current) => trf!(
+                "{} 个本地分支，当前在 {current}",
+                "{} local branches; on {current}",
+                result.branches.len()
+            ),
+            None => trf!(
+                "{} 个本地分支，当前不在任何分支上",
+                "{} local branches; HEAD is detached",
+                result.branches.len()
+            ),
+        },
+        (None, None) if branches.loading => {
+            tr!("正在读取分支…", "Reading the branches…").to_owned()
+        }
+        (None, None) => tr!("还没有读取分支。", "The branches have not been read.").to_owned(),
     }
 }
 
@@ -899,5 +914,37 @@ mod tests {
             "main · origin/main"
         );
         assert_eq!(refs_text(&[]), "");
+    }
+
+    #[test]
+    fn the_branch_line_tells_unread_reading_failed_and_earlier_branches_apart() {
+        let offline = arco_mobile_core::session::Refusal::Offline.to_string();
+        let mut branches = Branches::default();
+        assert_eq!(branches_status(&branches), "还没有读取分支。");
+        branches.loading = true;
+        assert_eq!(branches_status(&branches), "正在读取分支…");
+        // Opened offline: no endless reading.
+        branches.loading = false;
+        branches.error = Some(offline.clone());
+        assert_eq!(branches_status(&branches), offline);
+        branches.error = None;
+        branches.result = Some(arco_mobile_core::proto::rpc::GitBranchesResult {
+            is_repo: true,
+            current: Some("main".into()),
+            branches: vec!["main".into(), "dev".into()],
+        });
+        assert_eq!(branches_status(&branches), "2 个本地分支，当前在 main");
+        // Read again: the earlier list stays, and the line says it is the earlier one.
+        branches.loading = true;
+        assert_eq!(
+            branches_status(&branches),
+            "正在更新，显示的是之前读取的分支。"
+        );
+        branches.loading = false;
+        branches.error = Some(offline.clone());
+        assert_eq!(
+            branches_status(&branches),
+            format!("显示的是之前读取的分支：{offline}")
+        );
     }
 }

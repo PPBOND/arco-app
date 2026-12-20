@@ -45,7 +45,7 @@ live_design! {
             title = <Label> {
                 width: Fill
                 padding: 0
-                flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 11.0 } }
+                flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 11.0 } }
             }
             archived = <View> {
                 width: Fit, height: Fit
@@ -53,7 +53,7 @@ live_design! {
             }
             when = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+                draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 9.0 } }
             }
         }
         snippet = <View> {
@@ -63,16 +63,16 @@ live_design! {
                 width: Fit, height: Fit
                 before = <Label> {
                     padding: 0
-                    flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 9.75 } }
+                    flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: 9.75 } }
                 }
             }
             marked = <Label> {
                 padding: 0
-                flow: Right, draw_text: { color: (ARCO_PRIMARY), text_style: <THEME_FONT_BOLD> { font_size: 9.75 } }
+                flow: Right, draw_text: { color: (ARCO_PRIMARY), text_style: <ConversationStrong> { font_size: 9.75 } }
             }
             after = <Label> {
                 padding: 0
-                flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 9.75 } }
+                flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: 9.75 } }
             }
         }
         place = <View> {
@@ -81,7 +81,7 @@ live_design! {
             text = <Label> {
                 width: Fill
                 padding: 0
-                flow: Right, draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 8.75 } }
+                flow: Right, draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 8.75 } }
             }
         }
     }
@@ -93,7 +93,17 @@ live_design! {
             width: Fill, height: Fit
             flow: Down, spacing: 8
             padding: {left: 14, right: 14, top: 4, bottom: 6}
-            field = <Field> {}
+            field = <Field> {
+                draw_text: {text_style: <ConversationBody> {font_size: 11.0}}
+                draw_bg: {
+                    color: #EDEFF4
+                    color_hover: #E9ECF3
+                    color_focus: #F2F5FA
+                    color_down: #F2F5FA
+                    color_empty: #EDEFF4
+                    border_radius: 8.0
+                }
+            }
             scope = <View> {
                 visible: false
                 width: Fill, height: Fit
@@ -101,7 +111,7 @@ live_design! {
                 align: {y: 0.5}
                 scope_label = <Label> {
                     padding: 0
-                    flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 9.5 } }
+                    flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: 9.5 } }
                 }
                 widen = <ChipButton> {
                     icon_walk: { width: 10, height: 10 }

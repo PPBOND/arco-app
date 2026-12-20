@@ -66,7 +66,7 @@ live_design! {
             align: {x: 0.5, y: 0.5}
             text = <Label> {
                 padding: 0
-                draw_text: { color: #FFFFFFCC, text_style: <THEME_FONT_REGULAR> { font_size: 10.5 } }
+                draw_text: { color: #FFFFFFCC, text_style: <ConversationBody> { font_size: 10.5 } }
             }
         }
         pager = <View> {
@@ -87,7 +87,7 @@ live_design! {
             page = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { color: #FFFFFFCC, text_style: <THEME_FONT_REGULAR> { font_size: 10.0 } }
+                draw_text: { color: #FFFFFFCC, text_style: <ConversationBody> { font_size: 10.0 } }
             }
             close = <Button> {
                 width: 40, height: 40

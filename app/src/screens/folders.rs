@@ -37,14 +37,14 @@ live_design! {
             name = <Label> {
                 width: Fill
                 padding: 0
-                flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: 10.5 } }
+                flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 10.5 } }
             }
             detail_box = <View> {
                 width: Fill, height: Fit
                 detail = <Label> {
                     width: Fill
                     padding: 0
-                    flow: Right, draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 8.75 } }
+                    flow: Right, draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 8.75 } }
                 }
             }
         }

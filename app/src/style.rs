@@ -153,30 +153,30 @@ live_design! {
         width: Fit, height: Fit
         draw_text: {
             color: (ARCO_TEXT)
-            text_style: <THEME_FONT_REGULAR> { font_size: 12.0, line_spacing: 1.4 }
+            text_style: <ConversationBody> { font_size: 12.0, line_spacing: 1.4 }
         }
     }
 
     // Kettu's greeting: 26sp semibold.
     pub LargeTitle = <ArcoText> {
-        draw_text: { text_style: <THEME_FONT_BOLD> { font_size: 23.0, line_spacing: 1.2 } }
+        draw_text: { text_style: <ConversationStrong> { font_size: 22.0, line_spacing: 1.16 } }
     }
 
     // Kettu's navigation title: 17sp semibold.
     pub TitleText = <ArcoText> {
-        draw_text: { text_style: <THEME_FONT_BOLD> { font_size: 12.75 } }
+        draw_text: { text_style: <ConversationStrong> { font_size: 12.75, line_spacing: 1.22 } }
     }
 
     // Kettu's row title: 16sp.
     pub StrongText = <ArcoText> {
-        draw_text: { text_style: <THEME_FONT_BOLD> { font_size: 12.0 } }
+        draw_text: { text_style: <ConversationStrong> { font_size: 12.0, line_spacing: 1.24 } }
     }
 
     // Kettu's facts: 13sp.
     pub MutedText = <ArcoText> {
         draw_text: {
             color: (ARCO_MUTED)
-            text_style: <THEME_FONT_REGULAR> { font_size: 9.75 }
+            text_style: <ConversationBody> { font_size: 9.75, line_spacing: 1.3 }
         }
     }
 
@@ -184,8 +184,15 @@ live_design! {
     pub SmallText = <ArcoText> {
         draw_text: {
             color: (ARCO_FAINT)
-            text_style: <THEME_FONT_REGULAR> { font_size: 8.5 }
+            text_style: <ConversationBody> { font_size: 8.5, line_spacing: 1.25 }
         }
+    }
+
+    // Consistent title alignment below the host controls.
+    pub PageTitleRow = <View> {
+        width: Fill, height: 52
+        padding: {left: 18, right: 18}
+        align: {y: 0.5}, spacing: 8
     }
 
     // Kettu's glass circle buttons of the top bar: 42 across, white with a hairline rim.
@@ -213,6 +220,18 @@ live_design! {
                 sdf.fill(mix(#00000000, #11182712, self.down));
                 return sdf.result;
             }
+        }
+    }
+
+    pub ToolbarButton = <GlassButton> {
+        width: 44, height: 44
+        icon_walk: {width: 17, height: Fit}
+        draw_icon: {
+            color: #48586A
+            color_hover: #293849
+            color_focus: #293849
+            color_down: #25374D
+            color_disabled: #A7AFBB
         }
     }
 

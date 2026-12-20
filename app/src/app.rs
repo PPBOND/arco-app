@@ -136,7 +136,7 @@ live_design! {
                                         title = <Label> {
                                             width: Fit
                                             padding: 0
-                                            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 11.6 } }
+                                            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 11.6 } }
                                         }
                                         title_mark = <View> {
                                             visible: false
@@ -166,22 +166,22 @@ live_design! {
                                 }
                                 action = <ChipButton> {}
                                 // Search, settings and the project menu, see `crate::workbench`.
-                                search = <GlassButton> {
+                                search = <ToolbarButton> {
                                     visible: false
                                     icon_walk: { width: Fit, height: 15 }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/search.svg") }
                                 }
-                                settings = <GlassButton> {
+                                settings = <ToolbarButton> {
                                     visible: false
                                     icon_walk: { width: 16, height: Fit }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/settings.svg") }
                                 }
-                                more = <GlassButton> {
+                                more = <ToolbarButton> {
                                     visible: false
                                     icon_walk: { width: 15, height: Fit }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/more.svg") }
                                 }
-                                files = <GlassButton> {
+                                files = <ToolbarButton> {
                                     visible: false
                                     icon_walk: { width: 16, height: Fit }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg") }

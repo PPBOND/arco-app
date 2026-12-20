@@ -41,8 +41,13 @@ live_design! {
             width: Fill, height: Fit
             flow: Down, spacing: 6
             padding: {left: 18, right: 16, top: 4, bottom: 6}
-            mode = <ArcoText> { width: Fill, draw_text: { color: (ARCO_PRIMARY), text_style: { font_size: 10.0 } } }
-            <View> {
+            mode_box = <View> {
+                visible: false
+                width: Fill, height: Fit
+                mode = <ArcoText> {width: Fill, draw_text: {color: (ARCO_PRIMARY), text_style: {font_size: 10.0}}}
+            }
+            git_box = <View> {
+                visible: false
                 width: Fill, height: Fit
                 spacing: 8, align: {y: 0.5}
                 git = <MutedText> { width: Fill }
@@ -59,7 +64,11 @@ live_design! {
                 }
                 path = <StrongText> { width: Fill, flow: Right }
             }
-            error = <ErrorText> { width: Fill }
+            error_box = <View> {
+                visible: false
+                width: Fill, height: Fit
+                error = <ErrorText> {width: Fill}
+            }
         }
         list = <PortalList> {
             width: Fill, height: Fill
@@ -85,7 +94,7 @@ live_design! {
             who = <Label> {
                 width: Fill
                 padding: 0
-                flow: Right, draw_text: { text_style: <THEME_FONT_REGULAR> { font_size: 8.0 }, color: (ARCO_PRIMARY) }
+                flow: Right, draw_text: { text_style: <ConversationBody> { font_size: 8.0 }, color: (ARCO_PRIMARY) }
             }
         }
         number = <Label> {
@@ -249,7 +258,7 @@ impl Widget for FilesScreen {
             } else {
                 ""
             };
-            self.label(ids!(mode)).set_visible(cx, !mode.is_empty());
+            self.view(ids!(mode_box)).set_visible(cx, !mode.is_empty());
             style::set_label(cx, &self.label(ids!(mode)), mode);
             let git = match &files.status {
                 Some(status) if status.is_repo => trf!(
@@ -268,7 +277,8 @@ impl Widget for FilesScreen {
                 Some(_) => tr!("不是 Git 仓库", "Not a Git repository").to_owned(),
                 None => String::new(),
             };
-            self.label(ids!(git)).set_text(cx, &git);
+            self.view(ids!(git_box)).set_visible(cx, !git.is_empty());
+            style::set_label(cx, &self.label(ids!(git)), &git);
             let history = self.button(ids!(history));
             let repo = files.status.as_ref().is_some_and(|status| status.is_repo);
             history.set_visible(cx, repo && state.attach_to.is_none());
@@ -287,7 +297,8 @@ impl Widget for FilesScreen {
                 (None, true) => tr!("正在加载…", "Loading…").to_owned(),
                 (None, false) => String::new(),
             };
-            self.label(ids!(error)).set_text(cx, &error);
+            self.view(ids!(error_box)).set_visible(cx, !error.is_empty());
+            style::set_label(cx, &self.label(ids!(error)), &error);
         }
         let list_uid = self.portal_list(ids!(list)).widget_uid();
         while let Some(widget) = self.view.draw_walk(cx, scope, walk).step() {

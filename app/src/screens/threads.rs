@@ -87,38 +87,54 @@ live_design! {
     // Kettu's section bar: "Projects 3", 15sp semibold with a faint count.
     pub KettuSection = <View> {
         width: Fill, height: Fit
-        padding: {left: 20, right: 12, top: 18, bottom: 6}
+        padding: {left: 18, right: 18, top: 14, bottom: 5}
         spacing: 6
         align: {y: 0.5}
         text = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_BOLD> { font_size: 11.25 } }
+            draw_text: { color: (ARCO_TEXT2), text_style: <ConversationStrong> { font_size: 11.25 } }
         }
         count = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 9.75 } }
+            draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 9.75 } }
         }
     }
 
     // One conversation: the agent's mark in a 20 wide slot, the title, and its state or time.
     pub SessionRow = <View> {
         width: Fill, height: Fit
-        padding: {left: 20, right: 20, top: 11, bottom: 11}
+        padding: {left: 18, right: 18, top: 9, bottom: 9}
         spacing: 10
         align: {y: 0.5}
         cursor: Hand
-        <View> {
-            width: 20, height: 20
+        <RoundedView> {
+            width: 28, height: 28
             align: {x: 0.5, y: 0.5}
+            draw_bg: {color: #E9F0F8, border_radius: 5.0}
             <Icon> {
-                icon_walk: {width: 16,height: Fit}
-                draw_icon: {svg_file: dep("crate://self/resources/icons/nav-chats.svg"),color:(ARCO_MUTED)}
+                icon_walk: {width: 16, height: Fit}
+                draw_icon: {svg_file: dep("crate://self/resources/icons/nav-chats.svg"), color: #x49637E}
             }
         }
-        title = <Label> {
-            width: Fill
-            padding: 0
-            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: 11.25 } }
+        <View> {
+            width: Fill, height: Fit
+            flow: Down, spacing: 2
+            title = <Label> {
+                width: Fill
+                padding: 0
+                flow: Right
+                draw_text: {color: (ARCO_TEXT), text_style: <ConversationStrong> {font_size: 11.25, line_spacing: 1.22}}
+            }
+            preview_box = <View> {
+                visible: false
+                width: Fill, height: Fit
+                preview = <Label> {
+                    width: Fill
+                    padding: 0
+                    flow: Right
+                    draw_text: {color: (ARCO_MUTED), text_style: <ConversationBody> {font_size: 9.25, line_spacing: 1.22}}
+                }
+            }
         }
         waiting = <View> {
             visible: false
@@ -128,7 +144,7 @@ live_design! {
             <StateDot> {}
             waiting_text = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_ATT), text_style: <THEME_FONT_BOLD> { font_size: 9.4 } }
+                draw_text: { color: (ARCO_ATT), text_style: <ConversationStrong> { font_size: 9.4 } }
             }
         }
         running = <View> {
@@ -141,14 +157,14 @@ live_design! {
             width: Fit, height: Fit
             failed_text = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_DANGER), text_style: <THEME_FONT_BOLD> { font_size: 9.4 } }
+                draw_text: { color: (ARCO_DANGER), text_style: <ConversationStrong> { font_size: 9.4 } }
             }
         }
         when_box = <View> {
             width: Fit, height: Fit
             when = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 9.4 } }
+                draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 9.4 } }
             }
         }
     }
@@ -575,7 +591,9 @@ pub fn fill_session_row(
     thread: &ThreadSummary,
     content_width: f64,
 ) {
-    let columns = text::columns(content_width - 64.0, 11.25);
+    let trailing = if thread.archived { 0.0 } else { 68.0 };
+    let text_width = content_width - trailing;
+    let columns = text::columns(text_width, 11.25);
     let title = text::one_line(&thread.title, columns);
     let title = if title.is_empty() {
         tr!("未命名会话", "Untitled").to_owned()
@@ -583,11 +601,27 @@ pub fn fill_session_row(
         title
     };
     set_label(cx, &row.label(ids!(title)), &title);
+    let when = super::short_ago(thread.updated_at);
+    let preview = if thread.archived {
+        (!when.is_empty()).then_some(when.as_str())
+    } else {
+        thread
+            .preview
+            .as_deref()
+            .map(crate::render::first_line)
+            .map(str::trim)
+            .filter(|preview| !preview.is_empty() && *preview != thread.title.trim())
+    };
+    row.view(ids!(preview_box)).set_visible(cx, preview.is_some());
+    if let Some(preview) = preview {
+        let preview = text::one_line(preview, text::columns(text_width, 9.25));
+        set_label(cx, &row.label(ids!(preview)), &preview);
+    }
 
-    let waiting = thread.status == ThreadStatus::AwaitingInput;
-    let running = thread.status == ThreadStatus::Running;
+    let waiting = !thread.archived && thread.status == ThreadStatus::AwaitingInput;
+    let running = !thread.archived && thread.status == ThreadStatus::Running;
     // Like the desktop's sidebar: a failure is marked until it was viewed.
-    let failed = super::menu::has_unseen_failure(thread);
+    let failed = !thread.archived && super::menu::has_unseen_failure(thread);
     row.view(ids!(waiting)).set_visible(cx, waiting);
     if waiting {
         set_label(cx, &row.label(ids!(waiting_text)), tr!("等待中", "Waiting"));
@@ -597,9 +631,9 @@ pub fn fill_session_row(
     if failed {
         set_label(cx, &row.label(ids!(failed_text)), tr!("失败", "Failed"));
     }
-    let when = super::short_ago(thread.updated_at);
-    row.view(ids!(when_box))
-        .set_visible(cx, !waiting && !running && !failed && !when.is_empty());
+    row.view(ids!(when_box)).set_visible(
+        cx, !thread.archived && !waiting && !running && !failed && !when.is_empty(),
+    );
     set_label(cx, &row.label(ids!(when)), &when);
 }
 

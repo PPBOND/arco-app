@@ -37,7 +37,7 @@ live_design! {
             color_down: (ARCO_TEXT2)
             color_focus: (ARCO_TEXT2)
             color_disabled: (ARCO_FAINT)
-            text_style: <THEME_FONT_REGULAR> { font_size: 9.5 }
+            text_style: <ConversationBody> { font_size: 9.5 }
         }
         draw_bg: {
             instance chosen: 0.0
@@ -59,19 +59,19 @@ live_design! {
         subject = <Label> {
             width: Fill
             padding: 0
-            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: 11.0 } }
+            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 11.0 } }
         }
         meta = <Label> {
             width: Fill
             padding: 0
-            flow: Right, draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+            flow: Right, draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 9.0 } }
         }
         refs_box = <View> {
             width: Fill, height: Fit
             refs = <Label> {
                 width: Fill
                 padding: 0
-                flow: Right, draw_text: { color: (ARCO_PRIMARY), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+                flow: Right, draw_text: { color: (ARCO_PRIMARY), text_style: <ConversationBody> { font_size: 9.0 } }
             }
         }
     }
@@ -88,7 +88,7 @@ live_design! {
         name = <Label> {
             width: Fill
             padding: 0
-            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: 11.0 } }
+            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 11.0 } }
         }
         current = <View> {
             width: Fit, height: Fit
@@ -144,16 +144,16 @@ live_design! {
         status = <Label> {
             width: 52
             padding: 0
-            draw_text: { color: (ARCO_ACCENT), text_style: <THEME_FONT_REGULAR> { font_size: 8.75 } }
+            draw_text: { color: (ARCO_ACCENT), text_style: <ConversationBody> { font_size: 8.75 } }
         }
         path = <Label> {
             width: Fill
             padding: 0
-            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: 10.0 } }
+            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 10.0 } }
         }
         counts = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 8.75 } }
+            draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 8.75 } }
         }
     }
 
@@ -586,10 +586,17 @@ impl Widget for CommitScreen {
                     .error
                     .clone()
                     .unwrap_or_else(|| tr!("正在读取提交…", "Reading the commit…").to_owned());
-                list.set_item_range(cx, 0, 1);
+                list.set_item_range(cx, 0, 2);
                 while let Some(index) = list.next_visible_item(cx) {
-                    let row = list.item(cx, index, live_id!(Note));
-                    set_label(cx, &row.label(ids!(text)), &text);
+                    let row = match index {
+                        0 => {
+                            let row = list.item(cx, index, live_id!(Note));
+                            set_label(cx, &row.label(ids!(text)), &text);
+                            row
+                        }
+                        1 => list.item(cx, index, live_id!(Tail)),
+                        _ => continue,
+                    };
                     row.draw_all(cx, &mut Scope::empty());
                 }
                 continue;

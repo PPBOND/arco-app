@@ -26,7 +26,7 @@ live_design! {
     // value and a chevron.
     SettingsRow = <View> {
         width: Fill, height: Fit
-        padding: {left: 14, right: 14, top: 12, bottom: 12}
+        padding: {left: 13, right: 13, top: 10, bottom: 10}
         spacing: 12
         align: {y: 0.5}
         show_bg: true
@@ -43,12 +43,13 @@ live_design! {
                 return sdf.result;
             }
         }
-        icon_box = <View> {
-            width: 24, height: Fit
+        icon_box = <RoundedView> {
+            width: 30, height: 30
             align: {x: 0.5, y: 0.5}
+            draw_bg: {color: #EEF3F9, border_radius: 5.0}
             icon = <Icon> {
-                icon_walk: { width: 20, height: 20 }
-                draw_icon: { color: (ARCO_ICON) }
+                icon_walk: { width: 16, height: 16 }
+                draw_icon: { color: #4D627C }
             }
         }
         text_box = <View> {
@@ -57,7 +58,7 @@ live_design! {
             title = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_BODY) } }
+                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 11.25 } }
             }
             subtitle_box = <View> {
                 visible: false
@@ -65,7 +66,7 @@ live_design! {
                 subtitle = <Label> {
                     width: Fill
                     padding: 0
-                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_FACTS), line_spacing: 1.3 } }
+                    draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: (ARCO_SIZE_FACTS), line_spacing: 1.3 } }
                 }
             }
         }
@@ -74,7 +75,7 @@ live_design! {
             width: Fit, height: Fit
             value = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_PILL) } }
+                draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: (ARCO_SIZE_PILL) } }
             }
         }
         chevron = <View> {

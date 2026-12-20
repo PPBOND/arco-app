@@ -17,16 +17,18 @@ live_design! {
     use crate::style::*;
 
     pub PairScreen = {{PairScreen}} {
+        show_bg: true
+        draw_bg: {color: (ARCO_DESK)}
         width: Fill, height: Fill
         flow: Down
         <ScrollYView> {
             width: Fill, height: Fill
             flow: Down, spacing: 14
-            padding: {left: 16, right: 16, top: 4, bottom: 20}
+            padding: {left: 16, right: 16, top: 10, bottom: 20}
             intro = <View> {
                 width: Fill, height: Fit
-                flow: Down, spacing: 6
-                padding: {left: 6, right: 6, bottom: 2}
+                flow: Down, spacing: 7
+                padding: {left: 2, right: 2, bottom: 3}
                 title = <LargeTitle> { width: Fill }
                 body = <MutedText> { width: Fill }
             }
@@ -56,7 +58,7 @@ live_design! {
                     <View> {
                         width: Fill, height: Fit
                         flow: Down, spacing: 2
-                        invite_title = <StrongText> { draw_text: { color: (ARCO_PRIMARY_DOWN) } }
+                        invite_title = <StrongText> { width: Fill, draw_text: { color: (ARCO_PRIMARY_DOWN) } }
                         invite_address = <MutedText> { width: Fill, flow: Right }
                     }
                     clear = <ChipButton> {}

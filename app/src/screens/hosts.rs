@@ -29,14 +29,14 @@ live_design! {
     }
 
     HostRow = <RoundedView> {
-        width: Fill, height: 85
+        width: Fill, height: 76
         margin: {left: 18, right: 18, bottom: 10}
         padding: {left: 14, right: 6}
         cursor: Hand
         spacing: 10, align: {y: 0.5}
         draw_bg: {color: #142342D9, border_size: 1., border_color: #8ABDFF57, border_radius: 10.}
         <RoundedView> {
-            width: 44, height: 44
+            width: 40, height: 40
             align: {x:0.5, y:0.5}
             draw_bg: {color: #6399FF30, border_radius: 7.}
             <Icon> {
@@ -47,14 +47,16 @@ live_design! {
         <View> {
             width: Fill, height: Fit
             flow: Down, spacing: 4
-            <View> {
-                width: Fill, height: Fit, spacing: 8
-                align: {y: 0.5}
-                label = <Label> { padding: 0, flow: Right, draw_text: { color: #FFFFFF, text_style: <THEME_FONT_BOLD> {font_size: 13.} } }
-                dot = <Dot> {width: 7, height: 7}
-                status = <Label> { padding: 0, flow: Right, draw_text: {color: #C4D9FB, text_style: <THEME_FONT_REGULAR> {font_size: 9.} } }
+            label = <Label> {
+                width: Fill, padding: 0, flow: Right
+                draw_text: {color: #FFFFFF, text_style: <ConversationStrong> {font_size: 12.5}}
             }
-            route = <Label> {width: Fill, padding: 0, flow: Right, draw_text: {color: #ADBDDA, text_style: <THEME_FONT_REGULAR> {font_size: 9.5}}}
+            <View> {
+                width: Fill, height: Fit, spacing: 6
+                align: {y: 0.5}
+                dot = <Dot> {width: 6, height: 6}
+                status = <Label> {width: Fill, padding: 0, flow: Right, draw_text: {color: #B9CAE5, text_style: <ConversationBody> {font_size: 9.25}}}
+            }
         }
         remove = <GlassButton> {
             enable_long_press: true
@@ -71,7 +73,7 @@ live_design! {
             width: Fill, height: Fill
             flow: Down
             sky = <View> {
-                width: Fill, height: 300
+                width: Fill, height: 228
                 flow: Down
                 padding: {left: 21, right: 16, top: 12}
                 <View> {
@@ -83,7 +85,7 @@ live_design! {
                     scan = <NightIcon> { draw_icon: { svg_file: dep("crate://self/resources/icons/scan.svg") } }
                 }
                 title = <Label> {
-                    margin: {top: 23, bottom: 6}
+                    margin: {top: 16, bottom: 6}
                     padding: 0
                     draw_text: {color: #FFFFFF, text_style: <THEME_FONT_BOLD> {font_size: 24.0}}
                 }
@@ -205,7 +207,7 @@ impl Widget for HostsScreen {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let list_uid = self.portal_list(ids!(list)).widget_uid();
         let h = cx.turtle().inner_rect().size.y;
-        let height = (h * 0.46).min((h - 206.).max(74.)).round() as i64;
+        let height = (h * 0.40).min(260.).min((h - 206.).max(74.)).round() as i64;
         if height != self.sky_height {
             self.sky_height = height;
             let height = height as f64;
@@ -283,22 +285,18 @@ impl Widget for HostsScreen {
                 } else if let Some(host) = state.hosts.get(index) {
                     self.shown.insert(index, Target::Host(host.id.clone()));
                     let row = list.item(cx, index, live_id!(Row));
-                    let cols = crate::text::columns(width - 158., 9.5);
+                    let cols = crate::text::columns(width - 161., 9.25);
                     set_label(
                         cx,
                         &row.label(ids!(label)),
                         &crate::text::one_line(
                             &host.label,
-                            crate::text::columns(width - 210., 13.),
+                            crate::text::columns(width - 152., 12.5),
                         ),
                     );
-                    set_label(
-                        cx,
-                        &row.label(ids!(route)),
-                        &crate::text::one_line(&route_text(host), cols),
-                    );
                     let (status, color) = host_state(state, host);
-                    set_label(cx, &row.label(ids!(status)), &status);
+                    let detail = format!("{status} · {}", route_text(host));
+                    set_label(cx, &row.label(ids!(status)), &crate::text::one_line(&detail, cols));
                     row.view(ids!(dot))
                         .apply_over(cx, live! {draw_bg:{color:(color)}});
                     row

@@ -20,19 +20,46 @@ live_design! {
     // An icon and its label share one hit area.
     DockTab = <View> {
         width: Fill, height: Fill
-        flow: Down, spacing: 3
+        flow: Down, spacing: 4
         align: {x: 0.5, y: 0.5}
         cursor: Hand
+        show_bg: true
+        draw_bg: {
+            color: #00000000
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                sdf.box(5.0, 5.0, self.rect_size.x - 10.0, self.rect_size.y - 10.0, 7.0);
+                sdf.fill(self.color);
+                return sdf.result;
+            }
+        }
         // A single blue tint indicates selection; the whole cell accepts taps.
         // Makepad fits an icon's paths into the top left of its walk, so the walk takes the
         // icon's own shape and the tab centers it.
         icon = <Icon> {
-            icon_walk: { width: 22, height: Fit }
+            icon_walk: { width: 19, height: Fit }
             draw_icon: { color: (ARCO_MUTED) }
         }
         caption = <Label> {
             padding: 0, flow: Right
-            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> {font_size: 8.3} }
+            draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> {font_size: 8.5} }
+        }
+    }
+
+    ComposeAction = <ToolbarButton> {
+        draw_icon: {
+            color: #x245EAD
+            color_hover: #1E4E93
+            color_focus: #1E4E93
+            color_down: #1E4E93
+        }
+        draw_bg: {
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                sdf.box(5.0, 6.0, self.rect_size.x - 10.0, self.rect_size.y - 12.0, 7.0);
+                sdf.fill(mix(#E1ECFC, #C6DBF8, self.down));
+                return sdf.result;
+            }
         }
     }
 
@@ -42,34 +69,31 @@ live_design! {
         top = <View> {
             width: Fill, height: 58
             padding: {left: 18,right: 10}
-            spacing: 4, align: {y:0.5}
+            spacing: 1, align: {y:0.5}
             show_bg: true
             draw_bg: {color:(ARCO_DESK)}
             computer = <View> {
-                width: Fit, height: 44, cursor: Hand, spacing: 7, align: {y:0.5}
+                width: Fill, height: 44, cursor: Hand, spacing: 7, align: {y:0.5}
                 dot = <Dot> {width: 8,height: 8}
                 host = <Label> {
+                    width: Fit
                     padding: 0, flow: Right
-                    draw_text: {color: (ARCO_TEXT),text_style:<THEME_FONT_BOLD>{font_size:11.5}}
+                    draw_text: {color: (ARCO_TEXT),text_style:<ConversationStrong>{font_size:11.5}}
                 }
                 <Icon> { icon_walk: {width: 10,height: Fit} draw_icon: {svg_file: dep("crate://self/resources/icons/down.svg"),color:(ARCO_MUTED)} }
             }
-            <View> { width: Fill, height: 1 }
-            refresh = <GlassButton> {
-                visible:false, icon_walk: {width: 18,height:Fit}
-                draw_icon: { svg_file: dep("crate://self/resources/icons/refresh.svg"),color:(ARCO_PRIMARY) }
+            refresh = <ToolbarButton> {
+                visible: false
+                draw_icon: {svg_file: dep("crate://self/resources/icons/refresh.svg")}
             }
-            avatar = <GlassButton> {
-                icon_walk: {width:21,height:Fit}
-                draw_icon: {svg_file: dep("crate://self/resources/icons/nav-profile.svg"),color:(ARCO_PRIMARY)}
+            avatar = <ToolbarButton> {
+                draw_icon: {svg_file: dep("crate://self/resources/icons/settings.svg")}
             }
-            search = <GlassButton> {
-                icon_walk: {width:19,height:Fit}
-                draw_icon: {svg_file: dep("crate://self/resources/icons/search.svg"),color:(ARCO_PRIMARY)}
+            search = <ToolbarButton> {
+                draw_icon: {svg_file: dep("crate://self/resources/icons/search.svg")}
             }
-            plus = <GlassButton> {
-                icon_walk: { width:21,height:Fit }
-                draw_icon: {svg_file: dep("crate://self/resources/icons/nav-write.svg"),color:(ARCO_PRIMARY)}
+            plus = <ComposeAction> {
+                draw_icon: {svg_file: dep("crate://self/resources/icons/nav-write.svg")}
             }
         }
         <View> {
@@ -111,6 +135,8 @@ const TAB_IDS: [(Tab, &[LiveId]); 4] = [
 struct Shown {
     tab: Tab,
     host: String,
+    host_columns: usize,
+    english: bool,
     /// The color of the connection's dot.
     link: u32,
 
@@ -163,8 +189,15 @@ impl Widget for MainChrome {
             && let Some(tab) = state.tab()
         {
             let session = state.session();
+            let actions = if tab == Tab::Usage { 4.0 } else { 3.0 };
+            let width = cx.turtle().inner_rect().size.x;
+            // Keep all toolbar targets at their own width even with a long host name.
+            // Budget for the wider Latin glyphs as well as Han, the dot and the chevron.
+            let host_columns = ((width - 65.0 - actions * 44.0).max(0.0) / 14.5) as usize;
             let shown = Shown {
                 tab,
+                host_columns,
+                english: arco_mobile_core::i18n::is_english(),
                 host: state
                     .active
                     .as_ref()
@@ -198,6 +231,12 @@ impl MainChrome {
                 crate::style::ARCO_MUTED
             });
             let view = self.view(id);
+            let fill = if tab == shown.tab {
+                crate::style::rgb(0xE9F1FC)
+            } else {
+                vec4(0., 0., 0., 0.)
+            };
+            view.apply_over(cx, live! { draw_bg: { color: (fill) } });
             let title = match tab {
                 Tab::Sessions => tr!("会话", "Chats"),
                 Tab::Projects => tr!("项目", "Projects"),
@@ -214,7 +253,7 @@ impl MainChrome {
         let host = if shown.host.is_empty() {
             tr!("电脑", "Computer").to_owned()
         } else {
-            crate::text::one_line(&shown.host, if shown.refresh.is_some() { 9 } else { 14 })
+            crate::text::one_line(&shown.host, shown.host_columns)
         };
         set_label(cx, &self.label(ids!(host)), &host);
         let dot = crate::style::rgb(shown.link);

@@ -27,23 +27,17 @@ live_design! {
         width: Fill, height: Fill
         flow: Down
         show_bg: true,draw_bg:{color:(ARCO_DESK)}
-        <View> {
-            width: Fill, height: 50, align: {y:0.5}
-            padding: {left: 20, right: 14}
+        <PageTitleRow> {
             heading = <LargeTitle> {}
             <View> { width: Fill, height: 1 }
-            all = <Button> {
-                text: "", width:Fit,height:42, padding:{left:8,right:6}
-                draw_text:{color:(ARCO_PRIMARY),color_hover:(ARCO_PRIMARY),color_down:(ARCO_PRIMARY_DOWN),text_style:<THEME_FONT_REGULAR>{font_size:11.}}
-                draw_bg:{fn pixel(self)->vec4{return vec4(0.);}}
-            }
+            all = <QuietButton> { height: 34 }
         }
         list = <PortalList> {
+            reuse_items: true
             Status = <StatusRow> {}
             width: Fill, height: Fill
             Section = <KettuSection> {
-                padding: {top:14, bottom:7, left:22}
-                text = { draw_text: {color:(ARCO_MUTED),text_style:<THEME_FONT_REGULAR>{font_size:10.}} }
+                padding: {top: 14, bottom: 6, left: 18}
             }
             Need = <NeedRow> {}
             Note = <View> {
@@ -66,7 +60,7 @@ pub struct OverviewScreen {
     #[rust]
     host: String,
     #[rust]
-    revision: Option<u64>,
+    revision: Option<(u64, bool)>,
     #[rust]
     lines: Vec<Line>,
 }
@@ -185,9 +179,10 @@ impl Widget for OverviewScreen {
                 self.revision = None;
                 widget.as_portal_list().set_first_id_and_scroll(0, 0.);
             }
-            if self.revision != Some(session.revision()) {
+            let revision = (session.revision(), arco_mobile_core::i18n::is_english());
+            if self.revision != Some(revision) {
                 self.lines = lines(session);
-                self.revision = Some(session.revision());
+                self.revision = Some(revision);
             }
             let lines = &self.lines;
             let width = cx.turtle().inner_rect().size.x;

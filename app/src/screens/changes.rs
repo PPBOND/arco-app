@@ -47,11 +47,11 @@ live_design! {
             flow: Down, spacing: 3
             name = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 12.0 } }
+                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 12.0 } }
             }
             facts = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.75 } }
+                draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.75 } }
             }
         }
         count_box = <RoundedView> {
@@ -62,7 +62,7 @@ live_design! {
             draw_bg: { color: (ARCO_ACCENT_SOFT), border_radius: 5.5 }
             count = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_ACCENT_DOWN), text_style: <THEME_FONT_BOLD> { font_size: 9.0 } }
+                draw_text: { color: (ARCO_ACCENT_DOWN), text_style: <ConversationStrong> { font_size: 9.0 } }
             }
         }
         <Icon> {

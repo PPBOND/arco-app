@@ -103,35 +103,35 @@ live_design! {
             line = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 9.75, line_spacing: 1.35 } }
+                draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: 9.75, line_spacing: 1.35 } }
             }
         }
     }
 
     UsageSection = <View> {
         width: Fill, height: Fit
-        padding: {left: 22, right: 22, top: 18, bottom: 0}
+        padding: {left: 22, right: 22, top: 14, bottom: 4}
         spacing: 6
         align: {y: 0.5}
         title = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_BOLD> { font_size: 9.5 } }
+            draw_text: { color: (ARCO_MUTED), text_style: <ConversationStrong> { font_size: 9.5 } }
         }
         count = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 9.5 } }
+            draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 9.5 } }
         }
         <View> { width: Fill, height: 1 }
         note = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 8.5 } }
+            draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 8.5 } }
         }
     }
 
     // The top of an agent's card: its mark, name and plan, then the sign-in.
     UsageAgent = <CardTop> {
-        flow: Down, spacing: 5
-        padding: {left: 16, right: 16, top: 14, bottom: 6}
+        flow: Down, spacing: 7
+        padding: {left: 14, right: 14, top: 12, bottom: 7}
         <View> {
             width: Fill, height: Fit
             spacing: 8
@@ -139,7 +139,7 @@ live_design! {
             mark = <AgentMark> { width: 20, height: 20 }
             name = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 11.5 } }
+                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 11.5 } }
             }
             plan = <Tag> {}
         }
@@ -154,7 +154,7 @@ live_design! {
                 status = <Label> {
                     width: Fill
                     padding: 0
-                    draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 9.0, line_spacing: 1.3 } }
+                    draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: 9.0, line_spacing: 1.3 } }
                 }
             }
         }
@@ -169,12 +169,12 @@ live_design! {
             width: Fill, height: Fit
             title = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 11.0 } }
+                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 11.0 } }
             }
         }
         detail = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+            draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.0 } }
         }
     }
 
@@ -193,7 +193,7 @@ live_design! {
                 align: {y: 0.5}
                 label = <Label> {
                     padding: 0
-                    draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: 11.0 } }
+                    draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 11.0 } }
                 }
                 reached = <Tag> {
                     visible: false
@@ -208,7 +208,7 @@ live_design! {
             }
             percent = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 11.0 } }
+                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 11.0 } }
             }
         }
         bar = <UsageBar> {}
@@ -217,7 +217,7 @@ live_design! {
             reset = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.0, line_spacing: 1.3 } }
+                draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.0, line_spacing: 1.3 } }
             }
         }
         detail_box = <View> {
@@ -225,7 +225,7 @@ live_design! {
             detail = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 8.5, line_spacing: 1.3 } }
+                draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 8.5, line_spacing: 1.3 } }
             }
         }
     }
@@ -244,17 +244,17 @@ live_design! {
         draw_bg: { color: (ARCO_SUBTLE), border_radius: 5.0 }
         label = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 8.5 } }
+            draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 8.5 } }
         }
         value = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 14.0 } }
+            draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 14.0 } }
         }
         sub_box = <View> {
             width: Fit, height: Fit
             sub = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 8.5 } }
+                draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 8.5 } }
             }
         }
     }
@@ -277,23 +277,23 @@ live_design! {
             align: {y: 1.0}
             value = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 19.5 } }
+                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 19.5 } }
             }
             unit = <Label> {
                 padding: {bottom: 3}
-                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.75 } }
+                draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.75 } }
             }
         }
         sub = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+            draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.0 } }
         }
         <View> {
             width: Fill, height: Fit
             hint = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 8.5, line_spacing: 1.3 } }
+                draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 8.5, line_spacing: 1.3 } }
             }
         }
     }
@@ -306,7 +306,7 @@ live_design! {
             text = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 8.5, line_spacing: 1.3 } }
+                draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 8.5, line_spacing: 1.3 } }
             }
         }
     }
@@ -345,7 +345,7 @@ live_design! {
             width: Fill, height: Fit
             text = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: 11.0 } }
+                draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 11.0 } }
             }
         }
         <Icon> {
@@ -362,9 +362,8 @@ live_design! {
         show_bg: true, draw_bg: {color: (ARCO_DESK)}
         width: Fill, height: Fill
         flow: Down
-        tab_title = <View> {
-            visible: false, width: Fill, height: 50
-            padding: {left: 20, right: 20}, align: {y:0.5}
+        tab_title = <PageTitleRow> {
+            visible: false
             caption = <LargeTitle> {}
         }
         list = <PortalList> {

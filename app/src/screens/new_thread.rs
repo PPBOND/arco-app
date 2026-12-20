@@ -50,14 +50,14 @@ live_design! {
                 width: Fill
                 padding: 0
                 flow: Right
-                draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 10.5 } }
+                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 10.5 } }
             }
         }
         meta = <Label> {
             width: Fill
             padding: 0
             flow: Right
-            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+            draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.0 } }
         }
     }
 
@@ -91,7 +91,7 @@ live_design! {
                 width: Fill
                 padding: 0
                 flow: Right
-                draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 10.5 } }
+                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 10.5 } }
             }
             // A hidden label keeps its room: the name centers by the mark without a plan.
             plan_box = <View> {
@@ -100,7 +100,7 @@ live_design! {
                     width: Fill
                     padding: 0
                     flow: Right
-                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+                    draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.0 } }
                 }
             }
         }
@@ -136,13 +136,13 @@ live_design! {
                 width: Fill
                 padding: 0
                 flow: Right
-                draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: 11.0 } }
+                draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 11.0 } }
             }
             facts = <Label> {
                 width: Fill
                 padding: 0
                 flow: Right
-                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+                draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.0 } }
             }
         }
         <Icon> {
@@ -176,7 +176,7 @@ live_design! {
                     tagline = <Label> {
                         width: Fill
                         padding: 0
-                        draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 16.0, line_spacing: 1.25 } }
+                        draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 16.0, line_spacing: 1.25 } }
                     }
                 }
                 // The newest conversations, to go on with instead of starting anew.
@@ -228,7 +228,7 @@ live_design! {
                         cursor: Hand
                         all_label = <Label> {
                             padding: 0
-                            draw_text: { color: (ARCO_PRIMARY), text_style: <THEME_FONT_REGULAR> { font_size: 9.5 } }
+                            draw_text: { color: (ARCO_PRIMARY), text_style: <ConversationBody> { font_size: 9.5 } }
                         }
                     }
                 }

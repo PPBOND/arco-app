@@ -45,8 +45,8 @@ live_design! {
 
     // A single static illustration with the project count and sort order.
     ProjectsHead = <View> {
-        width: Fill, height: 130, flow: Overlay
-        margin: {left: 16, right: 16, top: 4, bottom: 14}
+        width: Fill, height: 118, flow: Overlay
+        margin: {left: 16, right: 16, top: 3, bottom: 10}
         <RoundImage> {
             width: Fill, height: Fill, fit: Stretch
             source: dep("crate://self/resources/galaxy.png")
@@ -55,7 +55,7 @@ live_design! {
         <View> {
             width: Fill, height: Fill
             flow: Down, spacing: 6
-            padding: {left: 18, top: 16, bottom: 14}
+            padding: {left: 16, right: 16, top: 12, bottom: 10}
             text = <LargeTitle> { draw_text:{color:#FFFFFF} }
             count = <Label> {padding:0,draw_text:{color:#DEE9FF,text_style:<THEME_FONT_REGULAR>{font_size:10.0}}}
             <View> {width:1,height:Fill}
@@ -80,12 +80,12 @@ live_design! {
     }
 
     pub NeedRow = <RoundedView> {
-        width: Fill, height: 72, flow: Down
+        width: Fill, height: 64, flow: Down
         margin: {left: 16, right: 16, bottom: 6}
         cursor: Hand
-        draw_bg: {color: #FFFFFF, border_radius: 8.0}
+        draw_bg: {color: #FFFFFF, border_radius: 8.0, border_size: 0.6, border_color: #E6EBF2}
         <View> {
-            width: Fill, height: 72, spacing: 12
+            width: Fill, height: 64, spacing: 11
             padding: {left: 14,right: 14}
             align: {y: 0.5}
             badge = <RoundedView> {
@@ -98,10 +98,10 @@ live_design! {
             <View> {
                 width: Fill, height: Fit
                 flow: Down, spacing: 4
-                title = <Label> {width:Fill, padding: 0,flow: Right,draw_text:{color:(ARCO_TEXT),text_style:<THEME_FONT_BOLD>{font_size:11.7}}}
-                summary = <Label> {width:Fill,padding: 0,flow: Right,draw_text:{color:(ARCO_MUTED),text_style:<THEME_FONT_REGULAR>{font_size:9.9}}}
+                title = <Label> {width:Fill, padding: 0,flow: Right,draw_text:{color:(ARCO_TEXT),text_style:<ConversationStrong>{font_size:11.7}}}
+                summary = <Label> {width:Fill,padding: 0,flow: Right,draw_text:{color:(ARCO_MUTED),text_style:<ConversationBody>{font_size:9.9}}}
             }
-            when = <Label> {padding:0,flow:Right,draw_text:{color:(ARCO_MUTED),text_style:<THEME_FONT_REGULAR>{font_size:9.0}}}
+            when = <Label> {padding:0,flow:Right,draw_text:{color:(ARCO_MUTED),text_style:<ConversationBody>{font_size:9.0}}}
         }
 
     }
@@ -109,10 +109,10 @@ live_design! {
     // Project, session and action rows share the icon centre (45), text inset
     // (70) and trailing inset (30). Keep the entire folder row tappable.
     ProjectRow = <RoundedView> {
-        width: Fill, height: 46
+        width: Fill, height: 48
         margin: {left:16,right:16,top:2,bottom:2}
-        padding: {left: 14, right: 14}
-        draw_bg: {color: #FFFFFF, border_radius: 8.0}
+        padding: {left: 14, right: 12}
+        draw_bg: {color: #FFFFFF, border_radius: 8.0, border_size: 0.6, border_color: #E6EBF2}
         spacing: 10
         align: {y: 0.5}
         cursor: Hand
@@ -131,7 +131,7 @@ live_design! {
             align: {y: 0.5}
             name = <Label> {
                 padding: 0
-                flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 12.0 } }
+                flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 12.0 } }
             }
             chevron_box = <View> {
                 width: Fit, height: Fit
@@ -149,7 +149,7 @@ live_design! {
             <StateDot> {}
             waiting_count = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_ATT), text_style: <THEME_FONT_BOLD> { font_size: 9.4 } }
+                draw_text: { color: (ARCO_ATT), text_style: <ConversationStrong> { font_size: 9.4 } }
             }
         }
         failed = <View> {
@@ -160,7 +160,7 @@ live_design! {
             <StateDot> { draw_bg: { color: (ARCO_DANGER) } }
             failed_count = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_DANGER), text_style: <THEME_FONT_BOLD> { font_size: 9.4 } }
+                draw_text: { color: (ARCO_DANGER), text_style: <ConversationStrong> { font_size: 9.4 } }
             }
         }
         running = <View> {
@@ -171,14 +171,14 @@ live_design! {
             <RunningMark> { width: 11, height: 11 }
             running_count = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_BOLD> { font_size: 9.4 } }
+                draw_text: { color: (ARCO_TEXT2), text_style: <ConversationStrong> { font_size: 9.4 } }
             }
         }
         count_box = <View> {
             width: Fit, height: Fit
             count = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: 9.4 } }
+                draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 9.4 } }
             }
         }
     }
@@ -237,7 +237,7 @@ live_design! {
             Status = <StatusRow> {}
             Head = <ProjectsHead> {}
             Project = <ProjectRow> {}
-            Session = <SessionRow> { spacing: 15, padding: {left: 35, right: 30, top: 8, bottom: 8} }
+            Session = <SessionRow> { spacing: 10, padding: {left: 31, right: 28, top: 7, bottom: 7} }
             Footer = <FooterRow> {}
             Note = <RoundedView> {
                 width: Fill, height: Fit,flow:Down,spacing:10

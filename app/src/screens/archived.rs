@@ -28,6 +28,7 @@ live_design! {
         padding: {right: 10}
         restore = <MiniButton> {}
         delete = <PlainIconButton> {
+            icon_walk: {width: 14, height: 14}
             draw_icon: { svg_file: dep("crate://self/resources/icons/remove.svg") }
         }
     }
@@ -37,10 +38,8 @@ live_design! {
         width: Fill, height: Fill
         flow: Down
         // As a tab of the dock, under the frame's top bar, the page names itself.
-        tab_title = <View> {
-            visible: false, width: Fill, height: 50
-            padding: {left: 20, right: 20}
-            align: {y:0.5}, spacing: 8
+        tab_title = <PageTitleRow> {
+            visible: false
             text = <LargeTitle> {}
             count = <MutedText> {}
         }
@@ -50,6 +49,7 @@ live_design! {
             text = <MutedText> { width: Fill }
         }
         list = <PortalList> {
+            reuse_items: true
             width: Fill, height: Fill
             Header = <KettuSection> { padding: {top: 14, bottom: 4} }
             Row = <ArchivedRow> {}
@@ -197,8 +197,8 @@ impl Widget for ArchivedScreen {
                             continue;
                         };
                         let row = list.item(cx, index, live_id!(Row));
-                        // The two buttons take the room the time had.
-                        fill_session_row(cx, &row, thread, width - 80.0 - 90.0);
+                        // Reserve the trailing actions. Archived timestamps read below the title.
+                        fill_session_row(cx, &row, thread, width - 174.0);
                         style::set_button(cx, &row.button(ids!(restore)), tr!("恢复", "Restore"));
                         self.drawn.insert(index, thread.id.clone());
                         row

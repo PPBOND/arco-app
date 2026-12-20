@@ -16,21 +16,26 @@ live_design! {
 
     pub ScanScreen = {{ScanScreen}} {
         width: Fill, height: Fill
-        flow: Down, spacing: 18
-        padding: {left: 20, right: 20, top: 8, bottom: 20}
-        align: {x: 0.5}
-        <RoundedView> {
-            width: Fill, height: 360
-            draw_bg: { color: #x1F1F1F, border_radius: 12.0 }
-            align: {x: 0.5, y: 0.5}
-            preview = <Image> { width: 320, height: 320, fit: Smallest }
+        show_bg: true
+        draw_bg: {color: (ARCO_DESK)}
+        <ScrollYView> {
+            width: Fill, height: Fill
+            flow: Down, spacing: 14
+            padding: {left: 18, right: 18, top: 10, bottom: 20}
+            align: {x: 0.5}
+            frame = <RoundedView> {
+                width: Fill, height: 288
+                draw_bg: {color: #x151D29, border_radius: 12.0}
+                align: {x: 0.5, y: 0.5}
+                preview = <Image> {width: Fill, height: Fill, fit: Smallest}
+            }
+            status = <ArcoText> {width: Fill, align: {x: 0.5}}
+            manual = <QuietButton> {
+                width: Fill, height: 46
+                draw_icon: {svg_file: dep("crate://self/resources/icons/paste.svg")}
+            }
+            note = <SmallText> {width: Fill, align: {x: 0.5}, draw_text: {color: (ARCO_MUTED)}}
         }
-        status = <ArcoText> { width: Fill, align: {x: 0.5} }
-        manual = <QuietButton> {
-            width: Fill, height: 46
-            draw_icon: { svg_file: dep("crate://self/resources/icons/paste.svg") }
-        }
-        note = <SmallText> { width: Fill, align: {x: 0.5}, draw_text: { color: (ARCO_MUTED) } }
     }
 }
 
@@ -38,6 +43,8 @@ live_design! {
 pub struct ScanScreen {
     #[deref]
     view: View,
+    #[rust]
+    frame_height: i64,
 }
 
 impl Widget for ScanScreen {
@@ -51,6 +58,13 @@ impl Widget for ScanScreen {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let size = cx.turtle().inner_rect().size;
+        let height = (size.x - 36.0).min(size.y - 168.0).clamp(108.0, 326.0).round() as i64;
+        if self.frame_height != height {
+            self.frame_height = height;
+            let height = height as f64;
+            self.view(ids!(frame)).apply_over(cx, live! {height: (height)});
+        }
         if let Some(state) = scope.data.get::<AppState>() {
             set_label(cx, &self.label(ids!(status)), &state.scan_status);
         }

@@ -10,6 +10,15 @@ opens. Arco's Rust transport separately checks and confirms private LAN HTTP con
 The APK carries `arm64-v8a` only, like Moly's. The pinned Makepad does not compile for
 `x86_64-linux-android`: `platform/src/os/linux/openxr_sys.rs` assumes `c_char` is `u8`.
 
+## Font atlas uploads
+
+For Android builds, apply `android/atlas-upload.patch` inside the isolated
+`makepad-platform` source at the pinned Makepad revision, with LF line endings,
+before generating the Cargo vendor manifest. Verify that Cargo resolves this
+source for the APK build. The 4096 × 4096 R8 atlas uses a full initial upload
+and contiguous scanline updates thereafter. Other textures and platforms keep
+the upstream upload path. The distribution includes Makepad's licenses.
+
 ## Build
 
 Run the build on the selected NAS (see the local `remote-vm` skill) or, when no NAS is reachable,
@@ -78,11 +87,10 @@ build writes
 
 ## Shrink the fonts, add notices, sign for testing and verify
 
-Makepad bundles LXGW WenKai in two weights and Noto Color Emoji, about 48 MB before
-compression. `fonts.py` replaces them in the APK with subsets: the common Chinese characters of
-GB2312 and Big5 level 1, punctuation, symbols and kana, every character of the app's own text,
-and about 330 common emoji. The package shrinks from about 40 MB to about 13 MB. It needs
-fontTools.
+The APK uses the regular and semibold Arco Sans SC subsets in `fonts/`.
+`fonts.py` replaces the two Chinese font pairs at their original resource paths
+and subsets Noto Color Emoji. Chinese coverage includes GB2312 and Big5 level 1.
+Use fontTools 4.60.1. See `third_party/makepad-draw/README.md` for regeneration.
 
 From a staging directory, subset the fonts, add the license files under `assets/licenses/`,
 align and sign with a throwaway test key. Keep the release signing key out of this process.

@@ -223,7 +223,7 @@ impl ImageViewer {
         let decoded = match (&cache_key, image) {
             (Some(cache_key), Some(image)) => self
                 .cache
-                .get(cache_key, images::FULL_SIDE, || Some(image.data.to_owned())),
+                .get(cache_key, images::FULL_SIDE, || Some(image.data)),
             _ => None,
         };
         let opening = cache_key
@@ -269,6 +269,7 @@ fn scope_of(key: &ImageKey) -> String {
         ImageKey::Item { item_id, index } => format!("item/{item_id}/{index}"),
         ImageKey::Draft { key, image_id } => format!("draft/{key}/{image_id}"),
         ImageKey::Preview => "preview".to_owned(),
+        ImageKey::Project(path) => format!("project/{path}"),
     }
 }
 
@@ -300,6 +301,13 @@ fn source<'a>(session: &'a Session, key: &ImageKey) -> Option<InlineImage<'a>> {
                 data: &image.data,
             })
         }
+        ImageKey::Project(path) => match session.thread.as_ref()?.picture(path)? {
+            arco_mobile_core::session::ChatPicture::Ready { data, .. } => Some(InlineImage {
+                mime_type: media::image_mime(path)?,
+                data,
+            }),
+            _ => None,
+        },
         ImageKey::Preview => preview_image(session),
     }
 }

@@ -101,8 +101,8 @@ live_design! {
     // pressed, like Kettu's composer controls.
     ComposerPill = <View> {
         width: Fit, height: 34
-        padding: {left: 8, right: 8}
-        spacing: 5
+        padding: {left: 6, right: 6}
+        spacing: 4
         align: {y: 0.5}
         cursor: Hand
         show_bg: true
@@ -151,11 +151,7 @@ live_design! {
 
     // The model, muted after it the reasoning effort, and a chevron.
     ModelPill = <ComposerPill> {
-        spacing: 6
-        <Icon> {
-            icon_walk: { width: 14, height: 14 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/spark.svg"), color: (ARCO_TEXT2) }
-        }
+        spacing: 4
         <View> {
             width: Fit, height: Fit
             spacing: 5
@@ -294,13 +290,13 @@ live_design! {
         steer_icon: dep("crate://self/resources/icons/bolt.svg"),
         queue_icon: dep("crate://self/resources/icons/queue.svg"),
         width: Fill, height: Fit
-        flow: Down, spacing: 8
-        padding: {top: 12, bottom: 6.5, left: 8, right: 8}
+        flow: Down, spacing: 4
+        padding: {top: 7, bottom: 5, left: 8, right: 8}
         show_bg: true
         draw_bg: {
             color: (ARCO_SURFACE)
             uniform radius: (ARCO_RADIUS_FIELD)
-            uniform rim: #00000014
+            uniform rim: #263C541F
             fn pixel(self) -> vec4 {
                 let size = self.rect_size;
                 let p = self.pos * size;
@@ -308,7 +304,7 @@ live_design! {
                 shade.box(0.5, 1.5, size.x - 1.0, size.y - 2.0, self.radius);
                 let k = clamp(1.0 - shade.shape * 0.7, 0.0, 1.0);
                 let sdf = Sdf2d::viewport(p);
-                sdf.clear(vec4(0.0, 0.0, 0.0, 0.06 * k * k));
+                sdf.clear(vec4(0.0, 0.0, 0.0, 0.025 * k * k));
                 sdf.box(0.5, 0.5, size.x - 1.0, size.y - 2.0, self.radius);
                 sdf.fill_keep(self.color);
                 sdf.stroke(self.rim, 0.4);
@@ -360,7 +356,7 @@ live_design! {
                 color_focus: (ARCO_TEXT)
                 color_empty: (ARCO_FAINT)
                 color_empty_focus: (ARCO_FAINT)
-                text_style: { font_size: (ARCO_SIZE_BODY), line_spacing: 1.4 }
+                text_style: <ConversationBody> {}
             }
             draw_selection: {
                 color: #CCE0FA
@@ -418,9 +414,9 @@ live_design! {
         padding: {left: 8, right: 8, top: 4, bottom: 8}
         show_bg: true
         draw_bg: {
-            color: (ARCO_TRAY)
+            color: (ARCO_BG)
             uniform radius: (ARCO_RADIUS_TRAY)
-            uniform rim: #0000000D
+            uniform rim: #00000000
             fn pixel(self) -> vec4 {
                 let size = self.rect_size;
                 let p = self.pos * size;
@@ -430,7 +426,7 @@ live_design! {
                 shade.box(8.0, 5.5, w, h, self.radius);
                 let k = clamp(1.0 - shade.shape / 7.0, 0.0, 1.0);
                 let sdf = Sdf2d::viewport(p);
-                sdf.clear(vec4(0.0, 0.0, 0.0, 0.07 * k * k));
+                sdf.clear(vec4(0.0, 0.0, 0.0, 0.025 * k * k));
                 sdf.box(8.0, 4.0, w, h, self.radius);
                 sdf.fill_keep(self.color);
                 sdf.stroke(self.rim, 0.4);
@@ -440,11 +436,11 @@ live_design! {
         tray = <View> {
             width: Fill, height: Fit
             flow: Down
-            padding: {left: 5, right: 5, top: 5, bottom: 0}
+            padding: {left: 4, right: 4, top: 4, bottom: 0}
             prompt = <PromptInput> {}
             footer = <View> {
-                width: Fill, height: 34
-                padding: {left: 14, right: 14}
+                width: Fill, height: 30
+                padding: {left: 8, right: 8}
                 spacing: 10
                 align: {y: 0.5}
                 host_box = <View> {
@@ -615,15 +611,14 @@ const CARD_PADDING: f64 = 16.0;
 const PLUS_WIDTH: f64 = 38.0;
 const SEND_WIDTH: f64 = 44.0;
 const STOP_WIDTH: f64 = 48.0;
-const MODE_CHROME: f64 = 33.0;
-const MODEL_CHROME: f64 = 58.0;
+const MODE_CHROME: f64 = 29.0;
+const MODEL_CHROME: f64 = 33.0;
 /// Columns the access mode and the effort take at most, the fewest the access mode's label
 /// and the effort keep before they go, the fewest the model's name keeps, and the columns of
 /// its name the model asks for before the access mode gives up any.
 const MODE_COLUMNS: usize = 12;
 const MODE_MIN_COLUMNS: usize = 4;
 const EFFORT_COLUMNS: usize = 7;
-const EFFORT_MIN_COLUMNS: usize = 3;
 const NAME_MIN_COLUMNS: usize = 8;
 const NAME_WANTED_COLUMNS: usize = 14;
 /// The composer's width before it was first drawn: a narrow phone's card.
@@ -779,8 +774,8 @@ impl PromptInput {
             ),
             Face::Send | Face::Busy => (
                 self.send_icon.clone(),
-                rgb(style::ARCO_PRIMARY_SOFT),
-                rgb(style::ARCO_PRIMARY_INK),
+                rgb(0x007AFF),
+                rgb(0xFFFFFF),
             ),
             Face::Steer => (
                 self.steer_icon.clone(),
@@ -1030,7 +1025,15 @@ impl PromptInput {
     pub fn set_mode(&mut self, cx: &mut Cx, mode: Option<(&str, bool)>) {
         let pill = self.view(ids!(mode));
         pill.set_visible(cx, mode.is_some());
-        let shown = mode.map(|(label, danger)| (label.to_owned(), danger));
+        let shown = mode.map(|(label, danger)| {
+            let label = match label {
+                "Full access" | "Full Access" => tr!("完全访问", "Full access"),
+                "Default" => tr!("默认", "Default"),
+                "Read-only" => tr!("只读", "Read-only"),
+                _ => label,
+            };
+            (label.to_owned(), danger)
+        });
         if self.capsules.mode == shown {
             return;
         }
@@ -1059,7 +1062,13 @@ impl PromptInput {
     /// The model capsule: the model's name and, muted after it, the reasoning effort.
     pub fn set_model(&mut self, cx: &mut Cx, model: Option<(&str, Option<&str>)>) {
         self.view(ids!(model)).set_visible(cx, model.is_some());
-        let shown = model.map(|(name, effort)| (name.to_owned(), effort.map(str::to_owned)));
+        let shown = model.map(|(name, effort)| (name.to_owned(), effort.map(|level| match level {
+            "Low" => tr!("低", "Low"),
+            "Medium" => tr!("中等", "Medium"),
+            "High" => tr!("高", "High"),
+            "Extra high" | "Xhigh" => tr!("极高", "Extra high"),
+            _ => level,
+        }.to_owned())));
         if self.capsules.model != shown {
             self.capsules.model = shown;
         }
@@ -1097,7 +1106,7 @@ impl PromptInput {
             let key = images::content_key(&format!("draft/{}", image.id), &image.data);
             let decoded = self
                 .thumbs
-                .get(&key, images::THUMB_SIDE, || Some(image.data.to_string()));
+                .get(&key, images::THUMB_SIDE, || Some(image.data.as_ref()));
             settled &= decoded.is_some() || !self.thumbs.pending(&key);
             let picture = view.image(ids!(image));
             match decoded {
@@ -1182,7 +1191,9 @@ fn fit_columns(width: f64, capsules: &Capsules) -> Fit {
     // The model's columns once the access mode takes `mode` columns of label.
     let model_columns = |mode: usize| {
         let label = if mode > 0 {
-            mode as f64 * column_width(10.1) + 5.0
+            // CJK labels occupy one em per ideograph (two columns).
+            let cell = if capsules.mode.as_ref().is_some_and(|(name,_)| !name.is_ascii()) {10.1 * 4.0 / 6.0} else {column_width(10.1)};
+            mode as f64 * cell + 4.0
         } else {
             0.0
         };
@@ -1191,7 +1202,7 @@ fn fit_columns(width: f64, capsules: &Capsules) -> Fit {
         } else {
             0.0
         };
-        text::columns((room - taken).max(0.0), 10.5)
+        text::columns((room - taken).max(0.0), 10.0)
     };
     let mut mode = match &capsules.mode {
         Some((label, _)) => columns_of(label).min(MODE_COLUMNS),
@@ -1200,16 +1211,14 @@ fn fit_columns(width: f64, capsules: &Capsules) -> Fit {
     while mode > MODE_MIN_COLUMNS && model_columns(mode) < needed {
         mode -= 1;
     }
-    if mode > 0 && model_columns(mode) < NAME_MIN_COLUMNS {
+    if mode > 0 && (model_columns(mode) < NAME_MIN_COLUMNS
+        || (mode <= MODE_MIN_COLUMNS && model_columns(mode) < needed && model_columns(0) >= needed)
+        || capsules.mode.as_ref().is_some_and(|(label,_)| !label.is_ascii() && columns_of(label)>mode)) {
         mode = 0;
     }
     let total = model_columns(mode);
     let effort = wanted_effort.min(total.saturating_sub(NAME_MIN_COLUMNS + 1));
-    let effort = if effort < EFFORT_MIN_COLUMNS.min(wanted_effort) || effort == 0 {
-        0
-    } else {
-        effort
-    };
+    let effort = if effort < wanted_effort { 0 } else { effort };
     let name = total
         .saturating_sub(if effort > 0 { effort + 1 } else { 0 })
         .max(MODE_MIN_COLUMNS);
@@ -1478,14 +1487,14 @@ const PROJECT_COLUMNS: usize = 14;
 /// padding. Then the room between the footer's parts, the computer's mark with its signal and
 /// the folder (each with the gap to its name), a meter's mark with its gap, and the connection
 /// badge's padding, dot and gap.
-const FOOTER_CHROME: f64 = 54.0;
+const FOOTER_CHROME: f64 = 40.0;
 const FOOTER_SPACING: f64 = 10.0;
 const HOST_MARK: f64 = 22.0;
 const PROJECT_MARK: f64 = 20.0;
 const METER_MARK: f64 = 20.0;
 const BADGE_CHROME: f64 = 28.0;
 /// `ARCO_SIZE_META`, the footer's text, and the badge's.
-const META_PT: f64 = 9.4;
+const META_PT: f64 = 9.0;
 const BADGE_PT: f64 = 8.6;
 /// The tray's width before it is first laid out.
 const FALLBACK_TRAY_WIDTH: f64 = 360.0;
@@ -1541,7 +1550,8 @@ impl ComposerTray {
         let Some(footer) = self.footer.as_ref() else {
             return;
         };
-        let (host_columns, project_columns) = name_columns(width, footer);
+        let (host_columns, project_columns, latency) = name_columns(width, footer);
+        self.view(ids!(footer.latency_box)).set_visible(cx, latency);
         style::set_label(
             cx,
             &self.label(ids!(footer.host)),
@@ -1580,8 +1590,6 @@ impl ComposerTray {
         self.view(ids!(footer.project_box))
             .set_visible(cx, footer.project.is_some());
         let latency = footer.shown_latency();
-        self.view(ids!(footer.latency_box))
-            .set_visible(cx, latency.is_some());
         if let Some(ms) = latency {
             style::set_label(cx, &self.label(ids!(footer.latency)), &latency_label(ms));
         }
@@ -1655,13 +1663,11 @@ fn latency_label(ms: u64) -> String {
 
 /// Columns of the computer's and the project's names that fit in a tray `width` units wide
 /// beside the footer's other parts: the round trip, the badge or the meters.
-fn name_columns(width: f64, footer: &TrayFooter) -> (usize, usize) {
+fn name_columns(width: f64, footer: &TrayFooter) -> (usize, usize, bool) {
     let meta = column_width(META_PT);
     // The computer, the filler, and the badge or the meters, with the room between them.
     let mut taken = FOOTER_CHROME + HOST_MARK + 2.0 * FOOTER_SPACING;
-    if let Some(ms) = footer.shown_latency() {
-        taken += 5.0 + columns_of(&latency_label(ms)) as f64 * meta;
-    }
+
     if footer.project.is_some() {
         taken += FOOTER_SPACING + PROJECT_MARK;
     }
@@ -1679,13 +1685,22 @@ fn name_columns(width: f64, footer: &TrayFooter) -> (usize, usize) {
     } else {
         taken += BADGE_CHROME + columns_of(footer.link.badge().0) as f64 * column_width(BADGE_PT);
     }
-    let room = text::columns(width - taken, META_PT);
     let host = columns_of(&footer.host).min(HOST_COLUMNS);
     let project = footer
         .project
         .as_deref()
         .map_or(0, |project| columns_of(project).min(PROJECT_COLUMNS));
-    share_columns(room, host, project)
+    // Keep the host and project identifiable before spending space on latency.
+    let latency = footer.shown_latency().is_some_and(|ms| {
+        let cost = 5.0 + columns_of(&latency_label(ms)) as f64 * meta;
+        if text::columns(width - taken - cost, META_PT) < host.min(4) + project.min(4) {
+            return false;
+        }
+        taken += cost;
+        true
+    });
+    let (host, project) = share_columns(text::columns(width - taken, META_PT), host, project);
+    (host, project, latency)
 }
 
 /// Shares `room` columns between the computer's name, which asks for `host`, and the project's,
@@ -1879,7 +1894,8 @@ mod tests {
         // A 360-unit phone: the access mode gives up columns so a long name and the effort fit.
         let phone = fit_columns(334.0, &capsules("claude-opus-4-5", false));
         assert_eq!(phone.effort, 4, "{phone:?}");
-        assert_eq!(phone.mode, MODE_MIN_COLUMNS, "{phone:?}");
+        assert_eq!(phone.mode, 0, "{phone:?}");
+        assert!(phone.name >= "claude-opus-4-5".len(), "{phone:?}");
         assert!(phone.name >= NAME_MIN_COLUMNS, "{phone:?}");
         // A short name leaves the access mode most of its label on a wider phone.
         let wide = fit_columns(386.0, &capsules("Opus 4.5", false));
@@ -1899,6 +1915,20 @@ mod tests {
         let bare = fit_columns(334.0, &bare);
         assert_eq!((bare.mode, bare.effort), (0, 0));
         assert!(bare.name > wide.name, "{bare:?}");
+    }
+
+    #[test]
+    fn medium_and_a_full_model_name_fit_on_a_phone() {
+        let controls = Capsules {
+            mode: Some(("完全访问".into(), true)),
+            model: Some(("GPT-6.3-Astra".into(), Some("中等".into()))),
+            plus: true,
+            stop: false,
+        };
+        let fit = fit_columns(356., &controls);
+        assert_eq!(fit.effort, 4);
+        assert!(fit.name >= "GPT-6.3-Astra".len());
+        assert_eq!(fit.mode, 8);
     }
 
     #[test]
@@ -2011,7 +2041,7 @@ mod tests {
         };
         assert_eq!(
             name_columns(600.0, &footer),
-            (HOST_COLUMNS, PROJECT_COLUMNS)
+            (HOST_COLUMNS, PROJECT_COLUMNS, false)
         );
         // A narrow phone with the slowest round trip and both meters full keeps a few columns.
         let busy = TrayFooter {
@@ -2023,7 +2053,9 @@ mod tests {
             context: Some(100),
             ..footer.clone()
         };
-        assert_eq!(name_columns(360.0, &busy), (3, 2));
+        let (host, project, latency) = name_columns(320.0, &busy);
+        assert!(host >= 4 && project >= 4 && !latency);
+        assert!(name_columns(400.0, &busy).2);
         assert_eq!(latency_label(142), "· 142 ms");
         // The round trip shows only while the computer is online.
         let offline = TrayFooter {

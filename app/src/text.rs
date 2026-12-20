@@ -61,45 +61,266 @@ pub fn markdown_parts(text: &str) -> Vec<String> {
     if simple_paragraph(text) {
         return sentences(text, BUDGET);
     }
+    let mut parts = Vec::new();
     let mut packer = Packer::new("\n\n");
     for block in blocks(text) {
         match block {
             Block::Code { open, close, body } => {
                 for piece in code_pieces(open, close, &body) {
-                    packer.add(piece);
+                    packer.add(&mut parts, piece);
                 }
             }
             Block::Text(lines) => {
                 for (index, piece) in line_pieces(&lines, "\n").into_iter().enumerate() {
                     // A continuation loses its list marker at a row boundary. Its indentation
                     // would turn it into an unrelated Markdown code block.
-                    packer.add(if index > 0 && indented(&piece) {
+                    let piece = if index > 0 && indented(&piece) {
                         piece.trim_start().to_owned()
                     } else {
                         piece
-                    });
+                    };
+                    packer.add(&mut parts, piece);
                 }
             }
         }
     }
-    packer.finish()
+    packer.finish(&mut parts);
+    parts
 }
 
-/// A single paragraph without any of the markers rewritten by agent_markdown.
-/// A newline, image, table, heading or task list needs full block context.
-pub fn simple_paragraph(text: &str) -> bool {
-    !text.contains(['\r', '\n', '[', ']', '|', '#', '`', '~'])
-        && !text.starts_with([' ', '\t'])
+const NON_PARAGRAPH: [char; 8] = ['\r', '\n', '[', ']', '|', '#', '`', '~'];
+
+fn simple_paragraph(text: &str) -> bool {
+    !text.contains(NON_PARAGRAPH) && !text.starts_with([' ', '\t'])
 }
 
-/// Earlier cuts of a single long line are stable. Re-split the last part only,
-/// including a sentence boundary that was previously below the split threshold.
-pub fn append_paragraph(parts: &mut Vec<String>, delta: &str) {
-    let last = parts.last_mut().unwrap();
-    last.push_str(delta);
-    if eighths(last) > BUDGET || parts.len() > 1 {
-        let tail = parts.pop().unwrap();
-        parts.extend(sentences(&tail, BUDGET));
+/// Incremental equivalent of markdown_parts for input with no fenced blocks or CRLF.
+/// Complete lines are fed through the same budgets as a fresh split. The source stays
+/// in the timeline, so a long physical line is resumed at its last grapheme.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownStream {
+    short_weight: Option<usize>,
+    simple: bool,
+    complete_parts: usize,
+    tail_parts: Vec<String>,
+    line_start: usize,
+    line_weight: usize,
+    line_has_text: bool,
+    sentences: Option<SentenceSplit>,
+    lines: TextBlock,
+}
+
+impl Default for MarkdownStream {
+    fn default() -> Self {
+        Self {
+            short_weight: Some(0),
+            simple: true,
+            complete_parts: 0,
+            tail_parts: Vec::new(),
+            line_start: 0,
+            line_weight: 0,
+            line_has_text: false,
+            sentences: None,
+            lines: TextBlock::default(),
+        }
+    }
+}
+
+impl MarkdownStream {
+    /// Append after an unchanged prefix. Return the first part whose contents changed.
+    pub fn append(&mut self, parts: &mut Vec<String>, source: &str, from: usize) -> usize {
+        let delta = &source[from..];
+        let simple = self.simple
+            && !delta.contains(NON_PARAGRAPH)
+            && (from != 0 || !delta.starts_with([' ', '\t']));
+        if let Some(weight) = self.short_weight {
+            let weight = weight + eighths(delta);
+            if weight <= BUDGET {
+                self.short_weight = Some(weight);
+                self.simple = simple;
+                if let Some(part) = parts.first_mut() {
+                    part.push_str(delta);
+                } else {
+                    parts.push(delta.to_owned());
+                }
+                return 0;
+            }
+        }
+
+        // The first newline or Markdown marker can switch a long reply from a
+        // standalone paragraph to blocks. That transition happens at most once.
+        let from = if self.short_weight.is_some() || self.simple != simple {
+            *self = Self::default();
+            0
+        } else {
+            from
+        };
+        self.short_weight = None;
+        self.simple = simple;
+
+        let start = self.complete_parts;
+        let mut tail = std::mem::take(&mut self.tail_parts);
+        let mut end = from;
+        for line in source[from..].split_inclusive('\n') {
+            let content = line.strip_suffix('\n').unwrap_or(line);
+            let complete = content.len() != line.len();
+            self.push_line(&mut tail, source, content, end + content.len(), complete);
+            end += line.len();
+        }
+        self.complete_parts += tail.len();
+        self.preview(&mut tail, &source[self.line_start..]);
+
+        let unchanged = tail
+            .iter()
+            .zip(&parts[start..])
+            .take_while(|(now, before)| now == before)
+            .count();
+        let changed = start + unchanged;
+        parts.truncate(changed);
+        parts.extend(tail.drain(..).skip(unchanged));
+        self.tail_parts = tail;
+        changed
+    }
+
+    fn push_line(
+        &mut self,
+        parts: &mut Vec<String>,
+        source: &str,
+        delta: &str,
+        end: usize,
+        complete: bool,
+    ) {
+        self.line_weight += eighths(delta);
+        self.line_has_text |= !delta.trim().is_empty();
+        let mut added = delta;
+        if self.sentences.is_none()
+            && self.line_weight > BUDGET
+            && (self.simple || self.line_has_text)
+        {
+            added = &source[self.line_start..end];
+            self.sentences = Some(SentenceSplit::default());
+            if !self.simple {
+                self.lines.begin_line(parts, added);
+                self.lines.flush(parts);
+            }
+        }
+        if let Some(sentences) = &mut self.sentences {
+            sentences.append(added, BUDGET, |piece| {
+                if self.simple {
+                    parts.push(piece);
+                } else {
+                    self.lines.pack(parts, piece);
+                }
+            });
+        }
+        if complete {
+            if let Some(sentences) = self.sentences.take() {
+                sentences.finish(BUDGET, |piece| self.lines.pack(parts, piece));
+            } else {
+                self.lines.add_line(
+                    parts,
+                    &source[self.line_start..end],
+                    self.line_weight,
+                    self.line_has_text,
+                );
+            }
+            self.line_start = end + 1;
+            self.line_weight = 0;
+            self.line_has_text = false;
+        }
+    }
+
+    fn preview(&self, parts: &mut Vec<String>, line: &str) {
+        if self.simple && let Some(sentences) = &self.sentences {
+            sentences.clone().finish(BUDGET, |piece| parts.push(piece));
+            return;
+        }
+
+        let mut lines = self.lines.clone();
+        if let Some(sentences) = &self.sentences {
+            sentences
+                .clone()
+                .finish(BUDGET, |piece| lines.pack(parts, piece));
+        } else if !line.is_empty() {
+            lines.add_line(parts, line, self.line_weight, self.line_has_text);
+        }
+        lines.flush(parts);
+        if !lines.rows.part.is_empty() || self.complete_parts == 0 {
+            lines.rows.finish(parts);
+        }
+    }
+}
+
+// The mutable line piece and the packed row immediately before it. Blank lines
+// wait for the next line, since indentation may continue the preceding block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextBlock {
+    rows: Packer,
+    piece: String,
+    weight: usize,
+    continuation: bool,
+    blank: bool,
+}
+
+impl Default for TextBlock {
+    fn default() -> Self {
+        Self {
+            rows: Packer::new("\n\n"),
+            piece: String::new(),
+            weight: 0,
+            continuation: false,
+            blank: false,
+        }
+    }
+}
+
+impl TextBlock {
+    fn begin_line(&mut self, parts: &mut Vec<String>, line: &str) {
+        if std::mem::take(&mut self.blank) {
+            if indented(line) {
+                self.join_line(parts, "", 0);
+            } else {
+                self.flush(parts);
+                self.continuation = false;
+            }
+        }
+    }
+
+    fn add_line(&mut self, parts: &mut Vec<String>, line: &str, weight: usize, has_text: bool) {
+        if has_text {
+            self.begin_line(parts, line);
+            self.join_line(parts, line, weight);
+        } else {
+            self.blank = true;
+        }
+    }
+
+    fn join_line(&mut self, parts: &mut Vec<String>, line: &str, weight: usize) {
+        if !self.piece.is_empty() && self.weight + weight + BREAK > BUDGET {
+            self.flush(parts);
+        }
+        if !self.piece.is_empty() {
+            self.piece.push('\n');
+            self.weight += BREAK;
+        }
+        self.piece.push_str(line);
+        self.weight += weight;
+    }
+
+    fn flush(&mut self, parts: &mut Vec<String>) {
+        if !self.piece.is_empty() {
+            self.weight = 0;
+            let piece = std::mem::take(&mut self.piece);
+            self.pack(parts, piece);
+        }
+    }
+
+    fn pack(&mut self, parts: &mut Vec<String>, mut piece: String) {
+        if self.continuation && indented(&piece) {
+            piece.drain(..piece.len() - piece.trim_start().len());
+        }
+        self.rows.add(parts, piece);
+        self.continuation = true;
     }
 }
 
@@ -110,12 +331,13 @@ pub fn plain_parts(text: &str) -> Vec<String> {
         return vec![text.to_owned()];
     }
     let lines: Vec<&str> = text.lines().collect();
+    let mut parts = Vec::new();
     let mut packer = Packer::new("\n");
     for piece in line_pieces(&lines, "\n") {
-        packer.add(piece);
+        packer.add(&mut parts, piece);
     }
     // A part of blank lines alone would draw as an empty block.
-    let mut parts = packer.finish();
+    packer.finish(&mut parts);
     parts.retain(|part| !part.trim().is_empty());
     parts
 }
@@ -164,9 +386,9 @@ pub fn one_line(text: &str, columns: usize) -> String {
 }
 
 /// Pieces joined into parts of at most [`BUDGET`], in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Packer {
     joint: &'static str,
-    parts: Vec<String>,
     part: String,
     weight: usize,
 }
@@ -175,16 +397,15 @@ impl Packer {
     fn new(joint: &'static str) -> Self {
         Self {
             joint,
-            parts: Vec::new(),
             part: String::new(),
             weight: 0,
         }
     }
 
-    fn add(&mut self, piece: String) {
+    fn add(&mut self, parts: &mut Vec<String>, piece: String) {
         let weight = eighths(&piece);
         if !self.part.is_empty() && self.weight + eighths(self.joint) + weight > BUDGET {
-            self.parts.push(std::mem::take(&mut self.part));
+            parts.push(std::mem::take(&mut self.part));
             self.weight = 0;
         }
         if !self.part.is_empty() {
@@ -195,11 +416,10 @@ impl Packer {
         self.weight += weight;
     }
 
-    fn finish(mut self) -> Vec<String> {
-        if !self.part.is_empty() || self.parts.is_empty() {
-            self.parts.push(self.part);
+    fn finish(self, parts: &mut Vec<String>) {
+        if !self.part.is_empty() || parts.is_empty() {
+            parts.push(self.part);
         }
-        self.parts
     }
 }
 
@@ -371,72 +591,116 @@ fn line_pieces_with_limit(lines: &[&str], joint: &str, limit: usize) -> Vec<Stri
 /// One long line cut after sentence ends once a piece is three quarters full, and inside a
 /// sentence only when a piece is full.
 fn sentences(line: &str, limit: usize) -> Vec<String> {
-    const ENDS: &[char] = &['。', '！', '？', '；', '…', '.', '!', '?', ';'];
-    let closing = |grapheme: &str| grapheme.starts_with(no_break_before);
-    let mut out: Vec<String> = Vec::new();
-    let mut piece = String::new();
-    let mut weight = 0;
-    // The weight of the piece pushed last.
-    let mut last_weight = 0;
-    // Whole characters as the reader sees them: an accent with its letter, a flag, a keycap or
-    // an emoji with its variation selector are never cut apart.
-    let mut graphemes = line.graphemes(true).peekable();
-    while let Some(grapheme) = graphemes.next() {
-        let width = eighths(grapheme);
-        // A space right after a cut stays with the piece before it, where the end of a line
-        // hides it, instead of indenting the next piece.
-        if piece.is_empty()
-            && grapheme == " "
-            && last_weight + width <= limit
-            && let Some(last) = out.last_mut()
-        {
-            last.push(' ');
-            last_weight += width;
-            continue;
+    let mut out = Vec::new();
+    let mut split = SentenceSplit::default();
+    split.append(line, limit, |piece| out.push(piece));
+    split.finish(limit, |piece| out.push(piece));
+    out
+}
+
+/// Keeps the last grapheme and the last cut available. An append may extend
+/// the grapheme, or add a space that fits on the preceding row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SentenceSplit {
+    grapheme: String,
+    piece: String,
+    weight: usize,
+    previous: Option<String>,
+    previous_weight: usize,
+}
+
+impl SentenceSplit {
+    fn append(&mut self, delta: &str, limit: usize, mut emit: impl FnMut(String)) {
+        if delta.is_empty() {
+            return;
         }
-        if weight + width > limit {
-            // A piece starts a row, and no row starts with a closing mark: the characters before
-            // the mark go along into the next piece, up to one that can start a row and only as
-            // many as keep both under the limit. A run of closing marks too long for that is
-            // cut where it must be.
+        let mut suffix = std::mem::take(&mut self.grapheme);
+        suffix.push_str(delta);
+        let mut graphemes = suffix.grapheme_indices(true).peekable();
+        while let Some((at, grapheme)) = graphemes.next() {
+            let Some((_, next)) = graphemes.peek() else {
+                suffix.drain(..at);
+                break;
+            };
+            self.push(grapheme, next.starts_with(no_break_before), limit, &mut emit);
+        }
+        self.grapheme = suffix;
+    }
+
+    fn finish(mut self, limit: usize, mut emit: impl FnMut(String)) {
+        let last = std::mem::take(&mut self.grapheme);
+        if !last.is_empty() {
+            self.push(&last, false, limit, &mut emit);
+        }
+        if let Some(previous) = self.previous {
+            emit(previous);
+        }
+        if !self.piece.is_empty() {
+            emit(self.piece);
+        }
+    }
+
+    fn cut(&mut self, emit: &mut impl FnMut(String)) {
+        let current = std::mem::take(&mut self.piece);
+        if let Some(previous) = self.previous.replace(current) {
+            emit(previous);
+        }
+        self.previous_weight = std::mem::take(&mut self.weight);
+    }
+
+    fn push(
+        &mut self,
+        grapheme: &str,
+        closing_next: bool,
+        limit: usize,
+        emit: &mut impl FnMut(String),
+    ) {
+        const ENDS: &[char] = &['。', '！', '？', '；', '…', '.', '!', '?', ';'];
+        let width = eighths(grapheme);
+        // A space after a cut stays at the end of the previous row where it is hidden.
+        if self.piece.is_empty()
+            && grapheme == " "
+            && self.previous_weight + width <= limit
+            && let Some(previous) = &mut self.previous
+        {
+            previous.push(' ');
+            self.previous_weight += width;
+            return;
+        }
+        if self.weight + width > limit {
             let mut carried = String::new();
-            if closing(grapheme) {
-                while let Some((at, last)) = piece.grapheme_indices(true).next_back() {
+            // Carry text into the next piece so closing marks do not start a row.
+            if grapheme.starts_with(no_break_before) {
+                while let Some((at, last)) = self.piece.grapheme_indices(true).next_back() {
                     if at == 0 || eighths(&carried) + eighths(last) + width > limit {
                         break;
                     }
-                    let last = piece.split_off(at);
+                    let last = self.piece.split_off(at);
                     carried.insert_str(0, &last);
-                    if !closing(&last) {
+                    if !last.starts_with(no_break_before) {
                         break;
                     }
                 }
-                // Marks alone would still start the next piece: leave them where they were.
-                if closing(&carried) {
-                    piece.push_str(&carried);
+                if carried.starts_with(no_break_before) {
+                    self.piece.push_str(&carried);
                     carried.clear();
                 }
             }
             let carried_weight = eighths(&carried);
-            last_weight = weight - carried_weight;
-            out.push(std::mem::take(&mut piece));
-            piece = carried;
-            weight = carried_weight;
+            self.weight -= carried_weight;
+            self.cut(emit);
+            self.piece = carried;
+            self.weight = carried_weight;
         }
-        piece.push_str(grapheme);
-        weight += width;
-        // Nor is a sentence cut off from a closing mark that follows its end.
-        let closing_next = graphemes.peek().is_some_and(|next| closing(next));
-        if grapheme.starts_with(ENDS) && weight * 4 >= limit * 3 && !closing_next {
-            last_weight = weight;
-            out.push(std::mem::take(&mut piece));
-            weight = 0;
+        self.piece.push_str(grapheme);
+        self.weight += width;
+        if grapheme.starts_with(ENDS) && self.weight * 4 >= limit * 3 && !closing_next {
+            self.cut(emit);
+        } else if let Some(previous) = self.previous.take() {
+            // Once this piece has content, a space can no longer change the earlier cut.
+            emit(previous);
         }
     }
-    if !piece.is_empty() {
-        out.push(piece);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -453,14 +717,61 @@ mod tests {
     #[test]
     fn incremental_cuts_match_a_complete_paragraph() {
         let mut text = String::new();
-        let mut parts = vec![String::new()];
+        let mut parts = Vec::new();
+        let mut stream = MarkdownStream::default();
         for delta in ["a", &chinese(150), "。", &chinese(42), "b", &chinese(500), "!", "c"] {
+            let from = text.len();
             text.push_str(delta);
-            append_paragraph(&mut parts, delta);
+            stream.append(&mut parts, &text, from);
             assert_eq!(parts, markdown_parts(&text));
         }
         let fence = format!("```{}\nx\n```", chinese(800));
         assert!(markdown_parts(&fence).iter().all(|part| weight(part) <= PART_WEIGHT));
+    }
+
+    #[test]
+    fn streaming_parts_match_fresh_splits_at_line_and_grapheme_boundaries() {
+        let cjk = chinese(191);
+        let long = format!("{cjk}1");
+        let word = "abc。".repeat(120);
+        let spaces = " ".repeat(500);
+        let tokens = [
+            long.as_str(),
+            "\u{FE0F}",
+            "\u{20E3}",
+            "📱",
+            "\u{200D}",
+            "🎉",
+            "🇨",
+            "🇳",
+            "。」「，",
+            "#",
+            "\n",
+            "\n\n\t",
+            "  ",
+            spaces.as_str(),
+            "",
+            "a",
+            "- ",
+            "2. 又一项 ",
+            "   - 子项",
+            word.as_str(),
+        ];
+        let mut seed = 41u32;
+        for mut source in [String::new(), "全角空白".repeat(160), "\u{3000}".repeat(750)] {
+            let mut stream = MarkdownStream::default();
+            let mut parts = Vec::new();
+            stream.append(&mut parts, &source, 0);
+            for _ in 0..55 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let delta = tokens[(seed >> 16) as usize % tokens.len()];
+                let from = source.len();
+                source.push_str(delta);
+                let changed = stream.append(&mut parts, &source, from);
+                assert_eq!(parts, markdown_parts(&source), "append {delta:?} at {from}");
+                assert!(parts.len().saturating_sub(changed) <= 6 || delta == "#");
+            }
+        }
     }
 
     /// No part starts with a closing mark: the character before it goes along, and no part

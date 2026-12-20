@@ -65,7 +65,7 @@ flowchart LR
 | `core/src/session_work.rs` | The session's requests for search, conversation and project changes, folders, Git history and the device view |
 | `core/tests/real_core.rs` | End-to-end checks against a real Arco core |
 | `app/src/app.rs` | Shell, navigation, pairing, connection lifecycle, persistence |
-| `app/src/screens/` | Hosts, pairing, projects, threads, chat with its menus and panels (`chat_actions.rs`), new conversation, files and preview, the option sheets, the picture viewer, search, archived conversations, settings, Git history, the folder picker, the long-press menus, usage (`usage.rs`) |
+| `app/src/screens/` | Hosts, pairing, projects, threads, chat with its menus and panels (`chat_actions.rs`), new conversation, files and preview, the option sheets, the picture viewer, search, archived conversations, settings, Git history, the folder picker, the long-press menus, usage (`usage.rs`), the frame of a computer's tabs (`chrome.rs`), the changes tab and the overview |
 | `app/src/workbench.rs` | What the search, management, Git and settings screens ask for, and the saved interface language |
 | `app/src/kit/` | Chat widgets adapted from Moly Kit (Apache-2.0, see [NOTICE](NOTICE)) |
 | `app/src/render.rs` | Timeline grouping, step and work summaries, Markdown reshaped for the Markdown view |
@@ -78,6 +78,7 @@ flowchart LR
 | `notices.py` | Writes THIRD_PARTY_NOTICES.txt for a build target from `cargo metadata` |
 | `fonts.py` | Replaces Makepad's Chinese and emoji fonts in a phone package with subsets |
 | `third_party/makepad-draw` | Makepad's draw crate with one smaller glyph size for every text, built in place of the git copy (see its README) |
+| `third_party/makepad-code-editor` | Makepad's code editor crate, whose grid gives CJK characters and emoji two cells, built in place of the git copy (see its README) |
 
 ## Behavior worth knowing
 
@@ -211,10 +212,18 @@ flowchart LR
 - **Pictures.** Images carried inline (user messages, tool results, Markdown `data:` links) show
   as thumbnails and open full screen on tap. A worker decodes JPEG and PNG locally and fetches
   nothing; an image the host only names by address shows a marker.
-- **Home and project pages.** Laid out like Kettu's: the home greets with the computer ("On
-  GEEK") and what needs the user, lists the conversations waiting for an answer
-  (`threads.active`), then All sessions and a project tree built from the newest 100 conversations
-  across projects (`threads.list` without a project), both kept current by list events. A project folds
+- **Start screen.** The app reconnects to the most recently used computer. A static night sky
+  frames the computer list, pairing controls and up to three recent conversations. A tap on a
+  conversation opens it directly. A tap on the computer opens active and recent conversations
+  across projects, with a link to the complete list.
+- **Navigation.** The bottom bar switches between Chats, Projects, Archive and Usage. The top
+  bar switches computers, opens Settings, searches or starts a conversation in the last active
+  project. The new conversation form can change the folder. Back returns to Chats first and
+  then to the computers. Git details stay in project tools.
+- **Project pages.** The Projects tab shows the projects' title with a
+  chip for their order (recent activity or name), then a project tree built from the newest 100
+  conversations across projects (`threads.list` without a project), kept current by list
+  events; while the computer cannot be reached a line above it says why. A project folds
   open on at most five conversations, waiting and running ones first, with "New session" and
   "Open project" (or "All N") under them. A project page groups its conversations as pinned,
   today, yesterday, earlier this week and by month, under a floating "New session" bar. Days use
@@ -288,7 +297,7 @@ flowchart LR
 
 | Component | Version |
 | --- | --- |
-| Makepad | `wyeworks/makepad` at `1aa19396cc42763865deecbe8b5de2b5ddabc67a`, the revision Moly v0.2.4 ships on Android and iOS; its `draw` crate from `third_party/makepad-draw` |
+| Makepad | `wyeworks/makepad` at `1aa19396cc42763865deecbe8b5de2b5ddabc67a`, the revision Moly v0.2.4 ships on Android and iOS; its `draw` and `code_editor` crates from `third_party` |
 | Moly Kit (adapted source) | `moly-ai/moly-ai` v0.2.4, commit `33b09e82` |
 | cargo-makepad | the same Makepad revision |
 
@@ -371,8 +380,8 @@ Rust executable, application bundle resources, license notices and outstanding r
 - A dark theme; the interface follows Kettu's light style.
 - Rare characters on phones. To keep the package small, phones carry the common Chinese
   characters (GB2312 and Big5 level 1), kana, punctuation and symbols, and about 330 common
-  emoji (`fonts.py`). Other characters and emoji have no glyph there. The desktop build keeps
-  the full fonts.
+  emoji (`fonts.py`). Other characters and emoji have no glyph there. Desktop uses the same Chinese subsets
+  and the full emoji font.
 - Revoking this phone from the phone while a relay pairing still waits for the computer; remove it
   on the computer instead.
 - Side chats (`threads.sideChat` serves only the desktop's own connection; side questions

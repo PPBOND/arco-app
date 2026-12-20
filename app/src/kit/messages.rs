@@ -15,6 +15,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    ops::Range,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -23,18 +24,22 @@ use arco_mobile_core::{
     media,
     proto::{
         InteractionRequest, Item, ItemKind, NoticeLevel, RequestBody, RequestResolution,
-        StopReason, ThreadStatus,
+        StopReason, ThreadStatus, ToolStatus,
     },
-    session::{Answerable, Session},
+    session::{Answerable, ChatPicture, Session},
     timeline::Timeline,
     tr, trf,
 };
 use makepad_code_editor::code_view::CodeViewWidgetRefExt;
-use makepad_widgets::*;
+use makepad_widgets::{
+    makepad_draw::{shader::draw_text::TextStyle, text::layouter::LaidoutText},
+    *,
+};
+use super::motion::Motion;
 
 use crate::{
     images::{self, Cache as ImageCache},
-    kit::{chat_line::ChatLineAction, message_loading::MessageLoadingWidgetRefExt},
+    kit::{chat_line::ChatLineAction, message_markdown::visit_code_text},
     render::{self, Anchor, Line, StepIcon, Tone},
     state::{AppAction, AppState, ImageKey, Picker},
     text,
@@ -89,6 +94,7 @@ fn normalize_scroll(
 #[derive(Debug, Clone, Default)]
 struct DrawnRow {
     visible: bool,
+    widget: Option<WidgetUid>,
     item_id: String,
     /// What a tap on the row's header expands: an item ID, or a work line's key.
     toggle: Option<String>,
@@ -96,64 +102,196 @@ struct DrawnRow {
     choices: Vec<AppAction>,
     /// Pictures the row shows.
     pictures: usize,
+    project_path: Option<String>,
 }
 
 /// What the rows of one item draw, worked out again only when the item changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ItemView {
     joins_work: bool,
-    simple_stream: bool,
+    stream: Option<Box<text::MarkdownStream>>,
     /// The parts of a message's text, or of an expanded step's output.
     parts: Rc<Vec<String>>,
     /// The files a user message names.
     files: Rc<str>,
     /// A cache key per picture the item carries, in order.
     pictures: Rc<Vec<String>>,
+    /// Local Markdown links by the part immediately preceding their preview.
+    links: Rc<Vec<(usize, String)>>,
 }
 
-/// Characters whose glyphs the still list rasterizes ahead between two resets of the atlas, at
-/// most. At 64 device pixels per em (third_party/makepad-draw) the 4096² atlas holds about
-/// 3,000 CJK glyphs.
-const WARM_LIMIT: usize = 1_500;
-/// How much of the atlas height may be filled before rasterizing ahead stops: the text drawn on
-/// demand, bold and code among it, needs the rest, and a full atlas resets.
-const WARM_FILL_LIMIT: f32 = 0.5;
-/// What one still frame may spend rasterizing glyphs ahead. On OpenGL the whole atlas is
-/// uploaded after it as well.
-const WARM_BUDGET: Duration = Duration::from_millis(4);
-/// Characters laid out and rasterized together.
+/// Bound each window's requests within the rasterizer's CPU cache capacity.
+const WARM_BODY_LIMIT: usize = 352;
+const WARM_CODE_LIMIT: usize = 32;
+const WARM_BUDGET: Duration = Duration::from_millis(2);
+/// Give body text the first share of the preparation time.
+const WARM_BODY_BUDGET: Duration = Duration::from_millis(1);
+/// An entire batch shares one layout, then the rasterizer accepts each glyph separately.
 const WARM_BATCH: usize = 24;
 /// Characters looked at between two looks at the clock.
 const WARM_CHECK: usize = 64;
 /// Lines around the viewport looked at, nearest first.
-const WARM_LINES: usize = 160;
+const WARM_LINES: usize = 48;
+/// Code uses a smaller window.
+const WARM_CODE_LINES: usize = 32;
+/// Retry a full rasterization queue after it has had time to drain.
+const WARM_RETRY_SECONDS: f64 = 0.025;
 
 /// What a warming scan belongs to: the conversation shown (counted up at each change), the
-/// timeline revision and the expanded steps its rows were made from, the line count and the
-/// first visible line. All copied, so comparing it each frame allocates nothing.
-type WarmPlace = (u64, Option<u64>, usize, usize, usize);
+/// timeline revision, the expansion state, the line count and the visible range.
+#[derive(Clone, PartialEq, Eq)]
+struct WarmPlace {
+    thread: u64,
+    revision: Option<u64>,
+    expanded: usize,
+    count: usize,
+    visible: Range<usize>,
+}
 
-/// Rasterizing glyphs ahead while the list is still.
+#[derive(Default)]
+struct WarmedGlyphs {
+    chars: HashSet<char>,
+    style: Option<TextStyle>,
+}
+
+impl WarmedGlyphs {
+    fn update_style(&mut self, style: &TextStyle) -> bool {
+        if self.style.as_ref().is_some_and(|previous| {
+            previous.font_family == style.font_family
+                && previous.font_size == style.font_size
+                && previous.line_spacing == style.line_spacing
+        }) {
+            return false;
+        }
+        self.style = Some(style.clone());
+        true
+    }
+}
+
+#[derive(Default)]
+struct BodyWarming {
+    glyphs: WarmedGlyphs,
+    scanned: usize,
+    offset: usize,
+    batch: String,
+    layout: Option<Rc<LaidoutText>>,
+    submitted: usize,
+}
+
+impl BodyWarming {
+    fn rewind(&mut self) {
+        self.glyphs.chars.clear();
+        self.scanned = 0;
+        self.offset = 0;
+        self.batch.clear();
+        self.layout = None;
+        self.submitted = 0;
+    }
+
+    fn submit(&mut self, cx: &mut Cx2d, draw: &DrawText, deadline: Instant) -> WarmProgress {
+        if self.batch.is_empty() {
+            return WarmProgress::Done;
+        }
+        if Instant::now() >= deadline {
+            return WarmProgress::More;
+        }
+        let layout = self.layout.get_or_insert_with(|| {
+            draw.layout(cx, 0.0, 0.0, None, false, Align::default(), &self.batch)
+        });
+        for glyph in layout.rows.iter().flat_map(|row| &row.glyphs).skip(self.submitted) {
+            if Instant::now() >= deadline {
+                return WarmProgress::More;
+            }
+            if !glyph.prewarm() {
+                return WarmProgress::QueueFull;
+            }
+            self.submitted += 1;
+        }
+        self.glyphs.chars.extend(self.batch.chars());
+        self.batch.clear();
+        self.layout = None;
+        self.submitted = 0;
+        WarmProgress::Done
+    }
+}
+
+#[derive(Default)]
+struct CodeWarming {
+    glyphs: WarmedGlyphs,
+    scanned: usize,
+    pending: VecDeque<char>,
+}
+
+impl CodeWarming {
+    fn queue(&mut self, markdown: &str) {
+        // Code changes often introduce a new digit before they use new punctuation
+        // or identifiers. The monospace style shares its CJK fallback with the body.
+        visit_code_text(markdown, |code| {
+            for ch in code.chars().filter(char::is_ascii_graphic) {
+                if self.glyphs.chars.contains(&ch) || self.pending.contains(&ch) {
+                    continue;
+                }
+                if ch.is_ascii_digit() {
+                    self.pending.push_front(ch);
+                } else {
+                    self.pending.push_back(ch);
+                }
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmProgress {
+    Done,
+    More,
+    QueueFull,
+}
+
+/// Queuing glyphs for background rasterization while the list is still.
 #[derive(Default)]
 struct Warming {
-    /// Characters whose glyphs were rasterized ahead since the atlas last reset.
-    warmed: HashSet<char>,
-    /// The atlas resets those glyphs came after.
+    body: BodyWarming,
+    code: CodeWarming,
+    /// Atlas generation used to skip glyphs already drawn there.
     resets: u64,
+    dpi: f32,
     /// What the progress below belongs to.
     place: Option<WarmPlace>,
-    /// Lines of the warming order fully looked at for `place`.
-    scanned: usize,
-    /// Byte offset in the next line where looking goes on.
-    offset: usize,
-    /// Characters taken but not rasterized yet, when a frame ran out of time.
-    batch: String,
-    /// How many characters `batch` holds.
-    batched: usize,
     /// Nothing is left to warm for `place`.
     done: bool,
     /// The next frame, asked for to go on.
     frame: NextFrame,
+    retry: Timer,
+}
+
+impl Warming {
+    fn rewind(&mut self) {
+        // The worker's cache can evict results. Ask it again from a new window.
+        self.body.rewind();
+        self.code.glyphs.chars.clear();
+        self.code.scanned = 0;
+        self.code.pending.clear();
+        self.done = false;
+    }
+
+    fn prepare(&mut self, cx: &Cx2d, place: WarmPlace, body: &DrawText, code: &DrawText) {
+        let resets = cx.fonts.borrow().rasterizer().borrow().grayscale_atlas().resets();
+        let dpi = cx.current_dpi_factor() as f32;
+        let body_changed = self.body.glyphs.update_style(&body.text_style);
+        let code_changed = self.code.glyphs.update_style(&code.text_style);
+        if self.place.as_ref() != Some(&place)
+            || resets != self.resets
+            || dpi != self.dpi
+            || body_changed
+            || code_changed
+        {
+            self.place = Some(place);
+            self.resets = resets;
+            self.dpi = dpi;
+            self.rewind();
+        }
+    }
 }
 
 /// The projection belongs to one open conversation. A scroll reads it without touching items.
@@ -192,28 +330,39 @@ impl Rows {
             return None;
         };
         let view = self.views.get_mut(&item.id)?;
-        let delta = text.get(len..)?;
-        let suffix = if len == 0 { delta } else { delta.trim_start_matches([' ', '\t']) };
-        if !view.simple_stream || !text::simple_paragraph(suffix) {
+        let stream = view.stream.as_mut()?;
+        if !render::can_append_reply(text, len) {
             return None;
         }
         let parts = Rc::make_mut(&mut view.parts);
-        let old = parts.len();
-        text::append_paragraph(parts, delta);
+        let old = parts.len().max(1);
+        let changed = stream.append(parts, text, len);
+        let count = parts.len().max(1);
         let start = render::row_start(&self.lines, index);
-        let dirty = start + old - 1;
-        if parts.len() > old {
-            if let Line::Part { last, .. } = &mut self.lines[dirty] {
-                *last = false;
+        if count != old {
+            let shared = count.min(old);
+            if let Line::Part { last, .. } = &mut self.lines[start + shared - 1] {
+                *last = count == shared;
             }
-            for part in old..parts.len() {
-                let at = start + part;
-                self.lines.insert(at, Line::Part { index, part, last: part + 1 == parts.len() });
-                self.anchors.insert(at, Some(Anchor { item_id: item.id.clone(), part, work: false }));
+            self.lines.splice(
+                start + shared..start + old,
+                (shared..count).map(|part| Line::Part { index, part, last: part + 1 == count }),
+            );
+            self.anchors.splice(
+                start + shared..start + old,
+                (shared..count).map(|part| Some(Anchor { item_id: item.id.clone(), part, work: false })),
+            );
+            if matches!(self.lines.last(), Some(Line::Working)) {
+                let last = self.lines.len() - 1;
+                self.anchors[last] = render::anchor(&self.lines, timeline.items(), last);
             }
         }
         self.revision = Some(timeline.revision());
-        Some(dirty)
+        let changed = changed.min(old.min(count) - 1);
+        // A list row's bottom padding also depends on the start of the next part.
+        let joins_list = changed > 0
+            && parts[changed - 1].lines().last().is_some_and(|line| line.starts_with("- "));
+        Some(start + changed - usize::from(joins_list))
     }
 
     fn locate(&self, timeline: &Timeline, anchor: &Anchor) -> Option<usize> {
@@ -322,7 +471,7 @@ impl Rows {
             self.lines.splice(start..end, rows);
             first = start;
         }
-        let busy = working && !items.back().is_some_and(render::is_live);
+        let busy = render::needs_working_row(items, working);
         if busy != matches!(self.lines.last(), Some(Line::Working)) {
             if busy {
                 self.lines.push(Line::Working);
@@ -352,12 +501,14 @@ live_design! {
     use link::shaders::*;
 
     use crate::kit::chat_line::*;
+    use crate::kit::message_markdown::MessageCodeFont;
 
     pub Messages = {{Messages}} {
         width: Fill, height: Fill
         flow: Overlay,
 
         user_measure: { text_style: <UserBubbleFont> {} }
+        code_measure: { text_style: <MessageCodeFont> {} }
         icon_thought: dep("crate://self/resources/icons/spark.svg"),
         icon_command: dep("crate://self/resources/icons/terminal.svg"),
         icon_file: dep("crate://self/resources/icons/file.svg"),
@@ -375,6 +526,9 @@ live_design! {
             // fills every part of it again. Building a fresh widget tree for each row that
             // scrolls in cost more than drawing it.
             reuse_items: true,
+            // Keep native hit testing and dragging. Messages integrates release
+            // velocity in seconds instead of PortalList's fixed distance per frame.
+            flick_scroll_scaling: 0.0,
             max_pull_down: 0.0,
             Tail = <View> { width: Fill, height: 4 }
             capture_overload: true
@@ -385,7 +539,6 @@ live_design! {
             UserLine = <UserLine> {}
             UserPart = <UserPart> {}
             AgentLine = <AgentLine> {}
-            AgentPart = <AgentPart> {}
             WorkLine = <WorkLine> {}
             StepLine = <StepLine> {}
             StepPart = <StepPart> {}
@@ -394,7 +547,7 @@ live_design! {
             RequestPart = <NoticeLine> {}
             NoticeLine = <NoticeLine> {}
             TurnLine = <TurnLine> {}
-            LoadingLine = <LoadingLine> {}
+            WorkingLine = <WorkingLine> {}
             Empty = <View> { height: 0 }
         }
         <View> {
@@ -442,6 +595,8 @@ pub struct Messages {
     #[live]
     user_measure: DrawText,
     #[live]
+    code_measure: DrawText,
+    #[live]
     icon_thought: LiveValue,
     #[live]
     icon_command: LiveValue,
@@ -472,6 +627,10 @@ pub struct Messages {
     #[rust]
     sync_jump: NextFrame,
     #[rust]
+    motion: Motion,
+    #[rust]
+    coast_frame: NextFrame,
+    #[rust]
     last_position: Option<(usize, f64)>,
     #[rust]
     heights: BTreeMap<usize, f64>,
@@ -484,7 +643,7 @@ pub struct Messages {
     #[rust]
     jump_item: Option<String>,
 
-    /// Glyphs rasterized ahead while the list is still.
+    /// Glyphs submitted to the rasterizer while the list is still.
     #[rust]
     warming: Warming,
     /// Counts the conversations the list showed, for `warming`.
@@ -512,8 +671,75 @@ const PICTURE_SLOTS: [&[LiveId]; 4] = [ids!(img0), ids!(img1), ids!(img2), ids!(
 
 impl Widget for Messages {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        use makepad_platform::event::TouchState;
+        // Sample only offsets actually applied by PortalList. A drag captured by
+        // a sheet or a horizontal code viewer must not start a transcript fling.
+        let pointer = match event {
+            Event::TouchUpdate(e) if e.touches.len() == 1 => {
+                let t = &e.touches[0];
+                Some((t.state, t.time, t.abs))
+            }
+            Event::MouseDown(e) => Some((TouchState::Start, e.time, e.abs)),
+            Event::MouseMove(e) if self.motion.active() => Some((TouchState::Move, e.time, e.abs)),
+            Event::MouseUp(e) => Some((TouchState::Stop, e.time, e.abs)),
+            Event::Scroll(_)
+            | Event::TouchUpdate(_)
+            | Event::Pause
+            | Event::WindowGeomChange(_) => {
+                self.stop_motion();
+                None
+            }
+            _ => None,
+        };
+        let tracking = pointer.map(|(state, time, abs)| {
+            let list = self.portal_list(ids!(list));
+            let before = list.scroll_position();
+            (state, time, abs, list, before)
+        });
         self.deref.handle_event(cx, event, scope);
-        if self.sync_jump.is_event(event).is_some() || self.warming.frame.is_event(event).is_some()
+        if let Some((state, time, abs, list, before)) = tracking {
+            match state {
+                TouchState::Start => {
+                    self.stop_motion();
+                    if list.area().rect(cx).contains(abs) {
+                        self.motion.begin(time);
+                    }
+                }
+                TouchState::Move => self.motion.moved(time, list.scroll_position() - before),
+                TouchState::Stop if self.motion.active() => {
+                    if self.motion.release(time, Instant::now()) {
+                        self.coast_frame = cx.new_next_frame();
+                    } else {
+                        self.sync_jump = cx.new_next_frame();
+                    }
+                }
+                TouchState::Stop | TouchState::Stable => {}
+            }
+        }
+        if self.coast_frame.is_event(event).is_some() {
+            let list = self.portal_list(ids!(list));
+            let first = list.first_id();
+            let offset = list.scroll_position();
+            if let Some(dy) = self.motion.step(Instant::now())
+                && !(dy < 0. && self.at_end || dy > 0. && first == 0 && offset >= 0.)
+            {
+                list.set_first_id_and_scroll(first, offset + dy);
+                self.coast_frame = cx.new_next_frame();
+            } else {
+                self.stop_motion();
+            }
+            list.area().redraw(cx);
+        }
+        let warm_frame = self.warming.frame.is_event(event).is_some();
+        if warm_frame {
+            self.warming.frame = NextFrame::default();
+        }
+        let warm_retry = self.warming.retry.is_event(event).is_some();
+        if warm_retry {
+            self.warming.retry = Timer::default();
+        }
+        if self.sync_jump.is_event(event).is_some()
+            || ((warm_frame || warm_retry) && !self.motion.active() && self.drawn_for.is_some())
         {
             self.redraw(cx);
         }
@@ -574,6 +800,41 @@ impl Widget for Messages {
         if std::mem::take(&mut self.want_older) {
             cx.widget_action(self.widget_uid(), &scope.path, AppAction::LoadOlder);
         }
+        if let Some(state) = scope.data.get::<AppState>()
+            && let Some(active) = &state.active
+            && let Some(thread) = &active.session.thread
+            && let Some(cwd) = thread.summary.as_ref().and_then(|s| s.cwd.as_ref())
+            && self
+                .drawn
+                .values()
+                .filter_map(|row| row.project_path.as_deref())
+                .any(|path| thread.picture(path).is_none())
+        {
+            let mut visible: Vec<_> = self
+                .drawn
+                .iter()
+                .filter_map(|(index, row)| row.project_path.as_ref().map(|path| (*index, path)))
+                .collect();
+            visible.sort_unstable();
+            let mut paths = Vec::new();
+            for (_, path) in visible {
+                if !paths.contains(path) {
+                    paths.push(path.clone());
+                }
+            }
+            if active.session.wants_chat_pictures(&paths) {
+                cx.widget_action(
+                    self.widget_uid(),
+                    &scope.path,
+                    AppAction::LoadPictures {
+                        host: active.record.id.clone(),
+                        thread: thread.id.clone(),
+                        cwd: cwd.clone(),
+                        paths,
+                    },
+                );
+            }
+        }
         // PortalList only finalizes alignment after the last visible row.
         if self.drawn_for.is_some() {
             self.last_position = Some((list.first_id(), list.scroll_position()));
@@ -593,14 +854,29 @@ impl Widget for Messages {
 }
 
 impl Messages {
+    fn stop_motion(&mut self) {
+        self.motion = Default::default();
+        self.coast_frame = Default::default();
+    }
+
+    fn reset_warming(&mut self, cx: &mut Cx2d) {
+        cx.fonts.borrow().rasterizer().borrow_mut().cancel_prewarm();
+        if !self.warming.retry.is_empty() {
+            cx.stop_timer(self.warming.retry);
+        }
+        self.warming = Warming::default();
+    }
+
     /// Shows the newest line and follows new output, for example after the user sends.
     pub fn follow_end(&mut self) {
+        self.stop_motion();
         self.jump_item = None;
         self.follow = true;
     }
 
     /// Resolve against the current projection on the next draw, after any prepend.
     pub fn jump_to_item(&mut self, cx: &mut Cx, item_id: &str) {
+        self.stop_motion();
         self.follow = false;
         self.jump_item = Some(item_id.to_owned());
         self.redraw(cx);
@@ -611,7 +887,10 @@ impl Messages {
             let thread = active.session.thread.as_ref()?;
             Some((active, thread, thread.timeline.as_ref()?))
         }) else {
-            self.drawn_for = None;
+            self.stop_motion();
+            if self.drawn_for.take().is_some() {
+                self.reset_warming(cx);
+            }
             self.drawn.clear();
             return;
         };
@@ -620,6 +899,10 @@ impl Messages {
             .as_ref()
             .is_some_and(|(host, id)| *host == active.record.id && *id == thread.id);
         if !same_thread {
+            self.stop_motion();
+            if self.drawn_for.is_some() {
+                self.reset_warming(cx);
+            }
             self.drawn_for = Some((active.record.id.clone(), thread.id.clone()));
             self.shown_serial += 1;
             self.rows = Rows::default();
@@ -628,10 +911,13 @@ impl Messages {
         let items = timeline.items();
         let first = list_ref.first_id();
         let scroll = list_ref.scroll_position();
-        let working = thread
-            .summary
-            .as_ref()
-            .is_some_and(|s| s.status == ThreadStatus::Running);
+        let working = state.is_ready()
+            && !thread.loading
+            && thread.error.is_none()
+            && thread
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.status == ThreadStatus::Running);
         let (looked_at, dirty) = if self.rows.current(timeline, &state.expanded, working) {
             (None, usize::MAX)
         } else {
@@ -652,6 +938,7 @@ impl Messages {
             self.heights.split_off(&dirty);
         }
         let jump = std::mem::take(&mut self.follow);
+        let jump_requested = self.jump_item.is_some();
         // A decoded image or the keyboard can change row height even
         // when no timeline event arrived. Keep the end pinned until the user moves.
         let pinned = self.at_end && self.last_position == Some((first, scroll));
@@ -702,7 +989,9 @@ impl Messages {
                 && index < dirty
                 && let Some(previous) = self.drawn.get_mut(&index)
                 && (previous.pictures == 0 || !self.thumbs_changed)
-                && let Some((template, _)) = list.get_item(index)
+                && (previous.project_path.is_none() || (same_session_state && !self.thumbs_changed))
+                && let Some((template, widget)) = list.get_item(index)
+                && previous.widget == Some(widget.widget_uid())
                 && (template != live_id!(RequestLine) || same_session_state)
             {
                 previous.visible = true;
@@ -724,9 +1013,13 @@ impl Messages {
                         continue;
                     }
                     Line::Working => {
-                        let (row, kept) = list.item_with_existed(cx, index, live_id!(LoadingLine));
-                        // A row from the reuse pool missed its timer while it waited there.
-                        row.message_loading(ids!(loading)).animate(cx, !kept);
+                        let row = list.item(cx, index, live_id!(WorkingLine));
+                        let status = if thread.interrupting() {
+                            tr!("正在停止…", "Stopping…")
+                        } else {
+                            tr!("正在处理…", "Working…")
+                        };
+                        crate::style::set_label(cx, &row.label(ids!(status)), status);
                         row.draw_all(cx, &mut Scope::empty());
                         continue;
                     }
@@ -734,15 +1027,8 @@ impl Messages {
                         self.draw_item(cx, &mut list, index, &items[at], &active.session, 0)
                     }
                     Line::Part {
-                        index: at,
-                        part,
-                        last,
-                    } => match items[at].kind {
-                        ItemKind::UserMessage { .. } | ItemKind::AgentMessage { .. } => {
-                            self.draw_part(cx, &mut list, index, &items[at], part, last)
-                        }
-                        _ => self.draw_item(cx, &mut list, index, &items[at], &active.session, part),
-                    },
+                        index: at, part, ..
+                    } => self.draw_item(cx, &mut list, index, &items[at], &active.session, part),
                     Line::Work { first, .. } => {
                         let row = list.item(cx, index, live_id!(WorkLine));
                         let key = render::work_key(&items[first]);
@@ -778,6 +1064,7 @@ impl Messages {
                     } => self.draw_step_part(cx, &mut list, index, &items[at], part, grouped),
                 };
                 drawn.visible = true;
+                drawn.widget = Some(row.widget_uid());
                 self.drawn.insert(index, drawn);
                 row
             };
@@ -789,35 +1076,49 @@ impl Messages {
         }
         self.drawn.retain(|_, row| std::mem::take(&mut row.visible));
         self.thumbs_changed = false;
-        // A glyph not in the atlas yet is rasterized by the frame that first draws it, and on
-        // OpenGL each frame that adds glyphs uploads the whole atlas. While the list is still,
-        // rasterize the glyphs of the rows around the viewport, so rows scrolled in later find
-        // theirs. A frame that moved asks for one more, which finds the list still once the
-        // movement ends; each still frame does a share and asks for the next.
-        let still = self.last_position == Some((first, scroll));
-        let expanded = Rc::as_ptr(&self.rows.expanded) as usize;
-        let place = (self.shown_serial, self.rows.revision, expanded, count, start);
+        if working || self.motion.active() {
+            return;
+        }
         let warming = &mut self.warming;
-        // A reset of the atlas dropped every glyph warmed before it.
-        let resets = atlas_state(cx).1;
-        if resets != warming.resets {
-            warming.resets = resets;
-            warming.warmed.clear();
-            warming.batch.clear();
-            warming.batched = 0;
+        let still = same_thread
+            && !jump
+            && !jump_requested
+            && !resized
+            && dirty == usize::MAX
+            && self.last_position == Some((first, scroll));
+        if !still {
+            // Reevaluate the window once movement or a layout change has settled,
+            // even if the previous window submitted all its work.
             warming.place = None;
-        }
-        if warming.place != Some(place) {
-            warming.place = Some(place);
-            warming.scanned = 0;
-            warming.offset = 0;
-            warming.done = false;
-        }
-        if !working && !warming.done {
-            if !still || warm_glyphs(cx, &self.user_measure, warming, &self.rows, items, start) {
+            if warming.frame == NextFrame::default() && warming.retry.is_empty() {
                 warming.frame = cx.new_next_frame();
-            } else {
-                warming.done = true;
+            }
+            return;
+        }
+        let visible = self.drawn.keys().fold(first..first, |visible, &index| {
+            visible.start.min(index)..visible.end.max(index + 1)
+        });
+        let place = WarmPlace {
+            thread: self.shown_serial,
+            revision: self.rows.revision,
+            expanded: Rc::as_ptr(&self.rows.expanded) as usize,
+            count,
+            visible: visible.clone(),
+        };
+        warming.prepare(cx, place, &self.user_measure, &self.code_measure);
+        if warming.done || !warming.retry.is_empty() {
+            return;
+        }
+        match warm_glyphs(
+            cx, &self.user_measure, &self.code_measure, warming, &self.rows, items, visible,
+        ) {
+            WarmProgress::Done => warming.done = true,
+            WarmProgress::More if warming.frame == NextFrame::default() => {
+                warming.frame = cx.new_next_frame();
+            }
+            WarmProgress::More => {}
+            WarmProgress::QueueFull => {
+                warming.retry = cx.start_timeout(WARM_RETRY_SECONDS);
             }
         }
     }
@@ -842,30 +1143,54 @@ impl Messages {
         let row = match &item.kind {
             ItemKind::UserMessage { .. } => {
                 let view = self.view_of(item);
-                let row = list.item(cx, index, live_id!(UserLine));
+                let template = if part == 0 {
+                    live_id!(UserLine)
+                } else {
+                    live_id!(UserPart)
+                };
+                let row = list.item(cx, index, template);
                 let count = view.parts.len();
                 fill_user_part(
                     &self.user_measure,
                     cx,
                     &row,
-                    view.parts.first().map_or("", String::as_str),
-                    0,
+                    view.parts.get(part).map_or("", String::as_str),
+                    part,
                     count,
                 );
-                let files = count <= 1 && !view.files.is_empty();
+                let files = part + 1 >= count && !view.files.is_empty();
                 row.view(ids!(files_box)).set_visible(cx, files);
                 row.label(ids!(files)).set_text(cx, &view.files);
-                drawn.pictures = fill_pictures(cx, &row, item, &view.pictures, 4, &mut self.thumbs);
+                if part == 0 {
+                    drawn.pictures =
+                        fill_pictures(cx, &row, item, &view.pictures, 4, &mut self.thumbs);
+                }
                 row
             }
             ItemKind::AgentMessage { streaming, .. } => {
-                let view = self.view_of(item);
+                let view = &self.rows.views[&item.id];
                 let row = list.item(cx, index, live_id!(AgentLine));
-                let single = view.parts.len() <= 1;
-                set_writing(cx, &row, single && *streaming);
                 row.widget(ids!(markdown))
-                    .set_text(cx, view.parts.first().map_or("", String::as_str));
-                if single {
+                    .set_text(cx, view.parts.get(part).map_or("", String::as_str));
+                let last = part + 1 >= view.parts.len();
+                // A virtual row boundary within one list must not add a paragraph gap.
+                let (top, bottom) = reply_padding(&view.parts, part);
+                row.apply_over(cx, live! { padding: { top: (top), bottom: (bottom) } });
+                set_writing(cx, &row, last && *streaming);
+                let href = view
+                    .links
+                    .iter()
+                    .find(|(at, _)| *at == part)
+                    .map(|(_, href)| href.as_str());
+                drawn.project_path = fill_project_picture(
+                    cx,
+                    &row,
+                    session,
+                    href.map(|href| move |cwd: &str| media::image_path(cwd, href)),
+                    self.measured_width - 36.0,
+                    &mut self.thumbs,
+                );
+                if last {
                     drawn.pictures =
                         fill_pictures(cx, &row, item, &view.pictures, 4, &mut self.thumbs);
                 } else {
@@ -895,10 +1220,13 @@ impl Messages {
                     row
                 }
             }
-            ItemKind::Notice { level, .. } => {
+            ItemKind::Notice { level, text, .. } => {
                 let row = list.item(cx, index, live_id!(NoticeLine));
                 let (fill, ink) = match level {
-                    NoticeLevel::Info => (rgb(0xF1F2F4), rgb(0x48525F)),
+                    NoticeLevel::Info if text == "Codex hook preToolUse: blocked" => {
+                        (rgb(0xF9F4E6), rgb(0x936600))
+                    }
+                    NoticeLevel::Info => (vec4(0., 0., 0., 0.), rgb(0x697380)),
                     NoticeLevel::Warning => (rgb(0xF9F4E6), rgb(0x936600)),
                     NoticeLevel::Error => (rgb(0xFAF3F2), rgb(0xAC3B2D)),
                 };
@@ -935,48 +1263,6 @@ impl Messages {
             ItemKind::Reasoning { .. } | ItemKind::ToolCall(_) => {
                 list.item(cx, index, live_id!(Empty))
             }
-        };
-        (row, drawn)
-    }
-
-    /// A later part of a long user message or agent reply.
-    fn draw_part(
-        &mut self,
-        cx: &mut Cx2d,
-        list: &mut PortalList,
-        index: usize,
-        item: &Item,
-        part: usize,
-        last: bool,
-    ) -> (WidgetRef, DrawnRow) {
-        let view = self.view_of(item);
-        let text = view.parts.get(part).map_or("", String::as_str);
-        let mut drawn = DrawnRow {
-            item_id: item.id.clone(),
-            ..Default::default()
-        };
-        let row = match &item.kind {
-            ItemKind::UserMessage { .. } => {
-                let row = list.item(cx, index, live_id!(UserPart));
-                fill_user_part(&self.user_measure, cx, &row, text, part, view.parts.len());
-                row.view(ids!(files_box))
-                    .set_visible(cx, last && !view.files.is_empty());
-                row.label(ids!(files)).set_text(cx, &view.files);
-                row
-            }
-            ItemKind::AgentMessage { streaming, .. } => {
-                let row = list.item(cx, index, live_id!(AgentPart));
-                set_writing(cx, &row, last && *streaming);
-                row.widget(ids!(markdown)).set_text(cx, text);
-                if last {
-                    drawn.pictures =
-                        fill_pictures(cx, &row, item, &view.pictures, 4, &mut self.thumbs);
-                } else {
-                    hide_pictures(cx, &row, 4);
-                }
-                row
-            }
-            _ => list.item(cx, index, live_id!(Empty)),
         };
         (row, drawn)
     }
@@ -1023,6 +1309,26 @@ impl Messages {
         } else {
             hide_pictures(cx, &row, 2);
         }
+        let image_call = match &item.kind {
+            ItemKind::ToolCall(call)
+                if open
+                    && call.status == ToolStatus::Completed
+                    && media::has_tool_image_reference(call) =>
+            {
+                Some(call)
+            }
+            _ => None,
+        };
+        if let Some(session) = state.session() {
+            drawn.project_path = fill_project_picture(
+                cx,
+                &row,
+                session,
+                image_call.map(|call| move |cwd: &str| media::tool_image_path(cwd, call)),
+                width - indent - 26.0 - 18.0,
+                &mut self.thumbs,
+            );
+        }
         (row, drawn)
     }
 
@@ -1063,7 +1369,7 @@ impl Messages {
     ) -> usize {
         let text = view.parts.get(part).map_or("", String::as_str);
         let reasoning = matches!(item.kind, ItemKind::Reasoning { .. });
-        row.view(ids!(code)).set_visible(cx, !reasoning);
+        row.view(ids!(code)).set_visible(cx, !reasoning && !text.is_empty());
         row.view(ids!(thought)).set_visible(cx, reasoning);
         if reasoning {
             row.widget(ids!(thought.text)).set_text(cx, text);
@@ -1090,7 +1396,7 @@ impl Messages {
             Tone::Muted => rgb(0x6E6E6E),
             tone => tone_color(tone),
         };
-        row.widget(ids!(icon))
+        row.widget(ids!(badge.icon))
             .apply_over(cx, live! { draw_icon: { svg_file: (svg), color: (color) } });
     }
 
@@ -1241,6 +1547,11 @@ impl Messages {
             ChatLineAction::Menu => Some(crate::screens::chat_actions::item_menu(&item.id)),
             ChatLineAction::Toggle => drawn.toggle.clone().map(AppAction::ToggleItem),
             ChatLineAction::Option(position) => drawn.choices.get(position).cloned(),
+            ChatLineAction::ProjectPicture => {
+                let path = drawn.project_path.as_ref()?;
+                matches!(thread.picture(path), Some(ChatPicture::Ready { .. }))
+                    .then(|| AppAction::ViewImage(ImageKey::Project(path.clone())))
+            }
             ChatLineAction::Image(position) if position < drawn.pictures => {
                 Some(AppAction::ViewImage(ImageKey::Item {
                     item_id: item.id.clone(),
@@ -1265,134 +1576,178 @@ impl Messages {
     }
 }
 
-/// The row reserves 72 and 16 on the sides, the bubble another 14 on each side.
+/// Match the row and bubble insets in UserLine and UserPart.
 /// A Fit label has no line-breaking constraint. Only use it when it fits unwrapped.
 fn fits_user_row(row_width: f64, text_width: f64) -> bool {
-    text_width.ceil() + 72.0 + 16.0 + 2.0 * 14.0 <= row_width
+    text_width.ceil() + 54.0 + 18.0 + 2.0 * 13.0 <= row_width
 }
 
-/// Line indices by distance from `start`, the first visible line: that line, then the lines
-/// below and above it in turn, so both directions of scrolling are covered first nearby.
-fn warm_order(start: usize, count: usize) -> impl Iterator<Item = usize> {
-    let start = start.min(count);
+/// Visit rows just outside the drawn range, starting with the older row above it.
+fn warm_order(visible: Range<usize>, count: usize) -> impl Iterator<Item = usize> {
+    let top = visible.start.min(count);
+    let end = visible.end.clamp(top, count);
     (0..count).flat_map(move |distance| {
-        let below = (start + distance < count).then_some(start + distance);
-        let above = start.checked_sub(distance + 1);
-        below.into_iter().chain(above)
+        let above = top.checked_sub(distance + 1);
+        let below = (end..count).nth(distance);
+        above.into_iter().chain(below)
     })
 }
 
+#[cfg(test)]
+fn reply_part(line: Line, items: &VecDeque<Item>) -> Option<(&Item, usize)> {
+    let (index, part) = match line {
+        Line::Item(index) => (index, 0),
+        Line::Part { index, part, .. } => (index, part),
+        _ => return None,
+    };
+    let item = &items[index];
+    matches!(item.kind, ItemKind::AgentMessage { .. }).then_some((item, part))
+}
+
 /// The text a line draws, for rasterizing its glyphs ahead.
-fn line_text<'a>(rows: &'a Rows, items: &VecDeque<Item>, line: &Line) -> Option<&'a str> {
+fn line_text<'a>(
+    rows: &'a Rows,
+    items: &'a VecDeque<Item>,
+    line: &Line,
+) -> Option<(&'a ItemKind, &'a str)> {
     let (index, part) = match *line {
         Line::Item(index) | Line::Step { index, .. } => (index, 0),
         Line::Part { index, part, .. } | Line::StepPart { index, part, .. } => (index, part),
         Line::Older | Line::Work { .. } | Line::Working => return None,
     };
-    let view = rows.views.get(&items.get(index)?.id)?;
-    view.parts.get(part).map(String::as_str)
+    let item = items.get(index)?;
+    let view = rows.views.get(&item.id)?;
+    Some((&item.kind, view.parts.get(part)?.as_str()))
 }
 
-/// The grayscale atlas's filled share and reset count.
-fn atlas_state(cx: &Cx2d) -> (f32, u64) {
-    let fonts = cx.fonts.borrow();
-    let rasterizer = fonts.rasterizer().borrow();
-    let atlas = rasterizer.grayscale_atlas();
-    (atlas.filled(), atlas.resets())
-}
-
-/// Whether rasterizing ahead takes this character: CJK ideographs, kana, CJK punctuation and
-/// full-width forms, whose glyphs are many and costly. Everything else, emoji in the color atlas
-/// among it, is left to the frames that draw it.
+/// Warm nearby CJK and digits. A numbered reply otherwise introduces a cold
+/// glyph as each new number scrolls in. Leave emoji to the color atlas on demand.
 fn warmable(ch: char) -> bool {
-    matches!(ch, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}')
+    matches!(ch, '0'..='9' | '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}')
 }
 
-/// Whether rasterizing ahead must stop: the atlas is [`WARM_FILL_LIMIT`] full, or
-/// [`WARM_LIMIT`] characters are done.
-fn warm_full(cx: &Cx2d, warming: &Warming) -> bool {
-    warming.warmed.len() >= WARM_LIMIT || atlas_state(cx).0 >= WARM_FILL_LIMIT
-}
-
-/// Rasterizes the glyphs of characters not seen yet in the [`WARM_LINES`] lines nearest
-/// `start`, going on exactly where the last frame stopped, until [`WARM_BUDGET`] is spent or
-/// [`warm_full`] says to stop. Returns whether to go on in another frame.
-fn warm_glyphs(
+fn warm_code_glyphs<'a>(
     cx: &mut Cx2d,
     draw: &DrawText,
+    code: &mut CodeWarming,
+    lines: impl Iterator<Item = Option<&'a str>>,
+    deadline: Instant,
+) -> WarmProgress {
+    let mut lines = lines.skip(code.scanned);
+    while code.glyphs.chars.len() < WARM_CODE_LIMIT {
+        if Instant::now() >= deadline {
+            return WarmProgress::More;
+        }
+        // Search nearby blocks for digits first. Once that scan completes, take
+        // the other characters in the order their blocks were encountered.
+        if code.pending.front().is_none_or(|ch| !ch.is_ascii_digit())
+            && let Some(text) = lines.next()
+        {
+            code.scanned += 1;
+            if let Some(text) = text {
+                code.queue(text);
+            }
+            continue;
+        }
+        let Some(&ch) = code.pending.front() else {
+            break;
+        };
+        // CodeEditor lays out each character on its own.
+        let mut utf8 = [0; 4];
+        let text = ch.encode_utf8(&mut utf8);
+        let layout = draw.layout(cx, 0.0, 0.0, None, false, Align::default(), text);
+        for glyph in layout.rows.iter().flat_map(|row| &row.glyphs) {
+            if Instant::now() >= deadline {
+                return WarmProgress::More;
+            }
+            if !glyph.prewarm() {
+                return WarmProgress::QueueFull;
+            }
+        }
+        code.pending.pop_front();
+        code.glyphs.chars.insert(ch);
+    }
+    WarmProgress::Done
+}
+
+fn warm_body_glyphs<'a>(
+    cx: &mut Cx2d,
+    draw: &DrawText,
+    body: &mut BodyWarming,
+    lines: impl Iterator<Item = Option<&'a str>>,
+    deadline: Instant,
+) -> WarmProgress {
+    let progress = body.submit(cx, draw, deadline);
+    if progress != WarmProgress::Done || body.glyphs.chars.len() >= WARM_BODY_LIMIT {
+        return progress;
+    }
+    let mut looked = 0;
+    let mut batched = 0;
+    for text in lines.skip(body.scanned) {
+        let rest = text.unwrap_or("").get(body.offset..).unwrap_or("");
+        for (at, ch) in rest.char_indices() {
+            looked += 1;
+            if looked % WARM_CHECK == 0 && Instant::now() >= deadline {
+                body.offset += at;
+                return WarmProgress::More;
+            }
+            if !warmable(ch) || body.glyphs.chars.contains(&ch) || body.batch.contains(ch) {
+                continue;
+            }
+            body.batch.push(ch);
+            batched += 1;
+            if batched == WARM_BATCH || body.glyphs.chars.len() + batched >= WARM_BODY_LIMIT {
+                let progress = body.submit(cx, draw, deadline);
+                if progress != WarmProgress::Done {
+                    body.offset += at + ch.len_utf8();
+                    return progress;
+                }
+                if body.glyphs.chars.len() >= WARM_BODY_LIMIT {
+                    return WarmProgress::Done;
+                }
+                batched = 0;
+            }
+        }
+        body.scanned += 1;
+        body.offset = 0;
+    }
+    body.submit(cx, draw, deadline)
+}
+
+/// Queue glyphs for the rows next to the viewport without drawing those rows.
+fn warm_glyphs(
+    cx: &mut Cx2d,
+    body: &DrawText,
+    code: &DrawText,
     warming: &mut Warming,
     rows: &Rows,
     items: &VecDeque<Item>,
-    start: usize,
-) -> bool {
+    visible: Range<usize>,
+) -> WarmProgress {
     let started = Instant::now();
-    let dpi = cx.current_dpi_factor() as f32;
-    // What the last frame took goes first, so every frame makes progress.
-    if warming.batched > 0 {
-        rasterize_ahead(cx, draw, &warming.batch, dpi);
-        warming.batch.clear();
-        warming.batched = 0;
-        if started.elapsed() >= WARM_BUDGET {
-            return true;
+    let body_lines = || {
+        warm_order(visible.clone(), rows.lines.len())
+            .take(WARM_LINES)
+            .map(|index| line_text(rows, items, &rows.lines[index]).map(|(_, text)| text))
+    };
+    let body_progress = warm_body_glyphs(
+        cx, body, &mut warming.body, body_lines(), started + WARM_BODY_BUDGET,
+    );
+    if body_progress == WarmProgress::QueueFull {
+        return WarmProgress::QueueFull;
+    }
+    let code_lines = warm_order(visible.clone(), rows.lines.len())
+        .take(WARM_CODE_LINES)
+        .map(|index| match line_text(rows, items, &rows.lines[index]) {
+            Some((ItemKind::AgentMessage { .. } | ItemKind::Reasoning { .. }, text)) => Some(text),
+            _ => None,
+        });
+    let deadline = started + WARM_BUDGET;
+    match warm_code_glyphs(cx, code, &mut warming.code, code_lines, deadline) {
+        WarmProgress::Done if body_progress == WarmProgress::More => {
+            warm_body_glyphs(cx, body, &mut warming.body, body_lines(), deadline)
         }
-    }
-    if warm_full(cx, warming) {
-        return false;
-    }
-    let lines: Vec<usize> = warm_order(start, rows.lines.len()).take(WARM_LINES).collect();
-    let mut looked = 0;
-    while let Some(&index) = lines.get(warming.scanned) {
-        let text = line_text(rows, items, &rows.lines[index]).unwrap_or("");
-        let rest = text.get(warming.offset..).unwrap_or("");
-        for (at, ch) in rest.char_indices() {
-            looked += 1;
-            if looked % WARM_CHECK == 0 && started.elapsed() >= WARM_BUDGET {
-                // This character is next; what the batch holds goes first then.
-                warming.offset += at;
-                return true;
-            }
-            if !warmable(ch) || warming.warmed.contains(&ch) {
-                continue;
-            }
-            if warming.warmed.len() >= WARM_LIMIT {
-                break;
-            }
-            warming.warmed.insert(ch);
-            warming.batch.push(ch);
-            warming.batched += 1;
-            if warming.batched == WARM_BATCH {
-                rasterize_ahead(cx, draw, &warming.batch, dpi);
-                warming.batch.clear();
-                warming.batched = 0;
-                if warm_full(cx, warming) {
-                    return false;
-                }
-                if started.elapsed() >= WARM_BUDGET {
-                    warming.offset += at + ch.len_utf8();
-                    return true;
-                }
-            }
-        }
-        warming.scanned += 1;
-        warming.offset = 0;
-    }
-    rasterize_ahead(cx, draw, &warming.batch, dpi);
-    warming.batch.clear();
-    warming.batched = 0;
-    false
-}
-
-/// Lays `text` out with the body font and rasterizes every glyph into the atlas. The atlas keys
-/// a glyph by font and outline only, as every glyph has one size there.
-fn rasterize_ahead(cx: &mut Cx2d, draw: &DrawText, text: &str, dpi: f32) {
-    if text.is_empty() {
-        return;
-    }
-    let laid_out = draw.layout(cx, 0.0, 0.0, None, false, Align::default(), text);
-    for row in &laid_out.rows {
-        for glyph in &row.glyphs {
-            let _ = glyph.rasterize(glyph.font_size_in_lpxs * dpi);
-        }
+        progress => progress,
     }
 }
 
@@ -1428,8 +1783,8 @@ fn fill_user_part(
     // seamless where they meet (the bubble shader's joined edges), round at the two ends.
     // Where two parts meet, the line break between them leaves the gap a break inside one
     // part leaves.
-    let top = if first { 10.0 } else { line_gap(measure, cx) };
-    let bottom = if last { 10.0 } else { 0.0 };
+    let top = if first { 9.0 } else { line_gap(measure, cx) };
+    let bottom = if last { 9.0 } else { 0.0 };
     let (joined_top, joined_bottom) = (f32::from(!first), f32::from(!last));
     let bubble = row.view(ids!(bubble));
     bubble.apply_over(
@@ -1439,7 +1794,7 @@ fn fill_user_part(
             draw_bg: { joined_top: (joined_top), joined_bottom: (joined_bottom) }
         },
     );
-    let (row_top, row_bottom) = (if first { 12.0 } else { 0.0 }, if last { 6.0 } else { 0.0 });
+    let (row_top, row_bottom) = (if first { 10.0 } else { 0.0 }, if last { 7.0 } else { 0.0 });
     row.apply_over(cx, live! { padding: { top: (row_top), bottom: (row_bottom) } });
     // Fit around a Fill child has no intrinsic width. Makepad measures that
     // combination at zero and wraps each character onto its own invisible line.
@@ -1461,6 +1816,15 @@ fn fill_user_part(
         bubble.apply_over(cx, live! { width: Fit });
         label.apply_over(cx, live! { width: Fit });
     }
+}
+
+fn reply_padding(parts: &[String], part: usize) -> (f64, f64) {
+    let joins = |at: usize| {
+        at.checked_sub(1).and_then(|i| parts.get(i))
+            .and_then(|s| s.lines().last()).is_some_and(|s| s.starts_with("- "))
+            && parts.get(at).is_some_and(|s| s.starts_with("- "))
+    };
+    (if joins(part) { 0.0 } else { 9.0 }, if joins(part + 1) { 0.0 } else { 7.0 })
 }
 
 fn set_writing(cx: &mut Cx2d, row: &WidgetRef, writing: bool) {
@@ -1512,7 +1876,7 @@ fn fill_pictures(
             thumbs.get(key, images::THUMB_SIDE, || {
                 media::item_images(item)
                     .get(position)
-                    .map(|image| image.data.to_owned())
+                    .map(|image| image.data)
             })
         });
         view.set_visible(cx, decoded.is_some());
@@ -1537,6 +1901,131 @@ fn fill_pictures(
     shown
 }
 
+/// Split after a project image, before the following paragraph or table. Parsing the original
+/// source keeps examples inside code out of the file reader.
+fn reply_parts(body: &str, links: &mut Vec<(usize, String)>) -> Vec<String> {
+    use pulldown_cmark::{Event, Parser, Tag};
+    // Strip the host's hidden citation trailer before it can occupy rows of its own.
+    let body = if body.trim_end().ends_with("</oai-mem-citation>") {
+        Parser::new(body)
+            .into_offset_iter()
+            .filter_map(|(event, span)| {
+                matches!(event, Event::Html(html) if html.trim() == "<oai-mem-citation>")
+                    .then(|| body[..span.start].trim_end())
+            })
+            .last()
+            .unwrap_or(body)
+    } else {
+        body
+    };
+    let mut parts = Vec::new();
+    let mut from = 0;
+    if body.contains("](") {
+        for (event, span) in Parser::new(body).into_offset_iter() {
+            let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event
+            else {
+                continue;
+            };
+            if span.start < from
+                || dest_url.len() > 4096
+                || dest_url.starts_with("data:")
+                || dest_url.contains("://") && !dest_url.starts_with("file://")
+            {
+                continue;
+            }
+            let name = dest_url.split(['?', '#']).next().unwrap_or_default();
+            if media::image_mime(name).is_none() {
+                continue;
+            }
+            let Some((label, _)) = body[span.clone()].split_once("](") else {
+                continue;
+            };
+            let label = label.trim_start_matches('!').trim_start_matches('[').trim();
+            let label = if label.is_empty() {
+                tr!("图片", "Picture")
+            } else {
+                label
+            };
+            let section = format!("{}{label}", &body[from..span.start]);
+            parts.extend(text::markdown_parts(&render::agent_markdown(&section)));
+            links.push((parts.len() - 1, dest_url.into_string()));
+            from = span.end;
+        }
+    }
+    if from == 0 || !body[from..].trim().is_empty() {
+        parts.extend(text::markdown_parts(&render::agent_markdown(&body[from..])));
+    }
+    parts
+}
+
+fn fill_project_picture(
+    cx: &mut Cx2d,
+    row: &WidgetRef,
+    session: &Session,
+    path_from_cwd: Option<impl FnOnce(&str) -> Option<String>>,
+    width: f64,
+    thumbs: &mut ImageCache,
+) -> Option<String> {
+    let container = row.view(ids!(project_picture));
+    if path_from_cwd.is_none() && !container.visible() {
+        return None;
+    }
+    container.set_visible(cx, path_from_cwd.is_some());
+    let image = container.image(ids!(linked.image));
+    let Some(path_from_cwd) = path_from_cwd else {
+        release_picture(cx, &image);
+        return None;
+    };
+    let thread = session.thread.as_ref()?;
+    let path = thread
+        .summary
+        .as_ref()
+        .and_then(|s| s.cwd.as_deref())
+        .and_then(path_from_cwd);
+    let loading = tr!("正在读取图片…", "Loading picture…");
+    let missing = tr!("图片无法预览", "Picture unavailable");
+    let mut decoded = None;
+    let hint = match path.as_deref().map(|p| thread.picture(p)) {
+        None => tr!(
+            "只能预览当前项目内的图片",
+            "Only pictures in this project can be previewed"
+        ),
+        Some(Some(ChatPicture::Ready { id, data })) => {
+            let key = format!("project/{id}");
+            decoded = thumbs.get(&key, images::THUMB_SIDE, || Some(data.as_ref()));
+            if thumbs.pending(&key) {
+                loading
+            } else {
+                missing
+            }
+        }
+        Some(Some(ChatPicture::TooLarge)) => tr!(
+            "图片超过 4 MiB，无法预览",
+            "Picture exceeds the 4 MiB preview limit"
+        ),
+        Some(Some(ChatPicture::Missing)) => missing,
+        Some(None) if !matches!(session.link(), arco_mobile_core::session::Link::Ready) => {
+            tr!("连接电脑后加载图片", "Connect to load the picture")
+        }
+        _ => loading,
+    };
+    container
+        .view(ids!(linked))
+        .set_visible(cx, decoded.is_some());
+    container
+        .view(ids!(hint))
+        .set_visible(cx, decoded.is_none());
+    if let Some(decoded) = decoded {
+        let (w, h) = images::fit(decoded.width, decoded.height, width.max(1.), 360.);
+        image.set_texture(cx, Some(decoded.texture));
+        image.apply_over(cx, live! { width: (w), height: (h) });
+    } else {
+        release_picture(cx, &image);
+        crate::style::set_label(cx, &container.label(ids!(hint.text)), hint);
+    }
+    path
+}
+
 /// What an item's rows draw: its text in parts, the files it names and keys of its pictures.
 fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
     if !open
@@ -1557,6 +2046,8 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
             images::content_key(&format!("{scope}/{}/{position}", item.id), image.data)
         })
         .collect();
+    let mut links = Vec::new();
+    let mut stream = None;
     let (parts, files) = match &item.kind {
         ItemKind::UserMessage { content } => {
             let (body, files) = render::user_content(content);
@@ -1570,7 +2061,10 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
             (parts, text::one_line(&files, 96))
         }
         ItemKind::Plan { entries } => (text::plain_parts(&render::plan_text(entries)), String::new()),
-        ItemKind::Notice { text, .. } => (text::plain_parts(text.trim()), String::new()),
+        ItemKind::Notice { text, detail, .. } => (
+            text::plain_parts(&render::notice_text(text.trim(), detail.as_ref())),
+            String::new(),
+        ),
         ItemKind::Request(request) => {
             let mut body = request.title.clone();
             if let Some(detail) = &request.detail {
@@ -1583,10 +2077,14 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
             }
             (text::plain_parts(&body), String::new())
         }
-        ItemKind::AgentMessage { text, .. } => (
-            text::markdown_parts(&render::agent_markdown(text)),
-            String::new(),
-        ),
+        ItemKind::AgentMessage { text, streaming: true } if render::can_append_reply(text, 0) => {
+            let mut appender = Box::<text::MarkdownStream>::default();
+            let mut parts = Vec::new();
+            appender.append(&mut parts, text, 0);
+            stream = Some(appender);
+            (parts, String::new())
+        }
+        ItemKind::AgentMessage { text, .. } => (reply_parts(text, &mut links), String::new()),
         ItemKind::Reasoning { text, .. } if open => (
             text::markdown_parts(&render::agent_markdown(text)),
             String::new(),
@@ -1599,11 +2097,11 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
     };
     ItemView {
         joins_work: render::joins_work(item),
-        simple_stream: matches!(&item.kind, ItemKind::AgentMessage { text, streaming: true }
-            if text::simple_paragraph(text)),
+        stream,
         parts: Rc::new(parts),
         files: files.into(),
         pictures: Rc::new(pictures),
+        links: Rc::new(links),
     }
 }
 
@@ -1695,22 +2193,195 @@ mod tests {
     };
 
     #[test]
-    fn only_cjk_glyphs_are_rasterized_ahead() {
-        for ch in ['汉', '。', 'か', '，', '你'] {
+    fn warm_nearby_cjk_and_digits_without_touching_the_color_atlas() {
+        for ch in ['汉', '。', 'か', '，', '你', '0', '9'] {
             assert!(warmable(ch), "{ch}");
         }
-        // ASCII is a small set, and emoji would fill the color atlas.
+        // Skip ordinary letters and emoji.
         for ch in ['a', ' ', '😀', '✅', 'é'] {
             assert!(!warmable(ch), "{ch}");
         }
     }
 
     #[test]
-    fn glyphs_are_warmed_nearest_the_viewport_first_in_both_directions() {
-        assert_eq!(warm_order(3, 7).collect::<Vec<_>>(), [3, 2, 4, 1, 5, 0, 6]);
-        assert_eq!(warm_order(0, 3).collect::<Vec<_>>(), [0, 1, 2]);
-        assert_eq!(warm_order(5, 3).collect::<Vec<_>>(), [2, 1, 0]);
-        assert_eq!(warm_order(0, 0).count(), 0);
+    fn warm_code_uses_only_block_text_and_prioritizes_digits() {
+        let mut code = CodeWarming::default();
+        code.queue("prose 789 with `e6`");
+        assert!(code.pending.is_empty());
+
+        code.queue("prose 789 with `e6`\n\n> ~~~rust\n> a4a中文\n> ~~~\n\n    b2\n");
+        code.queue("\tc3\n");
+        code.queue("```sh\nd5\n```");
+        assert_eq!(code.pending, ['5', '3', '2', '4', 'a', 'b', 'c', 'd']);
+    }
+
+    #[test]
+    fn warm_code_rechecks_glyphs_in_the_new_window() {
+        let mut warming = Warming::default();
+        warming.body.glyphs.chars.insert('2');
+        warming.code.glyphs.chars.insert('4');
+        warming.code.scanned = 3;
+        warming.code.queue("~~~\n24\n~~~");
+        assert_eq!(warming.code.pending, ['2']);
+
+        warming.rewind();
+        assert!(warming.code.pending.is_empty());
+        assert_eq!(warming.code.scanned, 0);
+
+        warming.code.queue("~~~\n4\n~~~");
+        assert_eq!(warming.code.pending, ['4']);
+    }
+
+    #[test]
+    fn glyphs_are_warmed_alongside_the_drawn_range_with_older_rows_first() {
+        assert_eq!(warm_order(3..5, 7).collect::<Vec<_>>(), [2, 5, 1, 6, 0]);
+        assert_eq!(warm_order(0..1, 3).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(warm_order(5..6, 3).collect::<Vec<_>>(), [2, 1, 0]);
+        assert_eq!(warm_order(0..0, 0).count(), 0);
+    }
+
+    #[test]
+    fn sample_stream_cost() {
+        for (name, prefix) in [
+            ("plain", "AB"),
+            ("newline", "A\n"),
+            ("hash", "A#"),
+            ("markdown", "## 结果\n\n"),
+        ] {
+            for batch in [1u64, 8] {
+                let mut reply = item(ItemKind::AgentMessage {
+                    text: prefix.into(),
+                    streaming: true,
+                });
+                reply.ordinal = 1;
+                let mut warning = item(ItemKind::Notice {
+                    level: NoticeLevel::Warning,
+                    text: "Codex hook userPromptSubmit: completed".into(),
+                    detail: None,
+                });
+                warning.id = "warning".into();
+                warning.ordinal = 2;
+                let mut timeline = Timeline::from_snapshot(vec![reply, warning], 0, true);
+                let mut rows = Rows::default();
+                let open = Rc::default();
+                rows.sync(&timeline, &open, true, "h/t");
+
+                let mut max_tail = 0;
+                for n in 1..=256 {
+                    let delta = if name == "markdown" {
+                        format!("- 第{n:03}项 **状态**：已完成。请检查 \x60status\x60 和结果。\n")
+                    } else {
+                        "0123456789abcdef".repeat(4)
+                    };
+                    timeline.apply(n, &ThreadEvent::TextDelta { item_id: "i".into(), delta });
+                    if n % batch == 0 {
+                        let dirty = rows.sync(&timeline, &open, true, "h/t");
+                        let end = 1 + rows.views["i"].parts.len();
+                        max_tail = max_tail.max(end - dirty);
+                    }
+                }
+
+                let ItemKind::AgentMessage { text, .. } = &timeline.items()[0].kind else {
+                    panic!("missing sample reply");
+                };
+                let mut fresh = Rows::default();
+                fresh.sync(&timeline, &open, true, "h/t");
+                assert_eq!(rows.lines, fresh.lines);
+                assert_eq!(rows.anchors, fresh.anchors);
+                assert_eq!(*rows.views["i"].parts, reply_parts(text, &mut Vec::new()));
+                assert!(rows.views["i"].stream.is_some());
+                assert!(max_tail <= 8, "{name} batch={batch}: {max_tail} rows changed");
+                assert!(rows.views["i"].parts.len() > max_tail * 5);
+                println!(
+                    "SAMPLE {name} bytes={} batch={batch} total_parts={} max_tail_parts={max_tail}",
+                    text.len(),
+                    rows.views["i"].parts.len(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn context_sensitive_streaming_markdown_falls_back_to_full_replies() {
+        for fragments in [
+            vec!["\n| A | B |\n", "|---|---|\n| 示例 | ✅ |\n", "| 更新 | ❌ |\n"],
+            vec!["\n\n\x60\x60", "\x60html\n![example](a.png)\n", "\x60\x60\x60\n"],
+            vec!["\n\n[结果]", "(out/chart.png)\n\n", "末尾"],
+            vec!["\n\n![", "](data:image/png;base64,AAAA)\n", "末尾"],
+            vec!["\n\n<oai-mem-citation>\ntext\n</oai", "-mem-citation>", "\n"],
+            vec!["\n\n##", "# 标题\n- [x]", " 完成\n"],
+        ] {
+            let reply = item(ItemKind::AgentMessage {
+                text: "前面的长回复。\n\n".repeat(40),
+                streaming: true,
+            });
+            let mut timeline = Timeline::from_snapshot(vec![reply], 0, false);
+            let mut rows = Rows::default();
+            let open = Rc::default();
+            rows.sync(&timeline, &open, true, "h/t");
+            for (n, delta) in fragments.into_iter().enumerate() {
+                timeline.apply(n as u64 + 1, &ThreadEvent::TextDelta {
+                    item_id: "i".into(),
+                    delta: delta.into(),
+                });
+                rows.sync(&timeline, &open, true, "h/t");
+                let ItemKind::AgentMessage { text, .. } = &timeline.items()[0].kind else {
+                    panic!("missing streaming reply");
+                };
+                let mut links = Vec::new();
+                let expected = reply_parts(text, &mut links);
+                assert_eq!(*rows.views["i"].parts, expected, "append {delta:?}");
+                assert_eq!(*rows.views["i"].links, links);
+                assert_eq!(
+                    rows.views["i"].pictures.len(),
+                    media::item_images(&timeline.items()[0]).len()
+                );
+                let mut fresh = Rows::default();
+                fresh.sync(&timeline, &open, true, "h/t");
+                assert_eq!(rows.lines, fresh.lines);
+                assert_eq!(rows.anchors, fresh.anchors);
+            }
+        }
+    }
+
+    #[test]
+    fn submit_notice_and_stream_update_the_same_running_tail() {
+        let user = item(ItemKind::UserMessage {
+            content: vec![ContentBlock::Text {
+                text: "Hello".into(),
+            }],
+        });
+        let mut timeline = Timeline::from_snapshot(vec![user], 0, false);
+        let open = Rc::new(HashSet::new());
+        let mut rows = Rows::default();
+        rows.sync(&timeline, &open, true, "h/t");
+        assert_eq!(rows.lines, [Line::Item(0), Line::Working]);
+        let mut add = |n: u64, kind| {
+            let mut next = item(kind);
+            next.ordinal = n;
+            next.id = n.to_string();
+            timeline.apply(n, &ThreadEvent::ItemAdded { item: next });
+            rows.sync(&timeline, &open, true, "h/t");
+            let mut fresh = Rows::default();
+            fresh.sync(&timeline, &open, true, "h/t");
+            assert_eq!(rows.anchors, fresh.anchors);
+            assert_eq!(rows.lines, fresh.lines);
+            rows.lines.clone()
+        };
+        let notice = || ItemKind::Notice {
+            level: arco_mobile_core::proto::NoticeLevel::Info,
+            text: "Codex hook userPromptSubmit: completed".into(),
+            detail: None,
+        };
+        assert_eq!(add(1, notice()), [Line::Item(0), Line::Working]);
+        let reply = ItemKind::AgentMessage {
+            text: "Hi".into(),
+            streaming: true,
+        };
+        assert_eq!(add(2, reply), [Line::Item(0), Line::Item(2)]);
+        assert_eq!(add(3, notice()), [Line::Item(0), Line::Item(2)]);
+        rows.sync(&timeline, &open, false, "h/t");
+        assert_eq!(rows.lines, [Line::Item(0), Line::Item(2)]);
     }
 
     #[test]
@@ -1897,6 +2568,66 @@ mod tests {
     }
 
     #[test]
+    fn all_reply_parts_keep_their_text_without_empty_citation_rows() {
+        let table = "| 对比项 | 结果 |\n|---|---|\n| 位置 | **确定** |\n| 写入 | `PUT_END` |\n";
+        let body = format!(
+            "前言\n\n{table}\n{}\n\n末段",
+            "需要换行的中文说明。".repeat(90)
+        );
+        let trailer = format!(
+            "\n\n<oai-mem-citation>\n{}\n</oai-mem-citation>",
+            "x".repeat(900)
+        );
+        let mut links = Vec::new();
+        let parts = reply_parts(&body, &mut links);
+        assert!(parts.len() > 3);
+        assert_eq!(reply_parts(&format!("{body}{trailer}"), &mut links), parts);
+        let code = "```html\n<oai-mem-citation>\nexample\n</oai-mem-citation>";
+        assert!(reply_parts(code, &mut links).concat().contains("example"));
+        let items = VecDeque::from([item(ItemKind::AgentMessage {
+            text: body,
+            streaming: false,
+        })]);
+        let lines = render::lines(
+            &items,
+            false,
+            false,
+            &HashSet::new(),
+            |_| parts.len(),
+            |_| 1,
+        );
+        let drawn: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                let (_, part) = reply_part(*line, &items).unwrap();
+                parts[part].as_str()
+            })
+            .collect();
+        assert_eq!(drawn, parts);
+        assert!(drawn.concat().contains("PUT_END"));
+        assert!(drawn.last().unwrap().ends_with("末段"));
+    }
+
+    #[test]
+    fn project_picture_appears_between_its_link_and_the_table() {
+        let reply = item(ItemKind::AgentMessage {
+            text: "ImageGen\n\n[查看高清对比图](C:/work/build/share/chart.png)\n\n|a|b|\n|---|---|\n|1|2|\n\n`![x](not.png)`\n\n![second](img.jpg)".into(),
+            streaming: false,
+        });
+        let view = derive(&reply, false, "h/t");
+        assert_eq!(
+            view.links.as_slice(),
+            [
+                (0, "C:/work/build/share/chart.png".into()),
+                (1, "img.jpg".into())
+            ]
+        );
+        assert!(view.parts[0].ends_with("查看高清对比图"));
+        assert!(view.parts[1].contains('1'));
+        assert!(view.parts[1].contains("not.png"));
+    }
+
+    #[test]
     fn image_only_rows_always_have_a_text_marker() {
         for (mime, data) in [("image/gif", "R0lGODlh"), ("image/webp", "UklGRg=="), ("image/png", "AAAA")] {
             let user = item(ItemKind::UserMessage {
@@ -1918,10 +2649,18 @@ mod tests {
     #[test]
     fn user_bubble_wraps_before_the_first_character_leaves_the_screen() {
         assert!(fits_user_row(320., 32.));
-        assert!(fits_user_row(320., 204.));
-        assert!(!fits_user_row(320., 204.1));
+        assert!(fits_user_row(320., 222.));
+        assert!(!fits_user_row(320., 222.1));
         assert!(!fits_user_row(320., 430.53));
         assert!(fits_user_row(600., 430.53));
+    }
+
+    #[test]
+    fn virtual_rows_do_not_split_list_spacing() {
+        let parts = ["Summary\n\n- A".into(), "- B\n- C".into(), "Next".into()];
+        assert_eq!(reply_padding(&parts, 0), (9., 0.));
+        assert_eq!(reply_padding(&parts, 1), (0., 7.));
+        assert_eq!(reply_padding(&parts, 2), (9., 7.));
     }
 
     #[test]

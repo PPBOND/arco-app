@@ -2,6 +2,7 @@
 
 use arco_mobile_core::{hosts::HostRecord, relay, session::Link, tr, trf};
 use makepad_widgets::*;
+use std::collections::HashMap;
 
 use crate::{
     state::{AppAction, AppState},
@@ -14,122 +15,135 @@ live_design! {
     use link::widgets::*;
     use crate::style::*;
 
-    StepRow = <View> {
-        width: Fill, height: Fit
-        spacing: 10
-        number = <View> {
-            width: 24, height: 24
-            align: {x: 0.5, y: 0.5}
-            show_bg: true
-            draw_bg: {
-                color: (ARCO_ACCENT_SOFT)
-                fn pixel(self) -> vec4 {
-                    let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                    sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, self.rect_size.x * 0.5);
-                    sdf.fill(self.color);
-                    return sdf.result;
-                }
+    NightIcon = <GlassButton> {
+        draw_icon: { color: #FFFFFF, color_hover: #FFFFFF, color_focus: #FFFFFF, color_down: #B4D8FF }
+        draw_bg: {
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, 19.);
+                sdf.fill_keep(mix(#182742A8, #395690CE, self.down));
+                sdf.stroke(#C5DAFF45, 0.75);
+                return sdf.result;
             }
-            text = <ArcoText> {
-                draw_text: { color: (ARCO_ACCENT), text_style: <THEME_FONT_BOLD> { font_size: 9.0 } }
-            }
-        }
-        text = <ArcoText> {
-            width: Fill
-            draw_text: { text_style: <THEME_FONT_REGULAR> { font_size: 10.0 } }
         }
     }
 
-    HostRow = <ListRow> {
-        flow: Right, spacing: 12
-        align: {y: 0.5}
-        badge = <IconBadge> {
-            icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/computer.svg") } }
+    HostRow = <RoundedView> {
+        width: Fill, height: 85
+        margin: {left: 18, right: 18, bottom: 10}
+        padding: {left: 14, right: 6}
+        cursor: Hand
+        spacing: 10, align: {y: 0.5}
+        draw_bg: {color: #142342D9, border_size: 1., border_color: #8ABDFF57, border_radius: 10.}
+        <RoundedView> {
+            width: 44, height: 44
+            align: {x:0.5, y:0.5}
+            draw_bg: {color: #6399FF30, border_radius: 7.}
+            <Icon> {
+                icon_walk: {width: 24, height: Fit}
+                draw_icon: {svg_file: dep("crate://self/resources/icons/computer.svg"), color: #ACD8FF}
+            }
         }
         <View> {
             width: Fill, height: Fit
-            flow: Down, spacing: 3
-            label = <StrongText> { width: Fill, flow: Right }
-            route = <MutedText> { width: Fill, flow: Right }
+            flow: Down, spacing: 4
+            <View> {
+                width: Fill, height: Fit, spacing: 8
+                align: {y: 0.5}
+                label = <Label> { padding: 0, flow: Right, draw_text: { color: #FFFFFF, text_style: <THEME_FONT_BOLD> {font_size: 13.} } }
+                dot = <Dot> {width: 7, height: 7}
+                status = <Label> { padding: 0, flow: Right, draw_text: {color: #C4D9FB, text_style: <THEME_FONT_REGULAR> {font_size: 9.} } }
+            }
+            route = <Label> {width: Fill, padding: 0, flow: Right, draw_text: {color: #ADBDDA, text_style: <THEME_FONT_REGULAR> {font_size: 9.5}}}
         }
-        state = <View> {
-            width: Fit, height: Fit
-            spacing: 5
-            align: {y: 0.5}
-            dot = <Dot> {}
-            status = <SmallText> { draw_text: { color: (ARCO_MUTED) } }
-        }
-        remove = <PlainIconButton> {
-            draw_icon: { svg_file: dep("crate://self/resources/icons/more.svg") }
+        remove = <GlassButton> {
+            enable_long_press: true
+            draw_icon: {svg_file: dep("crate://self/resources/icons/more.svg"), color: #BFD3F3, color_hover: #FFFFFF, color_down: #FFFFFF}
+            icon_walk: { width: 16, height: Fit }
         }
     }
-
     pub HostsScreen = {{HostsScreen}} {
         width: Fill, height: Fill
-        flow: Down
-        top = <View> {
-            width: Fill, height: Fit
-            padding: {left: 20, right: 14, top: 14, bottom: 0}
-            spacing: 10
-            align: {y: 0.5}
-            logo = <Image> {
-                width: 36, height: 36
-                source: dep("crate://self/resources/arco.png")
+        flow: Overlay
+        show_bg: true, draw_bg: {color: #050A18}
+        <Image> { width: Fill, height: Fill, fit: Stretch, source: dep("crate://self/resources/orbit.png") }
+        <View> {
+            width: Fill, height: Fill
+            flow: Down
+            sky = <View> {
+                width: Fill, height: 300
+                flow: Down
+                padding: {left: 21, right: 16, top: 12}
+                <View> {
+                    width: Fill, height: 48
+                    spacing: 9, align: {y: 0.5}
+                    <Image> { width: 32, height: 32, source: dep("crate://self/resources/arco.png") }
+                    <Label> {text:"Arco", padding: 0, draw_text: { color: #FFFFFF, text_style: <THEME_FONT_BOLD> {font_size: 15.5} } }
+                    <View> { width: Fill, height: 1 }
+                    scan = <NightIcon> { draw_icon: { svg_file: dep("crate://self/resources/icons/scan.svg") } }
+                }
+                title = <Label> {
+                    margin: {top: 23, bottom: 6}
+                    padding: 0
+                    draw_text: {color: #FFFFFF, text_style: <THEME_FONT_BOLD> {font_size: 24.0}}
+                }
+                subtitle = <Label> {padding: 0, flow: Right, draw_text: {color: #C5DCFF, text_style: <THEME_FONT_REGULAR> {font_size: 10.0}}}
+            }
+            list = <PortalList> {
+                width: Fill, height: Fill
+                max_pull_down: 0.0
+                scroll_bar: { bar_size: 0.0 }
+                Row = <HostRow> {}
+                Heading = <View> {
+                    width: Fill, height: 48
+                    padding: {left: 22, right: 22}
+                    cursor: Hand, align: {y: 0.5}
+                    heading = <Label> {padding: 0, draw_text: {color: #FFFFFF, text_style: <THEME_FONT_BOLD> {font_size: 12.0}}}
+                    <View> {width: Fill, height: 1}
+                    all = <Label> {padding: 0, draw_text: {color: #9DCBFF, text_style: <THEME_FONT_REGULAR> {font_size: 10.0}}}
+                    <Icon> { icon_walk: {width: Fit, height: 10, margin:{left:6}} draw_icon: {svg_file: dep("crate://self/resources/icons/next.svg"),color: #9DCBFF} }
+                }
+                Chat = <View> {
+                    width: Fill, height: 61, spacing: 12
+                    padding: {left: 22,right: 22}
+                    align: {y: 0.5}, cursor: Hand
+                    <RoundedView> {
+                        width: 34, height: 34, align: {x:0.5,y:0.5}
+                        draw_bg: {color: #B0C9FF18, border_radius: 6.}
+                        <Icon> {icon_walk: {width:17,height:Fit} draw_icon: {svg_file: dep("crate://self/resources/icons/nav-chats.svg"),color: #B3CFFD}}
+                    }
+                    <View> {
+                        width: Fill, height: Fit, flow: Down, spacing: 4
+                        name = <Label> {padding: 0, flow: Right, draw_text: {color: #F2F6FF, text_style: <THEME_FONT_BOLD> {font_size: 11.3}}}
+                        project = <Label> {padding: 0, flow: Right, draw_text: {color: #98AECC, text_style: <THEME_FONT_REGULAR> {font_size: 9.4}}}
+                    }
+                    time = <Label> {padding: 0, flow: Right, draw_text: {color: #ABBFE0, text_style: <THEME_FONT_REGULAR> {font_size: 9.2}}}
+                }
+                Empty = <RoundedView> {
+                    width: Fill, height: Fit, flow: Down, spacing: 12
+                    margin: {left:18,right:18}
+                    padding: 18
+                    draw_bg: {color: #0F1D39DD,border_radius: 10.,border_size: 1.,border_color: #A9C6FF3B}
+                    guide = <StrongText> { width: Fill, draw_text: {color: #FFFFFF} }
+                    steps = <ArcoText> { width: Fill, draw_text: {color: #C1D0ED, text_style:{font_size: 10.5,line_spacing:1.5}} }
+                }
             }
             <View> {
                 width: Fill, height: Fit
-                flow: Down, spacing: 1
-                <TitleText> { text: "Arco" }
-                tagline = <MutedText> { width: Fill, flow: Right }
-            }
-            scan = <IconButton> {
-                draw_icon: { svg_file: dep("crate://self/resources/icons/scan.svg") }
-            }
-        }
-        hero = <View> {
-            width: Fill, height: Fit
-            flow: Down, spacing: 8
-            padding: {left: 22, right: 22, top: 22, bottom: 2}
-            title = <LargeTitle> {}
-            summary = <View> {
-                width: Fill, height: Fit
-                spacing: 6
-                align: {y: 0.5}
-                dot = <Dot> {}
-                text = <MutedText> { width: Fill }
-            }
-        }
-        section = <SectionTitle> {}
-        empty = <View> {
-            visible: false
-            width: Fill, height: Fit
-            padding: {left: 14, right: 14, top: 4}
-            <Card> {
-                padding: 20, spacing: 14
-                <IconBadge> {
-                    width: 48, height: 48
-                    icon = {
-                        icon_walk: { width: 24, height: 24 }
-                        draw_icon: { svg_file: dep("crate://self/resources/icons/computer.svg") }
+                padding: {left: 20, right: 20, top: 12, bottom: 20}
+                add = <ArcoButton> {
+                    width: Fill, height: 50
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/add.svg") }
+                    draw_bg: {
+                        fn pixel(self) -> vec4 {
+                            let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                            sdf.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,8.5);
+                            sdf.fill_keep(mix(mix(#x284EAE,#5440A3,self.pos.x),#243C88,self.down));
+                            sdf.stroke(#CFE4FF61,0.9);
+                            return sdf.result;
+                        }
                     }
                 }
-                empty_title = <StrongText> { width: Fill }
-                empty_body = <MutedText> { width: Fill }
-                step1 = <StepRow> {}
-                step2 = <StepRow> {}
-                step3 = <StepRow> {}
-            }
-        }
-        list = <PortalList> {
-            width: Fill, height: Fill
-            Row = <HostRow> {}
-        }
-        <View> {
-            width: Fill, height: Fit
-            padding: {left: 16, right: 16, top: 8, bottom: 16}
-            add = <ArcoButton> {
-                width: Fill
-                draw_icon: { svg_file: dep("crate://self/resources/icons/add.svg") }
             }
         }
     }
@@ -139,6 +153,16 @@ live_design! {
 pub struct HostsScreen {
     #[deref]
     view: View,
+    #[rust]
+    sky_height: i64,
+    #[rust]
+    shown: HashMap<usize, Target>,
+}
+
+enum Target {
+    Host(String),
+    All,
+    Chat(String, String),
 }
 
 impl Widget for HostsScreen {
@@ -157,31 +181,61 @@ impl Widget for HostsScreen {
         let Some(state) = scope.data.get::<AppState>() else {
             return;
         };
-        let list = self.portal_list(ids!(list));
-        let mut intents = Vec::new();
-        for (index, item) in list.items_with_actions(actions) {
-            let Some(host) = state.hosts.get(index) else {
-                continue;
-            };
-            if item.button(ids!(remove)).clicked(actions) {
-                intents.push(AppAction::AskRemoveHost(host.id.clone()));
-            } else if item
+        for (index, item) in self.portal_list(ids!(list)).items_with_actions(actions) {
+            let tap = item
                 .as_view()
                 .finger_up(actions)
-                .is_some_and(|up| up.was_tap())
-            {
-                intents.push(AppAction::ConnectHost(host.id.clone()));
-            }
-        }
-        for intent in intents {
+                .is_some_and(|up| up.was_tap());
+            let intent = match self.shown.get(&index) {
+                Some(Target::Host(id)) if item.button(ids!(remove)).clicked(actions) => {
+                    AppAction::AskRemoveHost(id.clone())
+                }
+                Some(Target::Host(id)) if tap => AppAction::ConnectHost(id.clone()),
+                Some(Target::All) if tap => AppAction::OpenOverview,
+                Some(Target::Chat(host, id))
+                    if tap && state.active.as_ref().is_some_and(|a| a.record.id == *host) =>
+                {
+                    AppAction::OpenThread(id.clone())
+                }
+                _ => continue,
+            };
             cx.widget_action(uid, &scope.path, intent);
         }
     }
-
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let list_uid = self.portal_list(ids!(list)).widget_uid();
+        let h = cx.turtle().inner_rect().size.y;
+        let height = (h * 0.46).min((h - 206.).max(74.)).round() as i64;
+        if height != self.sky_height {
+            self.sky_height = height;
+            let height = height as f64;
+            self.view(ids!(sky)).apply_over(cx, live! {height:(height)});
+            self.label(ids!(title)).set_visible(cx, height > 132.);
+            self.label(ids!(subtitle)).set_visible(cx, height > 154.);
+        }
         if let Some(state) = scope.data.get::<AppState>() {
-            self.fill_static(cx, state);
+            self.button(ids!(scan)).set_visible(cx, state.phone);
+            let n = state.hosts.len();
+            set_label(cx, &self.label(ids!(title)), tr!("我的电脑", "Computers"));
+            let summary = if n == 0 {
+                tr!(
+                    "连接电脑，随时继续会话",
+                    "Connect to continue your sessions"
+                )
+                .to_owned()
+            } else {
+                if state.is_ready() {
+                    trf!("{n} 台电脑   ·   已连接", "{n} paired   ·   Connected")
+                } else {
+                    trf!("已配对 {n} 台电脑", "{n} computers paired")
+                }
+            };
+            set_label(cx, &self.label(ids!(subtitle)), &summary);
+            style::set_button(
+                cx,
+                &self.button(ids!(add)),
+                tr!("添加电脑", "Add a computer"),
+            );
         }
         while let Some(widget) = self.view.draw_walk(cx, scope, walk).step() {
             if widget.widget_uid() != list_uid {
@@ -190,125 +244,107 @@ impl Widget for HostsScreen {
             let Some(state) = scope.data.get::<AppState>() else {
                 continue;
             };
+            let width = cx.turtle().inner_rect().size.x;
             let list = widget.as_portal_list();
             let Some(mut list) = list.borrow_mut() else {
                 continue;
             };
-            list.set_item_range(cx, 0, state.hosts.len());
+            let recent = state
+                .active
+                .as_ref()
+                .filter(|_| state.is_ready())
+                .map(|a| a.session.recent.as_slice())
+                .unwrap_or(&[]);
+            let n = state.hosts.len();
+            let extra = if n == 0 || recent.is_empty() {
+                0
+            } else {
+                1 + recent.len().min(3)
+            };
+            self.shown.clear();
+            list.set_item_range(cx, 0, n.max(1) + extra);
             while let Some(index) = list.next_visible_item(cx) {
-                let Some(host) = state.hosts.get(index) else {
+                let row = if n == 0 && index == 0 {
+                    let row = list.item(cx, index, live_id!(Empty));
+                    set_label(
+                        cx,
+                        &row.label(ids!(guide)),
+                        tr!("连接第一台电脑", "Pair your first computer"),
+                    );
+                    set_label(
+                        cx,
+                        &row.label(ids!(steps)),
+                        tr!(
+                            "在电脑上打开 Arco，进入「设置 → 远程访问」，选择「添加设备」。用手机扫描二维码，在两端核对配对码。",
+                            "In Arco on your computer, open Settings → Remote access → Add device. Scan the QR code and verify the pairing code on both devices."
+                        ),
+                    );
+                    row
+                } else if let Some(host) = state.hosts.get(index) {
+                    self.shown.insert(index, Target::Host(host.id.clone()));
+                    let row = list.item(cx, index, live_id!(Row));
+                    let cols = crate::text::columns(width - 158., 9.5);
+                    set_label(
+                        cx,
+                        &row.label(ids!(label)),
+                        &crate::text::one_line(
+                            &host.label,
+                            crate::text::columns(width - 210., 13.),
+                        ),
+                    );
+                    set_label(
+                        cx,
+                        &row.label(ids!(route)),
+                        &crate::text::one_line(&route_text(host), cols),
+                    );
+                    let (status, color) = host_state(state, host);
+                    set_label(cx, &row.label(ids!(status)), &status);
+                    row.view(ids!(dot))
+                        .apply_over(cx, live! {draw_bg:{color:(color)}});
+                    row
+                } else if index == n && extra > 0 {
+                    self.shown.insert(index, Target::All);
+                    let row = list.item(cx, index, live_id!(Heading));
+                    set_label(cx, &row.label(ids!(heading)), tr!("继续会话", "Continue"));
+                    set_label(cx, &row.label(ids!(all)), tr!("全部会话", "All chats"));
+                    row
+                } else if index > n && index < n + extra {
+                    let Some(active) = state.active.as_ref() else {
+                        continue;
+                    };
+                    let t = &recent[index - n - 1];
+                    self.shown
+                        .insert(index, Target::Chat(active.record.id.clone(), t.id.clone()));
+                    let row = list.item(cx, index, live_id!(Chat));
+                    let title = if t.title.trim().is_empty() {
+                        tr!("未命名会话", "Untitled")
+                    } else {
+                        &t.title
+                    };
+                    let project = t
+                        .cwd
+                        .as_deref()
+                        .map(crate::app::project_name)
+                        .unwrap_or(t.agent_id.as_str());
+                    set_label(
+                        cx,
+                        &row.label(ids!(name)),
+                        &crate::text::one_line(title, crate::text::columns(width - 144., 11.3)),
+                    );
+                    set_label(
+                        cx,
+                        &row.label(ids!(project)),
+                        &crate::text::one_line(project, crate::text::columns(width - 144., 9.4)),
+                    );
+                    set_label(cx, &row.label(ids!(time)), &super::short_ago(t.updated_at));
+                    row
+                } else {
                     continue;
                 };
-                let row = list.item(cx, index, live_id!(Row));
-                set_label(cx, &row.label(ids!(label)), &host.label);
-                set_label(cx, &row.label(ids!(route)), &route_text(host));
-                let (status, color) = host_state(state, host);
-                set_label(cx, &row.label(ids!(status)), &status);
-                row.view(ids!(dot))
-                    .apply_over(cx, live! { draw_bg: { color: (color) } });
                 row.draw_all(cx, &mut Scope::empty());
             }
         }
         DrawStep::done()
-    }
-}
-
-impl HostsScreen {
-    fn fill_static(&mut self, cx: &mut Cx2d, state: &AppState) {
-        set_label(
-            cx,
-            &self.label(ids!(tagline)),
-            tr!(
-                "在手机上继续电脑上的智能体会话",
-                "Your coding agents, from your phone"
-            ),
-        );
-        set_label(
-            cx,
-            &self.label(ids!(hero.title)),
-            tr!("我的电脑", "Computers"),
-        );
-        let connected = state
-            .active
-            .as_ref()
-            .filter(|active| active.session.link() == &Link::Ready);
-        let (summary, color) = match (state.hosts.len(), connected) {
-            (0, _) => (
-                tr!("还没有配对的电脑", "No computer paired yet").to_owned(),
-                rgb(0x9A9A9A),
-            ),
-            (count, Some(active)) => (
-                trf!(
-                    "{count} 台电脑 · 已连接 {}",
-                    "{count} computer(s) · connected to {}",
-                    active.record.label
-                ),
-                rgb(0x22A06B),
-            ),
-            (count, None) => (trf!("{count} 台电脑", "{count} computer(s)"), rgb(0x9A9A9A)),
-        };
-        set_label(cx, &self.label(ids!(summary.text)), &summary);
-        self.view(ids!(summary.dot))
-            .apply_over(cx, live! { draw_bg: { color: (color) } });
-        let empty = state.hosts.is_empty();
-        self.view(ids!(empty)).set_visible(cx, empty);
-        self.view(ids!(section)).set_visible(cx, !empty);
-        set_label(
-            cx,
-            &self.label(ids!(section.text)),
-            tr!("电脑", "Computers"),
-        );
-        set_label(
-            cx,
-            &self.label(ids!(section.count)),
-            &state.hosts.len().to_string(),
-        );
-        set_label(
-            cx,
-            &self.label(ids!(empty_title)),
-            tr!("连接你的第一台电脑", "Connect your first computer"),
-        );
-        set_label(
-            cx,
-            &self.label(ids!(empty_body)),
-            tr!(
-                "Arco 在电脑上运行智能体，手机通过加密中继或你的私有网络查看会话、回复和审批。",
-                "Arco runs the agents on your computer. The phone follows, answers and approves through an encrypted relay or your private network."
-            ),
-        );
-        let steps = [
-            tr!(
-                "在电脑上打开 Arco，进入「设置 → 远程访问」。",
-                "On the computer, open Arco and go to Settings → Remote access."
-            ),
-            tr!(
-                "连接中继后选择「添加设备」，屏幕上会出现二维码。",
-                "Connect the relay and choose Add device. A QR code appears."
-            ),
-            tr!(
-                "点下方「添加电脑」扫码，在两台设备上核对代码后允许。",
-                "Tap Add a computer below, scan, compare the codes on both screens and allow."
-            ),
-        ];
-        for (number, (id, text)) in [ids!(step1), ids!(step2), ids!(step3)]
-            .into_iter()
-            .zip(steps)
-            .enumerate()
-        {
-            let step = self.view(id);
-            set_label(
-                cx,
-                &step.label(ids!(number.text)),
-                &(number + 1).to_string(),
-            );
-            set_label(cx, &step.label(ids!(text)), text);
-        }
-        style::set_button(
-            cx,
-            &self.button(ids!(add)),
-            tr!("添加电脑", "Add a computer"),
-        );
-        self.button(ids!(scan)).set_visible(cx, state.phone);
     }
 }
 

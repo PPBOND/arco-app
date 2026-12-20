@@ -11,7 +11,6 @@ Moly Kit (https://github.com/moly-ai/moly-ai)
   Adapted files, each marked with its own modification notice:
     app/src/kit/theme.rs                from moly-kit/src/widgets/theme_moly_kit_light.rs
     app/src/kit/message_markdown.rs     from moly-kit/src/widgets/message_markdown.rs
-    app/src/kit/message_loading.rs      from moly-kit/src/widgets/message_loading.rs
     app/src/kit/chat_line.rs            from moly-kit/src/widgets/chat_line.rs
     app/src/kit/messages.rs             from moly-kit/src/widgets/messages.rs
     app/src/kit/prompt_input.rs         from moly-kit/src/widgets/prompt_input.rs
@@ -28,9 +27,8 @@ Makepad (https://github.com/makepad/makepad, fork https://github.com/wyeworks/ma
   LXGW WenKai and Font Awesome Free under the SIL Open Font License 1.1 (LICENSES/OFL-1.1.txt),
   and Liberation Mono 1.04 under the GNU General Public License v2 with Red Hat's Liberation
   font exceptions (LICENSES/GPL-2.0.txt).
-  The Android and iOS packages carry subsets of LXGW WenKai and Noto Color Emoji made by
-  fonts.py. The subsets are Modified Versions under the SIL Open Font License 1.1; they keep
-  each font's name, copyright and license records, and neither font has a Reserved Font Name.
+  The Android and iOS packages use Arco Sans SC in place of LXGW WenKai.
+  The Noto Color Emoji subset retains its name, copyright and license records.
 
 Every other package the app links keeps its own license. notices.py writes
 THIRD_PARTY_NOTICES.txt for one build target from `cargo metadata`: each linked package with its
@@ -39,3 +37,8 @@ license it states. The Android and iOS packages carry that file next to this NOT
 repository LICENSE and LICENSES/.
 
 The Arco logo in app/resources/arco.png is Arco's own mark (apps/web/public/favicon.png).
+
+Arco Sans SC Regular and SemiBold
+  Derived from Noto Sans SC 2.04. Copyright 2014-2021 Adobe (http://www.adobe.com/),
+  with Reserved Font Name 'Source'. This distribution includes static subsets at
+  weights 400 and 600 under the SIL Open Font License 1.1 (LICENSES/OFL-1.1.txt).

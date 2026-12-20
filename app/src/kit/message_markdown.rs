@@ -8,7 +8,7 @@
 // spacing, warm inline code and light code blocks with a slim copy bar.
 
 use makepad_widgets::*;
-use pulldown_cmark::{Event as Md, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event as Md, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 live_design! {
     use link::theme::*;
@@ -18,18 +18,18 @@ live_design! {
 
     use makepad_code_editor::code_view::CodeView;
 
-    MD_LINE_SPACING = 1.45
-    MD_FONT_COLOR = #x262626
-    MD_CODE_INK = #A8431C
+    MD_LINE_SPACING = 1.43
+    MD_FONT_COLOR = #x30353D
+    MD_CODE_INK = #31546C
+    pub MessageCodeFont = <ARCO_FONT_CODE> { font_size: 9.0 }
 
     pub MessageMarkdown = {{ParsedMarkdown}} <Markdown> {
         padding: 0,
         margin: 0,
-        paragraph_spacing: 11,
-        pre_code_spacing: 10,
-        // H1 is 1.5 times the text and H2 1.125 times; `##` is the deepest level the agent's
-        // text keeps.
-        heading_base_scale: 1.5
+        paragraph_spacing: 10,
+        pre_code_spacing: 12,
+        heading_base_scale: 1.24
+        inline_code_color: (MD_CODE_INK)
 
         font_color: (MD_FONT_COLOR),
         width: Fill, height: Fit,
@@ -42,11 +42,16 @@ live_design! {
             <RoundedView> {
                 width: Fill,
                 height: Fit,
-                align: { x: 1.0, y: 0.5 }
-                padding: {left: 10, right: 2, top: 2, bottom: 0}
+                align: { y: 0.5 }
+                padding: {left: 11, right: 3, top: 2, bottom: 1}
                 draw_bg: {
-                    color: #EDEDEF
+                    color: #EDF1F6
                     border_radius: 0.0
+                }
+                language = <Label> {
+                    width: Fill
+                    padding: 0
+                    draw_text: { color: #667383, text_style: <ConversationBody> { font_size: 8.25 } }
                 }
                 copy_code_button = <ButtonFlat> {
                     text: ""
@@ -73,11 +78,9 @@ live_design! {
                     pad_left_top: vec2(10.0, 9.0)
                     width: Fill,
                     height: Fit,
-                    draw_bg: { color: #F5F5F7 },
+                    draw_bg: { color: #F5F7FA },
                     draw_text: {
-                        text_style: <ARCO_FONT_CODE> {
-                            font_size: 9,
-                        }
+                        text_style: <MessageCodeFont> {}
                     }
 
                     // A light palette close to GitHub's, readable on the light block.
@@ -106,7 +109,7 @@ live_design! {
         }
         use_code_block_widget: true
 
-        list_item_layout: { padding: {left: 6.0, right: 6, top: 4.0, bottom: 0}, }
+        list_item_layout: { padding: {left: 3.0, right: 0, top: 1.0, bottom: 4.0}, }
         list_item_walk: {margin: 0, height: Fit, width: Fill}
         code_layout: { padding: {top: 10.0, bottom: 10.0}}
         quote_layout: { padding: {left: 12, right: 10, top: 6.0, bottom: 6.0}}
@@ -123,9 +126,7 @@ live_design! {
 
         draw_normal: {
             color: (MD_FONT_COLOR),
-            text_style: {
-                line_spacing: (MD_LINE_SPACING)
-            }
+            text_style: <ConversationBody> {}
         }
         draw_italic: {
             color: (MD_FONT_COLOR),
@@ -135,9 +136,7 @@ live_design! {
         }
         draw_bold: {
             color: (MD_FONT_COLOR),
-            text_style: {
-                line_spacing: (MD_LINE_SPACING)
-            }
+            text_style: <ConversationStrong> {}
         }
         draw_bold_italic: {
             color: (MD_FONT_COLOR),
@@ -148,16 +147,16 @@ live_design! {
         draw_fixed: {
             color: (MD_CODE_INK),
             text_style: <ARCO_FONT_CODE> {
-                font_size: 12.0
+                font_size: 11.25
                 line_spacing: (MD_LINE_SPACING)
             }
         }
         draw_block: {
             line_color: (MD_FONT_COLOR)
             sep_color: (#E6E6E6)
-            quote_bg_color: (#F5F5F7)
-            quote_fg_color: (#D0D0D4)
-            code_color: (#FDEEE8)
+            quote_bg_color: (#F4F7FA)
+            quote_fg_color: (#C2CEDB)
+            code_color: (#EDF3F8)
         }
     }
 
@@ -165,6 +164,7 @@ live_design! {
     pub MutedMarkdown = <MessageMarkdown> {
         font_size: 10.0,
         font_color: #x6E6E6E,
+        inline_code_color: #71533C
         paragraph_spacing: 8,
         draw_normal: { color: #x6E6E6E }
         draw_italic: { color: #x6E6E6E }
@@ -184,18 +184,84 @@ pub struct ParsedMarkdown {
     source: String,
     #[rust]
     events: Vec<Md<'static>>,
+    #[rust]
+    markers: Vec<String>,
     #[live]
     paragraph_spacing: f64,
     #[live]
     pre_code_spacing: f64,
     #[live]
     heading_base_scale: f64,
+    #[live]
+    inline_code_color: Vec4f,
 }
 
-fn parse(text: &str) -> Vec<Md<'static>> {
+fn markdown_events(text: &str) -> Parser<'_> {
     Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_MATH)
-        .map(Md::into_static)
-        .collect()
+}
+
+/// The code editor receives only block text. Ignore prose, fence labels and inline code.
+pub(super) fn visit_code_text(text: &str, mut visit: impl FnMut(&str)) {
+    // Pulldown-cmark needs a fence or four columns of indentation to open a
+    // code block, including inside lists and quotes. Tabs can supply that indent.
+    if !text.contains("```")
+        && !text.contains("~~~")
+        && !text.contains("    ")
+        && !text.contains('\t')
+    {
+        return;
+    }
+    let mut in_block = false;
+    for event in markdown_events(text) {
+        match event {
+            Md::Start(Tag::CodeBlock(_)) => in_block = true,
+            Md::End(TagEnd::CodeBlock) => in_block = false,
+            Md::Text(text) if in_block => visit(&text),
+            _ => {}
+        }
+    }
+}
+
+// Prepare marker strings and code once per source change. CodeView retains its
+// own document, so every subsequent frame can borrow the same contiguous string.
+fn parse(text: &str, markers: &mut Vec<String>) -> Vec<Md<'static>> {
+    markers.clear();
+    let mut lists = Vec::new();
+    let mut parsed = Vec::new();
+    let mut input = markdown_events(text);
+    while let Some(event) = input.next() {
+        match &event {
+            Md::Start(Tag::List(start)) => lists.push(*start),
+            Md::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Md::Start(Tag::Item) => {
+                if let Some(Some(n)) = lists.last_mut() {
+                    markers.push(format!("{n}. "));
+                    *n += 1;
+                } else {
+                    // Empty is allocation-free and identifies an unordered item.
+                    markers.push(String::new());
+                }
+            }
+            Md::Start(Tag::CodeBlock(_)) => {
+                let mut code = String::new();
+                for part in input.by_ref() {
+                    match part {
+                        Md::Text(s) => code.push_str(&s),
+                        Md::End(TagEnd::CodeBlock) => break,
+                        _ => {}
+                    }
+                }
+                parsed.push(event.into_static());
+                parsed.push(Md::Text(code.into()));
+                continue;
+            }
+            _ => {}
+        }
+        parsed.push(event.into_static());
+    }
+    parsed
 }
 
 impl Widget for ParsedMarkdown {
@@ -212,7 +278,7 @@ impl Widget for ParsedMarkdown {
             // A replacement can change a link into code at the same child ID.
             self.flow.clear_items();
             text.clone_into(&mut self.source);
-            self.events = parse(text);
+            self.events = parse(text, &mut self.markers);
             self.redraw(cx);
         }
     }
@@ -221,12 +287,16 @@ impl Widget for ParsedMarkdown {
         let flow = &mut self.flow;
         flow.begin(cx, walk);
         let mut first = true;
-        let mut lists = Vec::new();
+        let mut markers = self.markers.iter();
+        let mut marker_advance = None;
+        let mut at_item_start = false;
         let mut events = self.events.iter();
         while let Some(event) = events.next() {
             let spacing = match event {
+                Md::Start(Tag::Paragraph) if at_item_start => None,
                 Md::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::BlockQuote(_))
-                | Md::DisplayMath(_) | Md::Rule => Some(self.paragraph_spacing),
+                | Md::DisplayMath(_)
+                | Md::Rule => Some(self.paragraph_spacing),
                 Md::Start(Tag::CodeBlock(_)) => Some(self.pre_code_spacing),
                 Md::Start(Tag::Item) => Some(0.0),
                 _ => None,
@@ -237,9 +307,16 @@ impl Widget for ParsedMarkdown {
                 }
                 first = false;
             }
+            if !matches!(event, Md::Start(Tag::List(_))) {
+                at_item_start = matches!(event, Md::Start(Tag::Item));
+            }
             match event {
                 Md::Start(Tag::Heading { level, .. }) => {
-                    let scale = if *level == HeadingLevel::H1 { 1.0 } else { 0.75 };
+                    let scale = if *level == HeadingLevel::H1 {
+                        1.0
+                    } else {
+                        0.91
+                    };
                     flow.push_size_abs_scale(self.heading_base_scale * scale);
                     flow.bold.push();
                 }
@@ -254,28 +331,74 @@ impl Widget for ParsedMarkdown {
                 Md::End(TagEnd::Emphasis) => flow.italic.pop(),
                 Md::Start(Tag::BlockQuote(_)) => flow.begin_quote(cx),
                 Md::End(TagEnd::BlockQuote(_)) => flow.end_quote(cx),
-                Md::Start(Tag::List(start)) => lists.push(*start),
-                Md::End(TagEnd::List(_)) => { lists.pop(); }
+                Md::Start(Tag::List(_)) | Md::End(TagEnd::List(_)) => {}
                 Md::Start(Tag::Item) => {
-                    if let Some(Some(n)) = lists.last_mut() {
-                        flow.begin_list_item(cx, &format!("{n}."), 2.5);
-                        *n += 1;
-                    } else {
-                        flow.begin_list_item(cx, "•", 2.5);
+                    let mut label = markers
+                        .next()
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("• ");
+                    let mut remaining = None;
+                    if label == "• "
+                        && let Some(Md::Text(body)) = events.clone().next()
+                    {
+                        if let Some(tail) = body.strip_prefix("✓ ") {
+                            label = "✓ ";
+                            remaining = Some(tail);
+                            flow.font_colors.push(vec4(0.08, 0.52, 0.37, 1.0));
+                        } else if let Some(tail) = body.strip_prefix("× ") {
+                            label = "× ";
+                            remaining = Some(tail);
+                            flow.font_colors.push(vec4(0.78, 0.24, 0.22, 1.0));
+                        }
+                    }
+                    let size = flow.font_sizes.last().copied().unwrap_or(flow.font_size);
+                    let advance = match marker_advance {
+                        Some((previous, points, advance)) if previous == label && points == size => {
+                            advance
+                        }
+                        _ => {
+                            flow.draw_normal.text_style.font_size = size;
+                            let advance = flow
+                                .draw_normal
+                                .layout(cx, 0.0, 0.0, None, false, Align::default(), label)
+                                .size_in_lpxs
+                                .width;
+                            marker_advance = Some((label, size, advance));
+                            advance
+                        }
+                    };
+                    let gutter = advance.max(20.0);
+                    if remaining.is_none() {
+                        flow.font_colors.push(vec4(0.41, 0.46, 0.53, 1.0));
+                    }
+                    flow.begin_list_item(cx, label.trim_end(), f64::from(gutter / size.max(1.0)));
+                    cx.turtle_mut().move_right_down(dvec2(f64::from(gutter - advance), 0.0));
+                    if remaining.is_none() {
+                        flow.font_colors.pop();
+                    }
+                    if let Some(tail) = remaining {
+                        flow.font_colors.pop();
+                        events.next();
+                        if !tail.is_empty() {
+                            flow.draw_text(cx, tail);
+                        }
                     }
                 }
                 Md::End(TagEnd::Item) => flow.end_list_item(cx),
-                Md::Start(Tag::CodeBlock(_)) => {
-                    let mut code = String::new();
-                    for part in events.by_ref() {
-                        match part {
-                            Md::Text(s) => code.push_str(s),
-                            Md::End(TagEnd::CodeBlock) => break,
-                            _ => {}
-                        }
-                    }
+                Md::Start(Tag::CodeBlock(kind)) => {
+                    let Some(Md::Text(code)) = events.next() else {
+                        continue;
+                    };
                     let block = flow.item_counted(cx, live_id!(code_block));
-                    block.widget(ids!(code_view)).set_text(cx, &code);
+                    let language = match kind {
+                        CodeBlockKind::Fenced(info) => info.split_ascii_whitespace().next(),
+                        CodeBlockKind::Indented => None,
+                    }
+                    .filter(|name| name.len() <= 24)
+                    .unwrap_or_else(|| arco_mobile_core::tr!("代码", "Code"));
+                    crate::style::set_label(cx, &block.label(ids!(language)), language);
+                    block.widget(ids!(code_view)).set_text(cx, code);
                     block.draw_all_unscoped(cx);
                 }
                 Md::Start(Tag::Link { dest_url, .. }) => {
@@ -287,7 +410,9 @@ impl Widget for ParsedMarkdown {
                     flow.push_size_rel_scale(0.85);
                     flow.fixed.push();
                     flow.inline_code.push();
+                    flow.font_colors.push(self.inline_code_color);
                     flow.draw_text(cx, s);
+                    flow.font_colors.pop();
                     flow.inline_code.pop();
                     flow.fixed.pop();
                     flow.font_sizes.pop();
@@ -317,8 +442,28 @@ impl Widget for ParsedMarkdown {
 #[cfg(test)]
 #[test]
 fn parsed_events_outlive_the_source_and_keep_code_and_links() {
-    let events = parse(&format!("**{}** [link](https://example.org)\n\n```\nx\n```", "a"));
+    let events = parse(
+        &format!("**{}** [link](https://example.org)\n\n```\nx\n```", "a"),
+        &mut Vec::new(),
+    );
     assert!(events.contains(&Md::Start(Tag::Strong)));
-    assert!(events.iter().any(|e| matches!(e, Md::Start(Tag::Link { .. }))));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Md::Start(Tag::Link { .. })))
+    );
     assert!(events.contains(&Md::Text("x\n".into())));
+}
+
+#[test]
+fn nested_markers_and_code_are_prepared_only_on_source_change() {
+    let mut markers = vec!["stale".into()];
+    let events = parse(
+        "3. one\n   - child\n4. two\n\n```rust\nlet n = 1;\n// 中文\n```",
+        &mut markers,
+    );
+    assert_eq!(markers, ["3. ", "", "4. "]);
+    assert!(events.contains(&Md::Text("let n = 1;\n// 中文\n".into())));
+    let _ = parse("plain", &mut markers);
+    assert!(markers.is_empty());
 }

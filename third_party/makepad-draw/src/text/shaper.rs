@@ -49,8 +49,14 @@ impl Shaper {
         result
     }
 
+    #[cfg(test)]
+    pub(super) fn cached_shape_count(&self) -> usize {
+        self.cached_results.len()
+    }
+
     fn shape(&mut self, params: ShapeParams) -> ShapedText {
         let mut glyphs = Vec::new();
+        let mut last_unstable_prefix_break = 0;
         if params.fonts.is_empty() {
             println!("WARNING: encountered empty font family");
         } else {
@@ -60,12 +66,14 @@ impl Shaper {
                 0,
                 params.text.len(),
                 &mut glyphs,
+                &mut last_unstable_prefix_break,
             );
         }
         ShapedText {
             text: params.text,
             width_in_ems: glyphs.iter().map(|glyph| glyph.advance_in_ems).sum(),
             glyphs,
+            last_unstable_prefix_break,
         }
     }
 
@@ -76,10 +84,18 @@ impl Shaper {
         start: usize,
         end: usize,
         out_glyphs: &mut Vec<ShapedGlyph>,
+        last_unstable_prefix_break: &mut usize,
     ) {
         let (font, fonts) = fonts.split_first().unwrap();
         let mut glyphs = self.reusable_glyphs.pop().unwrap_or(Vec::new());
-        self.shape_step(text, font, start, end, &mut glyphs);
+        self.shape_step(
+            text,
+            font,
+            start,
+            end,
+            &mut glyphs,
+            last_unstable_prefix_break,
+        );
         let mut glyph_groups = glyphs
             .group_by(|glyph_0, glyph_1| glyph_0.cluster == glyph_1.cluster)
             .peekable();
@@ -94,7 +110,14 @@ impl Shaper {
                 let missing_end = glyph_groups
                     .peek()
                     .map_or(end, |next_glyph_group| next_glyph_group[0].cluster);
-                self.shape_recursive(text, fonts, missing_start, missing_end, out_glyphs);
+                self.shape_recursive(
+                    text,
+                    fonts,
+                    missing_start,
+                    missing_end,
+                    out_glyphs,
+                    last_unstable_prefix_break,
+                );
             } else {
                 out_glyphs.extend(glyph_group.iter().cloned());
             }
@@ -111,6 +134,7 @@ impl Shaper {
         start: usize,
         end: usize,
         out_glyphs: &mut Vec<ShapedGlyph>,
+        last_unstable_prefix_break: &mut usize,
     ) {
         let mut unicode_buffer = mem::take(&mut self.reusable_unicode_buffer);
         for (index, grapheme) in text[start..end].grapheme_indices(true) {
@@ -120,6 +144,15 @@ impl Shaper {
             }
         }
         let mut glyph_buffer = rustybuzz::shape(font.rustybuzz_face(), &[], unicode_buffer);
+        if end.saturating_sub(1) > *last_unstable_prefix_break {
+            *last_unstable_prefix_break = (*last_unstable_prefix_break).max(last_unstable_break(
+                text,
+                start,
+                end,
+                font,
+                glyph_buffer.glyph_infos(),
+            ));
+        }
         let out_glyph_start = out_glyphs.len();
         out_glyphs.extend(
             glyph_buffer
@@ -173,6 +206,67 @@ impl Shaper {
     }
 }
 
+/// Conservatively identify where shaping a shorter prefix can change its glyphs.
+/// Each fallback pass contributes its own unsafe breaks and guesses its script independently.
+fn last_unstable_break(
+    text: &str,
+    start: usize,
+    end: usize,
+    font: &Font,
+    glyphs: &[rustybuzz::GlyphInfo],
+) -> usize {
+    let span = &text[start..end];
+    let last_possible_break = span
+        .char_indices()
+        .next_back()
+        .map_or(start, |(offset, _)| start + offset);
+    if last_possible_break == start {
+        return 0;
+    }
+    if !font.supports_prefix_reuse() {
+        return last_possible_break;
+    }
+
+    let mut last_unstable = 0;
+    let mut has_script = false;
+    let mut glyphs = glyphs.iter();
+    for (offset, ch) in span.char_indices() {
+        let cluster = start + offset;
+        let strong = match ch {
+            'A'..='Z' | 'a'..='z' => true,
+            ch if is_basic_han(ch) => true,
+            ' '..='~' | '，' | '。' | '、' | '！' | '？' | '：' | '；' | '（' | '）' => {
+                false
+            }
+            _ => return last_possible_break,
+        };
+        if strong && !has_script {
+            has_script = true;
+            if offset != 0 {
+                last_unstable = cluster;
+            }
+        }
+        let Some(glyph) = glyphs.next() else {
+            return last_possible_break;
+        };
+        if glyph.cluster as usize != cluster {
+            return last_possible_break;
+        }
+        if offset != 0 && glyph.unsafe_to_break() {
+            last_unstable = cluster;
+        }
+    }
+    if glyphs.next().is_some() {
+        return last_possible_break;
+    }
+
+    last_unstable
+}
+
+pub(super) fn is_basic_han(ch: char) -> bool {
+    matches!(ch, '\u{4e00}'..='\u{9fa5}')
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub cache_size: usize,
@@ -189,6 +283,7 @@ pub struct ShapedText {
     pub text: Substr,
     pub width_in_ems: f32,
     pub glyphs: Vec<ShapedGlyph>,
+    pub(super) last_unstable_prefix_break: usize,
 }
 
 #[derive(Clone, Debug)]

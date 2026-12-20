@@ -73,6 +73,11 @@ impl<T> FontAtlas<T> {
         self.image.subimage(dirty_rect)
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn contains_glyph_image(&self, key: &GlyphImageKey) -> bool {
+        self.cached_glyph_image_rects.contains_key(key)
+    }
+
     pub fn get_or_allocate_glyph_image(&mut self, key: GlyphImageKey) -> Option<GlyphImage<'_, T>> {
         if let Some(rect) = self.cached_glyph_image_rects.get(&key) {
             return Some(GlyphImage::Cached(*rect));
@@ -96,7 +101,13 @@ impl<T> FontAtlas<T> {
         self.current_point.x += size.width;
         self.current_row_height = self.current_row_height.max(size.height);
         let rect = Rect::new(origin, size);
-        self.dirty_rect = self.dirty_rect.union(rect);
+        // The empty sentinel has its origin at (0, 0). Including that point
+        // would upload everything above a new glyph on every scroll frame.
+        self.dirty_rect = if self.dirty_rect.size == Size::new(0, 0) {
+            rect
+        } else {
+            self.dirty_rect.union(rect)
+        };
         Some(rect)
     }
 
@@ -159,4 +170,21 @@ pub struct GlyphImageKey {
 pub enum GlyphImage<'a, T> {
     Cached(Rect<usize>),
     Allocated(SubimageMut<'a, T>),
+}
+
+#[cfg(test)]
+mod atlas_update_tests {
+    use super::*;
+    #[test]
+    fn subsequent_uploads_only_include_new_rows() {
+        let mut atlas=GrayscaleAtlas::new(Size::new(128,128));
+        atlas.allocate_glyph_image(Size::new(128,60)).unwrap();
+        atlas.take_dirty_image();
+        atlas.allocate_glyph_image(Size::new(30,12)).unwrap();
+        atlas.allocate_glyph_image(Size::new(24,20)).unwrap();
+        let dirty=atlas.take_dirty_image().bounds();
+        assert_eq!(dirty.origin,Point::new(0,60));
+        assert_eq!(dirty.size,Size::new(54,20));
+        assert_eq!(atlas.dirty_rect(),Rect::ZERO);
+    }
 }

@@ -53,6 +53,12 @@ pub enum WorkAction {
     OpenFiles(String),
     /// The archived conversations, of one project or of all.
     OpenArchived(Option<String>),
+    OpenWorkflows(String),
+    RefreshWorkflows,
+    MoreWorkflows,
+    ShowWorkflow(Option<String>),
+    OpenWorkflowThread(String),
+    WorkflowsTimedOut(u64),
     MoreArchived,
     OpenSettings,
     SetLanguage(Language),
@@ -110,6 +116,10 @@ pub enum GitTab {
 pub enum Menu {
     Thread(String),
     Project(String),
+    Workflows {
+        project: String,
+        run: Option<String>,
+    },
 }
 
 /// What the rename field renames.
@@ -191,6 +201,11 @@ pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path
         WorkAction::ThreadMenu(thread_id) => state.work.menu = Some(Menu::Thread(thread_id)),
         WorkAction::ProjectMenu(path) => state.work.menu = Some(Menu::Project(path)),
         WorkAction::CloseOverlay => {
+            if matches!(state.work.menu, Some(Menu::Workflows { .. }))
+                && let Some(session) = state.session_mut()
+            {
+                session.close_workflows();
+            }
             state.work.menu = None;
             state.work.prompt = None;
         }
@@ -289,6 +304,45 @@ pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path
                 session.show_archived(project);
             }
             state.show(Screen::Archived);
+        }
+        WorkAction::OpenWorkflows(project) => {
+            if let Some(session) = state.session_mut() {
+                session.show_workflows(&project);
+                state.work.menu = Some(Menu::Workflows { project, run: None });
+            }
+        }
+        WorkAction::RefreshWorkflows => {
+            if matches!(state.work.menu, Some(Menu::Workflows { run: None, .. }))
+                && let Some(session) = state.session_mut()
+            {
+                session.refresh_workflows();
+            }
+        }
+        WorkAction::MoreWorkflows => {
+            if matches!(state.work.menu, Some(Menu::Workflows { run: None, .. }))
+                && let Some(session) = state.session_mut()
+            {
+                session.more_workflows();
+            }
+        }
+        WorkAction::ShowWorkflow(run) => {
+            let listed = run.as_ref().is_none_or(|run| {
+                state.session().is_some_and(|session| {
+                    let view = &session.workbench.workflows;
+                    view.request.is_none() && view.runs.iter().any(|entry| entry.id == *run)
+                })
+            });
+            if listed && let Some(Menu::Workflows { run: visible, .. }) = &mut state.work.menu {
+                *visible = run;
+            }
+        }
+        WorkAction::OpenWorkflowThread(thread_id) => open_workflow_thread(state, &thread_id),
+        WorkAction::WorkflowsTimedOut(id) => {
+            if matches!(state.work.menu, Some(Menu::Workflows { .. }))
+                && let Some(session) = state.session_mut()
+            {
+                session.workflows_timed_out(id);
+            }
         }
         WorkAction::MoreArchived => {
             if let Some(session) = state.session_mut() {
@@ -507,6 +561,28 @@ pub fn titles(state: &AppState, screen: Screen) -> (String, String) {
     }
 }
 
+fn open_workflow_thread(state: &mut AppState, thread_id: &str) {
+    let Some(Menu::Workflows { project, run: Some(run) }) = state.work.menu.as_ref() else {
+        return;
+    };
+    let allowed = state.session().is_some_and(|session| {
+        let view = &session.workbench.workflows;
+        view.project.as_ref() == Some(project)
+            && view.runs.iter().any(|entry| {
+                entry.id == *run
+                    && entry.steps.iter().any(|step| step.thread_id.as_deref() == Some(thread_id))
+            })
+    });
+    if allowed && let Some(session) = state.session_mut() {
+        session.close_workflows();
+        session.open_thread(thread_id);
+        state.work.menu = None;
+        state.picker = None;
+        state.expanded = Default::default();
+        state.show(Screen::Chat);
+    }
+}
+
 fn project_name(state: &AppState, path: &str) -> String {
     state
         .session()
@@ -672,6 +748,104 @@ mod tests {
             active: Some(Active { record, session }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn workflow_progress_opens_only_a_thread_linked_to_the_selected_run() {
+        use arco_mobile_core::{
+            rpc::{ReplyKind, decode},
+            workbench::WorkKind,
+        };
+        let mut state = connected();
+        state.reset_to(Screen::Projects);
+        let session = state.session_mut().unwrap();
+        session.projects.push(serde_json::from_value(serde_json::json!({
+            "path": "/mine", "name": "Mine", "exists": true, "pinned": false,
+            "hidden": false, "threadCount": 0
+        })).unwrap());
+        dispatch(&mut state, WorkAction::ProjectMenu("/mine".into()), None);
+        assert!(state.session_mut().unwrap().take_outbox().is_empty());
+
+        dispatch(&mut state, WorkAction::OpenWorkflows("/mine".into()), None);
+        let session = state.session_mut().unwrap();
+        let request = session.take_outbox().pop().unwrap();
+        let raw = serde_json::value::to_raw_value(&serde_json::json!({
+            "runs": [{
+                "id": "run", "cwd": "/mine", "status": "running",
+                "template": {"name": "Test", "steps": [{"id": "step", "title": "Run checks"}]},
+                "steps": [{"stepId": "step", "status": "running", "threadId": "linked"}]
+            }]
+        })).unwrap();
+        session.on_net(NetEvent::Reply {
+            id: request.id,
+            result: decode(ReplyKind::Work(WorkKind::Workflows), Some(&raw)),
+        });
+        dispatch(&mut state, WorkAction::RefreshWorkflows, None);
+        let session = state.session_mut().unwrap();
+        let refresh = session.take_outbox().pop().unwrap();
+        dispatch(&mut state, WorkAction::ShowWorkflow(Some("run".into())), None);
+        assert!(matches!(state.work.menu, Some(Menu::Workflows { run: None, .. })));
+        let empty = serde_json::value::to_raw_value(&serde_json::json!({"runs": []})).unwrap();
+        let session = state.session_mut().unwrap();
+        session.on_net(NetEvent::Reply {
+            id: refresh.id,
+            result: decode(ReplyKind::Work(WorkKind::Workflows), Some(&empty)),
+        });
+        dispatch(&mut state, WorkAction::RefreshWorkflows, None);
+        let session = state.session_mut().unwrap();
+        let refresh = session.take_outbox().pop().unwrap();
+        session.on_net(NetEvent::Reply {
+            id: refresh.id,
+            result: decode(ReplyKind::Work(WorkKind::Workflows), Some(&raw)),
+        });
+        dispatch(&mut state, WorkAction::ShowWorkflow(Some("run".into())), None);
+        dispatch(&mut state, WorkAction::OpenWorkflowThread("other".into()), None);
+        assert_eq!(state.screen, Screen::Projects);
+        assert!(state.session_mut().unwrap().take_outbox().is_empty());
+
+        dispatch(&mut state, WorkAction::OpenWorkflowThread("linked".into()), None);
+        assert_eq!(state.screen, Screen::Chat);
+        assert!(state.work.menu.is_none());
+        let session = state.session_mut().unwrap();
+        assert!(session.workbench.workflows.project.is_none());
+        let requests: Vec<Value> = session.take_outbox().iter()
+            .map(|request| serde_json::from_str(&request.text).unwrap())
+            .collect();
+        assert!(requests.iter().any(|request| {
+            request["method"] == "threads.open" && request["params"]["threadId"] == "linked"
+        }));
+    }
+
+    /// A computer's tabs sit at its root, one in place of another; a screen opened from a tab
+    /// is not one, and only a connected computer has tabs.
+    #[test]
+    fn tabs_replace_each_other_at_the_root_of_a_computer() {
+        use crate::state::Tab;
+        let mut state = connected();
+        state.reset_to(Screen::Hosts);
+        state.show(Tab::Sessions.screen());
+        assert_eq!(state.tab(), Some(Tab::Sessions));
+        assert_eq!(state.screen, Screen::Overview);
+        assert!(state.go_back());
+        assert_eq!(state.screen, Screen::Hosts);
+        assert_eq!(state.tab(), None);
+        state.show(Tab::Sessions.screen());
+        assert_eq!(state.tab(), Some(Tab::Sessions));
+        assert!(state.switch_tab(Tab::Projects));
+        assert_eq!((state.screen, state.back.len()), (Screen::Projects, 1));
+        assert!(state.switch_tab(Tab::Usage));
+        assert_eq!(state.tab(), Some(Tab::Usage));
+        // Usage opened from the settings is a page, not the tab.
+        state.switch_tab(Tab::Sessions);
+        state.show(Screen::Settings);
+        state.show(Screen::Usage);
+        assert_eq!(state.tab(), None);
+        assert!(!state.switch_tab(Tab::Archived));
+        // Without a computer there are no tabs.
+        state.active = None;
+        state.reset_to(Screen::Hosts);
+        state.show(Tab::Sessions.screen());
+        assert_eq!(state.tab(), None);
     }
 
     /// The non-empty queries of the searches sent since the last look.

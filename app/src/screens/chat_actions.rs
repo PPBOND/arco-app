@@ -88,7 +88,7 @@ live_design! {
                 flow: Right, spacing: 6
                 align: {y: 0.5}
                 <Icon> {
-                    icon_walk: { width: 14, height: 14 }
+                    icon_walk: { width: 12, height: 12, margin: {right: 2} }
                     draw_icon: { svg_file: dep("crate://self/resources/icons/search.svg"), color: (ARCO_FAINT) }
                 }
                 query = <BareInput> {}

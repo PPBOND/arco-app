@@ -561,9 +561,8 @@ impl PreviewScreen {
                     self.pictures.clear();
                     self.picture_key = Some(key.clone());
                 }
-                self.pictures.get(key, crate::images::FULL_SIDE, || {
-                    Some(image.data.to_owned())
-                })
+                self.pictures
+                    .get(key, crate::images::FULL_SIDE, || Some(image.data))
             }
             _ => None,
         };

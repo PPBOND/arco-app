@@ -166,8 +166,12 @@ def main():
               "LICENSES/OFL-1.1.txt and the GNU General Public License v2 in LICENSES/GPL-2.0.txt.",
               ""]
     for package, path in fonts:
+        if path.name.startswith("LXGWWenKai"):
+            weight = "SemiBold" if "Bold" in path.name else "Regular"
+            path = WORKSPACE / "fonts" / f"ArcoSansSC-{weight}.ttf"
         names = font_names(path)
-        lines += [f"{path.name} (from {package['name']} {package['version']})",
+        source = "Noto Sans SC 2.04" if path.name.startswith("ArcoSansSC") else f"{package['name']} {package['version']}"
+        lines += [f"{path.name} (from {source})",
                   f"  Version: {names.get(5, 'not stated in the font')}",
                   f"  Copyright: {names.get(0, 'not stated in the font')}",
                   f"  License: {names.get(13, 'not stated in the font')}"]

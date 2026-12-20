@@ -300,7 +300,7 @@ impl DrawText {
         }
         else{0.0};
                 
-        for SelectionRect { rect_in_lpxs, ascender_in_lpxs, } in text.selection_rects(Selection {
+        text.for_each_selection_rect(Selection {
             anchor: Cursor {
                 index: 0,
                 prefer_next_row: false,
@@ -309,7 +309,11 @@ impl DrawText {
                 index: text.text.len(),
                 prefer_next_row: false,
             },
-        }) {
+        }, |SelectionRect { rect_in_lpxs, ascender_in_lpxs }| {
+            // A word moved to the next line leaves an empty selection on the previous one.
+            if rect_in_lpxs.size.width <= 0.0 {
+                return;
+            }
             let rect_in_lpxs = Rect::new(
                 origin_in_lpxs + Size::from(rect_in_lpxs.origin) * self.font_scale,
                 rect_in_lpxs.size * self.font_scale,
@@ -324,7 +328,7 @@ impl DrawText {
                 ),
                 ascender_in_lpxs,
             )
-        }
+        });
     }
 
     pub fn layout(
@@ -604,7 +608,7 @@ impl LiveHook for FontFamily {
                         fonts.define_font(
                             font_id,
                             FontDefinition {
-                                data,
+                                data: desktop_ui_font(&font.paths[0], data),
                                 index: 0,
                                 ascender_fudge_in_ems: font.ascender_fudge,
                                 descender_fudge_in_ems: font.descender_fudge,
@@ -620,4 +624,20 @@ impl LiveHook for FontFamily {
 
         Some(nodes.skip_node(index))
     }
+}
+
+// Phone bundles replace the two Chinese font slots in fonts.py. Desktop
+// builds read the full Makepad resources, so use the same faces here too.
+fn desktop_ui_font(path: &str, original: Rc<Vec<u8>>) -> Rc<Vec<u8>> {
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    {
+        if path.ends_with("/LXGWWenKaiRegular.ttf") {
+            return Rc::new(include_bytes!("../../../../fonts/ArcoSansSC-Regular.ttf").to_vec());
+        }
+        if path.ends_with("/LXGWWenKaiBold.ttf") {
+            return Rc::new(include_bytes!("../../../../fonts/ArcoSansSC-SemiBold.ttf").to_vec());
+        }
+    }
+    let _ = path;
+    original
 }

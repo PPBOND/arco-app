@@ -251,6 +251,49 @@ fn ready_reports_presence_and_loads_lists() {
 }
 
 #[test]
+fn chat_pictures_are_bounded_and_do_not_replace_a_file_preview() {
+    let mut session = viewing("fake:a", Vec::new(), 1);
+    let paths = vec![
+        "build/share/chart.webp".into(),
+        "b.jpg".into(),
+        "c.png".into(),
+    ];
+    session.load_chat_pictures("fake:a", "/wrong", &paths);
+    session.load_chat_pictures("fake:a", "/work", &["../outside.png".into()]);
+    assert!(sent(&mut session).is_empty());
+    session.load_chat_pictures("fake:a", "/work", &paths);
+    let requests = sent(&mut session);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].1, "workspace.readFile");
+    assert_eq!(requests[0].2["path"], paths[0]);
+    assert!(!session.wants_chat_pictures(&paths));
+    let file = WorkspaceFileResult {
+        path: paths[0].clone(),
+        resolved_path: paths[0].clone(),
+        size_bytes: 3,
+        review: None,
+        content: arco_proto::rpc::FilePreviewContent::Image {
+            mime_type: "image/webp".into(),
+            base64: "AAAA".into(),
+        },
+    };
+    reply(
+        &mut session,
+        requests[0].0,
+        Ok(Reply::File(Box::new(file.clone()))),
+    );
+    assert!(
+        matches!(session.thread.as_ref().unwrap().picture(&paths[0]), Some(ChatPicture::Ready { data, .. }) if &**data == "AAAA")
+    );
+    assert!(session.files.preview.is_none());
+    session.load_chat_pictures("fake:a", "/work", &paths);
+    assert_eq!(sent(&mut session).len(), 1);
+    session.open_thread("fake:b");
+    reply(&mut session, requests[1].0, Ok(Reply::File(Box::new(file))));
+    assert!(session.thread.as_ref().unwrap().pictures.is_empty());
+}
+
+#[test]
 fn actions_need_a_connection() {
     let mut session = Session::new("device-1");
     session.open_thread("fake:a");
@@ -940,6 +983,43 @@ fn stop_is_sent_once_at_a_time() {
 }
 
 #[test]
+fn a_late_stop_reply_does_not_release_the_next_turns_stop() {
+    let mut session = viewing("fake:a", Vec::new(), 1);
+    let status = |session: &mut Session, seq, status| {
+        event(
+            session,
+            "fake:a",
+            seq,
+            ThreadEvent::Summary {
+                thread: summary("fake:a", "/work", status),
+            },
+        );
+    };
+    status(&mut session, 2, ThreadStatus::Running);
+    session.interrupt().unwrap();
+    status(&mut session, 3, ThreadStatus::Idle);
+    assert!(!session.thread.as_ref().unwrap().interrupting());
+    assert!(
+        sent(&mut session)
+            .iter()
+            .all(|(_, method, _)| *method != "threads.interrupt")
+    );
+
+    status(&mut session, 4, ThreadStatus::Running);
+    session.interrupt().unwrap();
+    let (previous, _) = find(&sent(&mut session), "threads.interrupt");
+    status(&mut session, 5, ThreadStatus::Idle);
+    status(&mut session, 6, ThreadStatus::Running);
+    session.interrupt().unwrap();
+    let (current, _) = find(&sent(&mut session), "threads.interrupt");
+    reply(&mut session, previous, Err(rpc_error(ErrorCode::Busy)));
+    assert_eq!(session.interrupt(), Err(Refusal::Busy));
+    assert!(session.take_notices().is_empty());
+    reply(&mut session, current, Ok(Reply::Empty));
+    assert!(!session.thread.as_ref().unwrap().interrupting());
+}
+
+#[test]
 fn file_blocks_follow_the_mention_text() {
     let mut session = viewing("fake:a", Vec::new(), 1);
     session.attach_file("fake:a", "README.md");
@@ -1545,6 +1625,78 @@ fn a_submit_whose_receipt_cannot_be_saved_is_taken_back() {
 }
 
 #[test]
+fn a_delta_batch_skips_the_snapshot_prefix_and_reopens_on_a_gap() {
+    let mut session = viewing("fake:a", vec![message("m", 1, "Hi中")], 5);
+    let delta = |seq, text: &str| {
+        NetEvent::Event(Box::new(ServerEvent::Thread {
+            thread_id: "fake:a".into(),
+            seq,
+            event: ThreadEvent::TextDelta {
+                item_id: "m".into(),
+                delta: text.into(),
+            },
+        }))
+    };
+    let controls = session.controls_revision();
+    let revision = session.revision();
+    session.on_net_batch(vec![
+        delta(4, "Hi"),
+        delta(5, "中"),
+        delta(6, ""),
+        delta(7, "🙂"),
+    ]);
+    let timeline = session.thread.as_ref().unwrap().timeline.as_ref().unwrap();
+    assert_eq!(timeline.seq(), 7);
+    assert!(
+        matches!(&timeline.items()[0].kind, ItemKind::AgentMessage { text, .. } if text == "Hi中🙂")
+    );
+    assert_eq!(session.controls_revision(), controls);
+    assert_eq!(session.revision(), revision + 1);
+
+    session.on_net_batch(vec![delta(9, "gap"), delta(10, "!")]);
+    let thread = session.thread.as_ref().unwrap();
+    assert_eq!(thread.timeline.as_ref().unwrap().seq(), 7);
+    assert!(thread.is_syncing());
+    let (lost_open, _) = find(&sent(&mut session), "threads.open");
+    session.on_net_batch(vec![
+        NetEvent::Offline {
+            reason: "disconnected".into(),
+            retry_in: std::time::Duration::ZERO,
+        },
+        NetEvent::Ready {
+            info: info(),
+            device_id: None,
+        },
+    ]);
+    let (open, _) = find(&sent(&mut session), "threads.open");
+    assert_ne!(open, lost_open);
+    session.on_net_batch(vec![
+        NetEvent::Reply {
+            id: open,
+            result: Ok(Reply::ThreadOpen(Box::new(snapshot(
+                "fake:a",
+                vec![message("m", 1, "Host")],
+                10,
+                false,
+            )))),
+        },
+        delta(10, "stale"),
+        delta(11, " text"),
+        NetEvent::SkippedThreadEvent {
+            thread_id: "fake:a".into(),
+            seq: 12,
+        },
+        delta(13, "!"),
+    ]);
+    let timeline = session.thread.as_ref().unwrap().timeline.as_ref().unwrap();
+    assert_eq!(timeline.seq(), 13);
+    assert!(
+        matches!(&timeline.items()[0].kind, ItemKind::AgentMessage { text, .. } if text == "Host text!")
+    );
+    assert!(sent(&mut session).is_empty());
+}
+
+#[test]
 fn a_backlog_past_the_limit_reloads_the_thread_and_keeps_replies() {
     let mut session = viewing("fake:a", vec![message("m", 1, "Hi")], 5);
     session
@@ -1587,18 +1739,27 @@ fn a_backlog_past_the_limit_reloads_the_thread_and_keeps_replies() {
         other => panic!("unexpected {other:?}"),
     };
     assert_eq!(text(&session), "Hixx");
-    let mut events: Vec<NetEvent> = (8..9 + BACKLOG_LIMIT as u64).map(delta).collect();
-    events.insert(
-        10,
-        NetEvent::Reply {
-            id: stop,
-            result: Ok(Reply::Empty),
-        },
-    );
+    let mut events: Vec<NetEvent> = Vec::new();
+    for seq in 8..9 + BACKLOG_LIMIT as u64 {
+        if seq == 18 {
+            events.push(NetEvent::Reply {
+                id: stop,
+                result: Ok(Reply::Empty),
+            });
+        }
+        let event = delta(seq);
+        if !events
+            .last_mut()
+            .is_some_and(|last| last.merge_text_delta(&event))
+        {
+            events.push(event);
+        }
+    }
+    assert!(events.len() < BACKLOG_LIMIT);
     session.on_net_batch(events);
     let thread = session.thread.as_ref().unwrap();
     assert!(
-        !thread.interrupting,
+        !thread.interrupting(),
         "the reply in the backlog still applies"
     );
     assert!(thread.is_syncing());
@@ -1925,6 +2086,33 @@ fn relay_guards_refresh_after_request_and_turn_events_one_at_a_time() {
 }
 
 #[test]
+fn a_new_relay_turn_can_be_stopped_while_the_previous_reply_is_in_flight() {
+    let mut session = relay_viewing(&[]);
+    session.interrupt().unwrap();
+    let (previous, _) = find(&sent(&mut session), "threads.interrupt");
+    event(
+        &mut session,
+        "t",
+        5,
+        ThreadEvent::Summary {
+            thread: summary("t", "/work", ThreadStatus::Running),
+        },
+    );
+    let (refresh, _) = find(&sent(&mut session), "threads.relayActions");
+    reply(
+        &mut session,
+        refresh,
+        Ok(Reply::RelayActions(Box::new(guards(&[], Some("turn-2"))))),
+    );
+    session.interrupt().unwrap();
+    let (_, params) = find(&sent(&mut session), "threads.interrupt");
+    assert_eq!(params["turnId"], "turn-2");
+    reply(&mut session, previous, Err(rpc_error(ErrorCode::Busy)));
+    assert_eq!(session.interrupt(), Err(Refusal::Busy));
+    assert!(session.take_notices().is_empty());
+}
+
+#[test]
 fn relay_guards_from_an_older_open_are_dropped() {
     let mut session = relay_viewing(&[("req", "action-1", false)]);
     event(
@@ -1995,6 +2183,41 @@ fn host_options_win_over_a_late_failure_or_success() {
         );
     }
 }
+
+#[test]
+fn an_identical_options_event_keeps_an_in_flight_effort_change_current() {
+    let mut session = viewing("fake:a", vec![], 1);
+    let mut effort = model_option("native", false);
+    effort.id = "effort".into();
+    effort.category = ConfigCategory::ThoughtLevel;
+    let mut options = vec![model_option("native", false), effort];
+    session
+        .thread
+        .as_mut()
+        .unwrap()
+        .options
+        .clone_from(&options);
+    session.set_option("effort", "chosen", false).unwrap();
+    let (id, _) = find(&sent(&mut session), "threads.setOption");
+    event(
+        &mut session,
+        "fake:a",
+        2,
+        ThreadEvent::Options {
+            options: options.clone(),
+        },
+    );
+    options[1].current_value = "chosen".into();
+    reply(
+        &mut session,
+        id,
+        Ok(Reply::Options(OptionsResult { options })),
+    );
+    let thread = session.thread.as_ref().unwrap();
+    assert!(thread.option_change.is_none());
+    assert_eq!(thread.options[1].current_value, "chosen");
+}
+
 #[test]
 fn stale_option_ack_cannot_consume_reopened_change() {
     let mut session = viewing("fake:a", vec![], 1);
@@ -2568,4 +2791,127 @@ fn the_form_asks_for_its_branch_again_after_a_reconnect() {
         session.new_thread.git.as_ref().unwrap().branch.as_deref(),
         Some("dev")
     );
+}
+
+/// The changes tab asks each listed project for its Git state; an answer to an older asking
+/// counts no more, and a reconnect asks again once the tab was used.
+#[test]
+fn the_changes_tab_reads_each_projects_git_state() {
+    let project = |path: &str, activity: i64| -> arco_proto::Project {
+        serde_json::from_value(serde_json::json!({
+            "path": path, "name": path.trim_start_matches('/'), "exists": true, "pinned": false,
+            "hidden": false, "threadCount": 1, "lastActivityAt": activity,
+            "rootThreadCount": 1, "lastRootActivityAt": activity
+        }))
+        .unwrap()
+    };
+    let status = |branch: &str| arco_proto::rpc::GitStatusResult {
+        is_repo: true,
+        root: Some("/a".into()),
+        branch: Some(branch.into()),
+        dirty: false,
+        files: Vec::new(),
+    };
+    let mut session = ready();
+    sent(&mut session);
+    session.projects = vec![project("/a", 1), project("/b", 2)];
+    session.ask_changes();
+    let first = sent(&mut session);
+    let asked: Vec<String> = first
+        .iter()
+        .filter(|(_, method, _)| method == "workspace.gitStatus")
+        .map(|(_, _, params)| params["cwd"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(asked, ["/b", "/a"], "the newest first");
+    assert!(matches!(
+        session.changes.by_project.get("/a"),
+        Some(crate::session::ProjectChanges::Loading)
+    ));
+    // Asked again before the answers: the first ones are stale.
+    session.ask_changes();
+    let second = sent(&mut session);
+    for (id, _, _) in first {
+        reply(&mut session, id, Ok(Reply::GitStatus(status("old"))));
+    }
+    assert!(matches!(
+        session.changes.by_project.get("/a"),
+        Some(crate::session::ProjectChanges::Loading)
+    ));
+    for (id, _, _) in second {
+        reply(&mut session, id, Ok(Reply::GitStatus(status("main"))));
+    }
+    assert!(matches!(
+        session.changes.by_project.get("/a"),
+        Some(crate::session::ProjectChanges::Ready(git)) if git.branch.as_deref() == Some("main")
+    ));
+    session.on_net(NetEvent::Connecting { attempt: 1 });
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
+    assert_eq!(
+        sent(&mut session)
+            .iter()
+            .filter(|(_, method, _)| method == "workspace.gitStatus")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn the_changes_tab_opened_offline_asks_once_connected_and_about_late_projects() {
+    let project = |path: &str, activity: i64| -> arco_proto::Project {
+        serde_json::from_value(serde_json::json!({
+            "path": path, "name": path.trim_start_matches('/'), "exists": true, "pinned": false,
+            "hidden": false, "threadCount": 1, "lastActivityAt": activity,
+            "rootThreadCount": 1, "lastRootActivityAt": activity
+        }))
+        .unwrap()
+    };
+    let asked = |session: &mut Session| -> Vec<String> {
+        sent(session)
+            .iter()
+            .filter(|(_, method, _)| method == "workspace.gitStatus")
+            .map(|(_, _, params)| params["cwd"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut session = ready();
+    sent(&mut session);
+    session.on_net(NetEvent::Connecting { attempt: 1 });
+    // Opened while reconnecting: nothing can be asked yet.
+    session.ask_changes();
+    assert!(asked(&mut session).is_empty());
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
+    // Connected before the projects arrived: nothing to ask about yet.
+    assert!(asked(&mut session).is_empty());
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ProjectsUpdated {
+        projects: vec![project("/a", 1), project("/b", 2)],
+    })));
+    assert_eq!(asked(&mut session), ["/b", "/a"]);
+    // A later update asks only about projects without an answer on its way.
+    session.on_net(NetEvent::Event(Box::new(ServerEvent::ProjectsUpdated {
+        projects: vec![project("/a", 1), project("/b", 3), project("/c", 4)],
+    })));
+    assert_eq!(asked(&mut session), ["/c"]);
+}
+
+#[test]
+fn project_loading_failure_and_retry_are_distinct_from_an_empty_list() {
+    let mut session = ready();
+    let (first, _) = find(&sent(&mut session), "projects.list");
+    assert!(session.loading_projects());
+    reply(&mut session, first, Err(rpc_error(ErrorCode::Busy)));
+    assert!(!session.loading_projects());
+    assert!(session.projects_failed());
+    session.refresh();
+    let (next, _) = find(&sent(&mut session), "projects.list");
+    assert!(session.loading_projects());
+    reply(&mut session, next, Ok(Reply::Projects(arco_proto::rpc::ProjectsResult {
+        projects: Vec::new(),
+    })));
+    assert!(!session.loading_projects());
+    assert!(!session.projects_failed());
 }

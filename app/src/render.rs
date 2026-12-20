@@ -81,9 +81,80 @@ fn is_step(item: &Item) -> bool {
     )
 }
 
-/// An agent reply with nothing to show.
+/// Suppress only routine submit acknowledgements. Never match user text,
+/// tool output, warnings, failures or notices with additional information.
 fn is_silent(item: &Item) -> bool {
-    matches!(&item.kind, ItemKind::AgentMessage { text, streaming: false } if text.trim().is_empty())
+    match &item.kind {
+        ItemKind::AgentMessage {
+            text,
+            streaming: false,
+        } => text.trim().is_empty(),
+        ItemKind::Notice {
+            level: arco_mobile_core::proto::NoticeLevel::Info,
+            text,
+            detail,
+        } => {
+            matches!(
+                text.as_str(),
+                "Codex hook userPromptSubmit: started"
+                    | "Codex hook userPromptSubmit: completed"
+                    | "Codex hook sessionStart: started"
+                    | "Codex hook sessionStart: completed"
+            ) && detail.as_ref().is_none_or(|detail| {
+                // A completed hook may still carry feedback or a warning.
+                // Keep unfamiliar payloads visible and never print raw hook data.
+                let Some(run) = detail.get("run").filter(|value| value.is_object()) else {
+                    return false;
+                };
+                match run.get("entries") {
+                    None => !text.starts_with("Codex hook sessionStart:"),
+                    Some(entries) => entries.as_array().is_some_and(|entries| {
+                        entries.iter().all(|entry| {
+                            entry["text"].as_str().is_some_and(|text| text.trim().is_empty())
+                        })
+                    }),
+                }
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Give known Codex events short labels and include explicit hook feedback.
+pub fn notice_text<'a>(text: &'a str, detail: Option<&serde_json::Value>) -> Cow<'a, str> {
+    let title = match text {
+        "Codex compacted the context" => tr!("已压缩会话上下文", "Conversation context compacted"),
+        "Codex hook preToolUse: blocked" => tr!("工具调用被 Hook 拦截", "Tool call blocked by a hook"),
+        _ => text,
+    };
+    if !text.starts_with("Codex hook ") {
+        return Cow::Borrowed(title);
+    }
+    let Some(entries) = detail.and_then(|detail| detail["run"]["entries"].as_array()) else {
+        return Cow::Borrowed(title);
+    };
+    let mut body = Cow::Borrowed(title);
+    for entry in entries {
+        let visible = matches!(entry["kind"].as_str(), Some("feedback" | "warning" | "error" | "stop"));
+        if visible
+            && let Some(line) = entry["text"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let text = body.to_mut();
+            text.push('\n');
+            text.push_str(line);
+        }
+    }
+    body
+}
+
+/// A silent acknowledgement after a live step must not add a second status.
+pub fn needs_working_row(items: &VecDeque<Item>, working: bool) -> bool {
+    working
+        && !items
+            .iter()
+            .rev()
+            .find(|item| !is_silent(item))
+            .is_some_and(is_live)
 }
 
 /// The key under which a work line is expanded.
@@ -116,13 +187,13 @@ pub fn lines(
         parts,
         step_parts,
     );
-    if working && !items.back().is_some_and(is_live) {
+    if needs_working_row(items, working) {
         lines.push(Line::Working);
     }
     lines
 }
 
-/// Only steps and empty replies can group across the boundaries of an edit.
+/// Steps can group across entries that have no visible row.
 pub fn joins_work(item: &Item) -> bool {
     is_step(item) || is_silent(item)
 }
@@ -373,6 +444,7 @@ pub fn work_summary<'a>(steps: impl Iterator<Item = &'a Item>) -> WorkSummary {
     let mut failed = 0;
     let mut live: Option<&Item> = None;
     let mut icon = None;
+    let mut tool_icon = None;
     for item in steps.filter(|item| is_step(item)) {
         if is_live(item) {
             live = Some(item);
@@ -397,11 +469,16 @@ pub fn work_summary<'a>(steps: impl Iterator<Item = &'a Item>) -> WorkSummary {
                     ToolKind::Fetch | ToolKind::Mcp | ToolKind::Other => 5,
                 };
                 counts[slot] += 1;
+                tool_icon.get_or_insert(step_icon(item));
             }
             _ => {}
         }
     }
-    let icon = live.map(step_icon).or(icon).unwrap_or(StepIcon::Tool);
+    let icon = live
+        .map(step_icon)
+        .or(tool_icon)
+        .or(icon)
+        .unwrap_or(StepIcon::Tool);
     if let Some(item) = live {
         let (title, _) = step_line(item);
         let text = match &item.kind {
@@ -416,7 +493,7 @@ pub fn work_summary<'a>(steps: impl Iterator<Item = &'a Item>) -> WorkSummary {
         };
     }
     let mut parts: Vec<String> = Vec::new();
-    if thought {
+    if thought && counts.iter().all(|&count| count == 0) {
         parts.push(tr!("思考", "Thought").to_owned());
     }
     let phrases = [
@@ -441,6 +518,18 @@ pub fn work_summary<'a>(steps: impl Iterator<Item = &'a Item>) -> WorkSummary {
         live: false,
         failed: failed > 0,
     }
+}
+
+/// These markers can rewrite previously shown text, so a reply containing one
+/// uses the full Markdown conversion. Look behind the delta for a split marker.
+pub fn can_append_reply(source: &str, from: usize) -> bool {
+    const CITATION_END: &str = "</oai-mem-citation>";
+    let start = source.floor_char_boundary(from.saturating_sub(CITATION_END.len() - 1));
+    let tail = &source[start..];
+    !tail.contains(['|', '\r'])
+        && [CITATION_END, "![", "](", "] ", "###", "```", "~~~"]
+            .iter()
+            .all(|marker| !tail.contains(marker))
 }
 
 /// Agent Markdown reshaped for the phone's Markdown view, which draws no tables and writes
@@ -576,6 +665,20 @@ fn table(lines: &[&str], out: &mut Vec<String>) -> Option<usize> {
     }
     if out.last().is_some_and(|line| !line.trim().is_empty()) {
         out.push(String::new());
+    }
+    // Two-column checklists have one shared heading and a leading status.
+    // Other tables keep all cell labels, values and formatting.
+    if header.len() == 2 && !rows.is_empty() && rows.iter().all(|row| {
+        row.len() == 2 && !row[0].trim().is_empty() && matches!(row[1].trim(), "✅" | "❌")
+    }) {
+        out.push(format!("**{} · {}**", header[0].trim(), header[1].trim()));
+        out.push(String::new());
+        for row in rows {
+            let mark=if row[1].trim()=="✅" {"✓"} else {"×"};
+            out.push(format!("- {mark} {}",row[0].trim()));
+        }
+        out.push(String::new());
+        return Some(taken);
     }
     let colon = tr!("：", ": ");
     if rows.is_empty() {
@@ -922,7 +1025,7 @@ pub fn truncate(mut text: String, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arco_mobile_core::proto::{PermissionOption, ToolKind};
+    use arco_mobile_core::proto::{PermissionOption, ToolKind, ToolLocation};
     use std::collections::BTreeMap;
 
     fn call(content: Vec<ToolContent>) -> ToolCall {
@@ -967,6 +1070,25 @@ mod tests {
         }]);
         assert_eq!(tool_details(&diff), "--- a.rs\n+++ a.rs\n-old\n+new\n");
         assert_eq!(tool_details(&call(Vec::new())), "没有输出。");
+    }
+
+    #[test]
+    fn image_tool_locations_remain_visible_without_a_preview() {
+        for (status, path) in [
+            (ToolStatus::Completed, "/tmp/out.png"),
+            (ToolStatus::Failed, "/work/out.png"),
+            (ToolStatus::Cancelled, "/work/out.png"),
+        ] {
+            let mut tool = call(Vec::new());
+            tool.name = Some("imageGeneration".into());
+            tool.status = status;
+            tool.locations.push(ToolLocation {
+                path: path.into(),
+                line: None,
+            });
+            assert!(media::tool_image_path("/work", &tool).is_none());
+            assert_eq!(tool_details(&tool), path);
+        }
     }
 
     #[test]
@@ -1162,7 +1284,7 @@ mod tests {
         let summary = work_summary(items.range(1..5));
         assert_eq!(
             summary.text,
-            "思考 · 读取 1 个文件 · 运行 1 条命令 · 1 个失败"
+            "读取 1 个文件 · 运行 1 条命令 · 1 个失败"
         );
         assert!(summary.failed && !summary.live);
         assert_eq!(step_line(&items[1]).0, "Plan");
@@ -1221,6 +1343,120 @@ mod tests {
     }
 
     #[test]
+    fn submit_acknowledgements_leave_one_status_until_the_reply_streams() {
+        use arco_mobile_core::proto::NoticeLevel;
+        let notice = |text: &str| {
+            item(
+                "info",
+                ItemKind::Notice {
+                    level: NoticeLevel::Info,
+                    text: text.into(),
+                    detail: None,
+                },
+            )
+        };
+        let started = notice("Codex hook userPromptSubmit: started");
+        let completed = notice("Codex hook userPromptSubmit: completed");
+        let mut items = VecDeque::from([reply("previous", "Hello"), started, completed]);
+        let project = |items: &VecDeque<Item>, running| {
+            lines(items, false, running, &HashSet::new(), |_| 1, |_| 1)
+        };
+        assert_eq!(project(&items, true), [Line::Item(0), Line::Working]);
+        assert_eq!(project(&items, false), [Line::Item(0)]);
+        items[0] = item(
+            "stream",
+            ItemKind::AgentMessage {
+                text: "Hi".into(),
+                streaming: true,
+            },
+        );
+        assert_eq!(project(&items, true), [Line::Item(0)]);
+        items[0] = tool("read", ToolKind::Read, ToolStatus::InProgress);
+        assert_eq!(
+            project(&items, true),
+            [Line::Step {
+                index: 0,
+                grouped: false
+            }]
+        );
+    }
+
+    #[test]
+    fn completed_submit_can_still_carry_hook_output() {
+        use serde_json::json;
+        let silent = |entries| {
+            is_silent(&item(
+                "ack",
+                ItemKind::Notice {
+                    level: arco_mobile_core::proto::NoticeLevel::Info,
+                    text: "Codex hook userPromptSubmit: completed".into(),
+                    detail: Some(json!({"run": {"entries": entries}})),
+                },
+            ))
+        };
+        assert!(silent(json!([])));
+        assert!(silent(json!([{"text": "  "}])));
+        for kind in ["context", "feedback", "warning", "error", "stop"] {
+            assert!(!silent(json!([{"kind": kind, "text": "Policy output"}])));
+        }
+        assert!(!silent(json!([{"kind": "unknown"}])));
+        assert!(!silent(json!({"unexpected": true})));
+    }
+
+    #[test]
+    fn routine_session_start_is_hidden_and_hook_output_is_retained() {
+        use arco_mobile_core::proto::NoticeLevel;
+        let text = "Codex hook sessionStart: completed";
+        let entry = |detail| {
+            item("start", ItemKind::Notice {
+                level: NoticeLevel::Info,
+                text: text.into(),
+                detail,
+            })
+        };
+        assert!(is_silent(&entry(Some(serde_json::json!({"run": {"entries": []}})))));
+        let output = serde_json::json!({"run": {"entries": [
+            {"kind": "warning", "text": "Policy output"},
+            {"kind": "context", "text": "Internal context"}
+        ]}});
+        assert!(!is_silent(&entry(Some(output.clone()))));
+        assert_eq!(notice_text(text, Some(&output)), format!("{text}\nPolicy output"));
+        assert!(!is_silent(&entry(Some(serde_json::json!({"run": {"warning": "check"}})))));
+    }
+
+    #[test]
+    fn only_exact_informational_submit_notices_are_silent() {
+        use arco_mobile_core::proto::NoticeLevel;
+        let ack = "Codex hook userPromptSubmit: completed";
+        for (level, text) in [
+            (NoticeLevel::Warning, ack),
+            (NoticeLevel::Error, ack),
+            (NoticeLevel::Info, "Codex hook userPromptSubmit: failed"),
+            (
+                NoticeLevel::Info,
+                "Codex hook userPromptSubmit: completed with warnings",
+            ),
+            (NoticeLevel::Info, "Codex hook other: completed"),
+        ] {
+            assert!(!is_silent(&item(
+                "note",
+                ItemKind::Notice {
+                    level,
+                    text: text.into(),
+                    detail: None,
+                }
+            )));
+        }
+        assert!(!is_silent(&reply("reply", ack)));
+        assert!(!is_silent(&item(
+            "user",
+            ItemKind::UserMessage {
+                content: vec![ContentBlock::Text { text: ack.into() }],
+            }
+        )));
+    }
+
+    #[test]
     fn a_running_step_names_itself_and_hides_the_working_line() {
         let items: VecDeque<Item> = [
             tool("read", ToolKind::Read, ToolStatus::Completed),
@@ -1236,6 +1472,13 @@ mod tests {
         assert_eq!(summary.text, "正在运行：Run tests");
         assert!(summary.live);
         assert_eq!(summary.icon, StepIcon::Command);
+    }
+
+    #[test]
+    fn checklist_keeps_the_heading_once_and_both_states_in_order() {
+        let source = "| 功能 | 当前支持 |\n|---|---|\n|运行 **3/5**|✅|\n|恢复|❌|";
+        assert_eq!(agent_markdown(source), "**功能 · 当前支持**\n\n- ✓ 运行 **3/5**\n- × 恢复\n");
+        assert!(agent_markdown(&source.replace("❌", "❌ 等待升级")).contains("❌ 等待升级"));
     }
 
     #[test]

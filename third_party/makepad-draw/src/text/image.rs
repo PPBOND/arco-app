@@ -163,6 +163,22 @@ impl<'a, T> SubimageMut<'a, T> {
         self.bounds
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn copy_from_image(&mut self, source: &Image<T>)
+    where
+        T: Copy,
+    {
+        assert_eq!(source.size, self.bounds.size);
+        let width = source.size.width;
+        let stride = self.image.size.width;
+        let offset = self.bounds.origin.y * stride + self.bounds.origin.x;
+        for y in 0..source.size.height {
+            let src = y * width;
+            let dst = offset + y * stride;
+            self.image.pixels[dst..dst + width].copy_from_slice(&source.pixels[src..src + width]);
+        }
+    }
+
     pub fn subimage_mut(self, rect: Rect<usize>) -> SubimageMut<'a, T> {
         assert!(
             Rect::from(self.size()).contains_rect(rect),

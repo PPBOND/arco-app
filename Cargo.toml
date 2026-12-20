@@ -4,8 +4,8 @@
 [workspace]
 resolver = "3"
 members = ["core", "app"]
-# Upstream code with one change, built as a dependency: see third_party/makepad-draw/README.md.
-exclude = ["third_party/makepad-draw"]
+# Upstream code with small changes, built as dependencies: see the README.md in each.
+exclude = ["third_party/makepad-draw", "third_party/makepad-code-editor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,15 +15,17 @@ repository = "https://github.com/PPBOND/arco-app"
 publish = false
 
 [workspace.dependencies]
-arco-proto = { git = "https://github.com/PPBOND/arco.git", rev = "5df388cf89532a16b670ea40ed0cdb982570fe9a" }
-arco-relay-client = { git = "https://github.com/PPBOND/arco.git", rev = "5df388cf89532a16b670ea40ed0cdb982570fe9a" }
-arco-relay-channel = { git = "https://github.com/PPBOND/arco.git", rev = "5df388cf89532a16b670ea40ed0cdb982570fe9a" }
+arco-proto = { git = "https://github.com/PPBOND/arco.git", rev = "02ee79d09160e66b2f0c24382a4c9410ea457a61" }
+arco-relay-client = { git = "https://github.com/PPBOND/arco.git", rev = "02ee79d09160e66b2f0c24382a4c9410ea457a61" }
+arco-relay-channel = { git = "https://github.com/PPBOND/arco.git", rev = "02ee79d09160e66b2f0c24382a4c9410ea457a61" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 
 # Phone text rasterizes at a quarter of upstream's size: see third_party/makepad-draw/README.md.
+# Code blocks give CJK characters two cells: see third_party/makepad-code-editor/README.md.
 [patch."https://github.com/wyeworks/makepad"]
 makepad-draw = { path = "third_party/makepad-draw" }
+makepad-code-editor = { path = "third_party/makepad-code-editor" }
 
 [profile.release]
 # Speed first: scrolling a conversation lays out text, rasterizes glyphs and parses Markdown on

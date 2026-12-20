@@ -102,6 +102,132 @@ fn project(path: &str, hidden: bool) -> Project {
     .unwrap()
 }
 
+fn workflow(id: &str, path: &str) -> Value {
+    json!({
+        "id": id,
+        "cwd": path,
+        "status": "running",
+        "template": {
+            "name": "Review",
+            "steps": [
+                {"id": "review", "title": "  "},
+                {"id": "approve", "title": "Approve changes"}
+            ]
+        },
+        "steps": [
+            {"stepId": "approve", "status": "pending", "threadId": null},
+            {"stepId": "review", "status": "done", "threadId": "session-1"}
+        ],
+        "ignoredField": 7
+    })
+}
+
+fn workflows_reply(runs: Vec<Value>, next: Option<&str>) -> Result<Reply, Failure> {
+    let raw = serde_json::value::to_raw_value(&json!({"runs": runs, "nextBefore": next})).unwrap();
+    crate::rpc::decode(ReplyKind::Work(WorkKind::Workflows), Some(&raw))
+}
+
+#[test]
+fn workflow_progress_uses_only_explicit_project_pages() {
+    let mut session = ready();
+    session.projects = vec![project("/mine", false), project("/other", false)];
+    assert!(sent(&mut session).is_empty());
+
+    session.show_workflows("/mine");
+    let (first, params) = only(&mut session, "workflows.list");
+    assert_eq!(params["projectPath"], "/mine");
+    assert_eq!(params["limit"], WORKFLOW_PAGE);
+    assert!(params["beforeId"].is_null());
+    reply(
+        &mut session,
+        first,
+        workflows_reply(
+            vec![workflow("new", "/mine"), workflow("foreign", "/other")],
+            Some("new"),
+        ),
+    );
+    let shown = &session.workbench.workflows;
+    assert_eq!(shown.runs.len(), 1);
+    assert_eq!(shown.runs[0].steps.len(), 2);
+    assert_eq!(shown.runs[0].steps[0].title, "review");
+    assert_eq!(shown.runs[0].steps[0].thread_id.as_deref(), Some("session-1"));
+    assert_eq!(shown.runs[0].steps[1].thread_id, None);
+    assert!(sent(&mut session).is_empty());
+
+    session.more_workflows();
+    let (older, params) = only(&mut session, "workflows.list");
+    assert_eq!(params["beforeId"], "new");
+    reply(
+        &mut session,
+        older,
+        workflows_reply(vec![workflow("new", "/mine"), workflow("old", "/mine")], None),
+    );
+    let ids: Vec<_> = session.workbench.workflows.runs.iter().map(|run| run.id.as_str()).collect();
+    assert_eq!(ids, ["new", "old"]);
+    assert!(session.workbench.workflows.next_before.is_none());
+
+    session.refresh_workflows();
+    let (refresh, _) = only(&mut session, "workflows.list");
+    session.show_workflows("/other");
+    let (other, params) = only(&mut session, "workflows.list");
+    assert_eq!(params["projectPath"], "/other");
+    reply(&mut session, refresh, workflows_reply(vec![workflow("late", "/mine")], None));
+    assert_eq!(session.workbench.workflows.request, Some(other));
+    assert!(session.workbench.workflows.runs.is_empty());
+    reply(&mut session, other, workflows_reply(vec![workflow("other", "/other")], None));
+    assert_eq!(session.workbench.workflows.runs[0].id, "other");
+
+    session.refresh_workflows();
+    session.close_workflows();
+    assert!(sent(&mut session).is_empty(), "the closed sheet's queued request was dropped");
+    assert!(session.workbench.workflows.project.is_none());
+}
+
+#[test]
+fn workflow_progress_reports_unsupported_and_unanswered_requests_in_the_view() {
+    let mut session = ready();
+    session.projects.push(project("/mine", false));
+    session.show_workflows("/mine");
+    let (legacy, _) = only(&mut session, "workflows.list");
+    reply(
+        &mut session,
+        legacy,
+        Err(Failure::Rpc {
+            code: ErrorCode::NotFound,
+            message: "Unknown RPC method: workflows.list".into(),
+        }),
+    );
+    assert_eq!(
+        session.workbench.workflows.error.as_deref(),
+        Some(tr!(
+            "这台主机暂不支持查看工作流进度。",
+            "This host does not support workflow progress."
+        )),
+    );
+    assert!(session.take_notices().is_empty());
+
+    session.refresh_workflows();
+    let (slow, _) = only(&mut session, "workflows.list");
+    session.workflows_timed_out(slow);
+    assert!(session.workbench.workflows.error.is_some());
+    assert!(session.workbench.workflows.request.is_none());
+    assert!(session.take_notices().is_empty());
+    reply(&mut session, slow, workflows_reply(vec![workflow("late", "/mine")], None));
+    assert!(session.workbench.workflows.runs.is_empty());
+
+    session.refresh_workflows();
+    let (offline, _) = only(&mut session, "workflows.list");
+    session.on_net(NetEvent::Offline {
+        reason: "gone".into(),
+        retry_in: std::time::Duration::from_secs(1),
+    });
+    assert!(session.workbench.workflows.request.is_none());
+    let error = Refusal::Offline.to_string();
+    assert_eq!(session.workbench.workflows.error.as_deref(), Some(error.as_str()));
+    assert!(!session.pending.contains_key(&offline));
+    assert!(sent(&mut session).is_empty());
+}
+
 fn hit(id: &str, cwd: &str) -> SearchHit {
     SearchHit {
         thread: summary(id, cwd),

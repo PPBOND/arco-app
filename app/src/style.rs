@@ -13,16 +13,16 @@ live_design! {
     pub ARCO_BG = #FFFFFF
     pub ARCO_SURFACE = #FFFFFF
     pub ARCO_SURFACE_MUTED = #F0F0F1
-    pub ARCO_TEXT = #x1F1F1F
-    pub ARCO_MUTED = #x6E6E6E
-    pub ARCO_FAINT = #x9A9A9A
+    pub ARCO_TEXT = #x1C1C1E
+    pub ARCO_MUTED = #x707078
+    pub ARCO_FAINT = #x8E8E93
     pub ARCO_BORDER = #E6E6E6
-    pub ARCO_PRIMARY = #x0060E2
+    pub ARCO_PRIMARY = #x007AFF
     pub ARCO_PRIMARY_DOWN = #x0A59CC
     pub ARCO_PRIMARY_SOFT = #E8F0FC
-    pub ARCO_ACCENT = #F2581B
-    pub ARCO_ACCENT_DOWN = #C2410C
-    pub ARCO_ACCENT_SOFT = #FFF4EE
+    pub ARCO_ACCENT = #x007AFF
+    pub ARCO_ACCENT_DOWN = #x005ABD
+    pub ARCO_ACCENT_SOFT = #EAF3FF
     pub ARCO_DANGER = #DC3F3A
     pub ARCO_DANGER_SOFT = #FAF3F2
     pub ARCO_WARNING = #x936600
@@ -32,20 +32,20 @@ live_design! {
     // Secondary ink for text that matters less than the body but more than captions.
     pub ARCO_TEXT2 = #x5C5C5C
     // Fills of user bubbles, chips and segmented tracks.
-    pub ARCO_SUBTLE = #F4F4F5
+    pub ARCO_SUBTLE = #EDF3FC
     // A hairline between rows.
     pub ARCO_LINE = #EFEFEF
     // The filled stop button.
     pub ARCO_INK = #x1B1C1F
     // "Waiting": the conversation needs the user.
-    pub ARCO_ATT = #C2410C
+    pub ARCO_ATT = #AF5500
     pub ARCO_ATT_DOT = #FA5615
     // The composer's tray around its white card.
     pub ARCO_TRAY = #F4F4F4
 
     // Kettu's light tokens of the composer, its menus and settings.
     // Grouped pages such as Settings: white group cards on this grey.
-    pub ARCO_DESK = #F6F6F7
+    pub ARCO_DESK = #F2F2F7
     // Kettu's `hover`: a pressed bare control of the composer (4% black).
     pub ARCO_HOVER = #0000000A
     // Kettu's `selected`: a pressed row of a menu or a group, and the idle send button (6% black).
@@ -84,30 +84,57 @@ live_design! {
     // 15sp: the rows of menus.
     pub ARCO_SIZE_ROW = 11.25
     // 14sp: the model capsule and the values of settings rows.
-    pub ARCO_SIZE_PILL = 10.5
+    pub ARCO_SIZE_PILL = 10.0
     // 13.5sp: group headers, the access mode and segmented controls.
     pub ARCO_SIZE_SECTION = 10.1
     // 13sp: subtitles, footnotes and the queue.
     pub ARCO_SIZE_FACTS = 9.75
     // 12.5sp: the tray footer and the captions of menus.
-    pub ARCO_SIZE_META = 9.4
+    pub ARCO_SIZE_META = 9.0
     // 11sp: list headers, counts and badges.
     pub ARCO_SIZE_TAG = 8.25
 
     // Kettu's corner radii. Makepad draws twice the given radius (see AGENTS.md), so each is
     // half of Kettu's dp.
     // 30dp: the composer tray.
-    pub ARCO_RADIUS_TRAY = 15.0
+    pub ARCO_RADIUS_TRAY = 10.5
     // 25dp: the composer's white card.
-    pub ARCO_RADIUS_FIELD = 12.5
+    pub ARCO_RADIUS_FIELD = 9.0
     // 20dp: floating menus.
-    pub ARCO_RADIUS_MENU = 10.0
+    pub ARCO_RADIUS_MENU = 12.0
     // 15dp: the group cards of settings.
-    pub ARCO_RADIUS_GROUP = 7.5
+    pub ARCO_RADIUS_GROUP = 9.0
     // 12dp: rows of menus, attachment cards and the queue card.
     pub ARCO_RADIUS_ROW = 6.0
     // 10dp: the bare controls of the composer and file chips.
     pub ARCO_RADIUS_CONTROL = 5.0
+
+    // Start with the same sans face for Latin and Han in conversation text.
+    // Reuse Makepad's existing font paths so desktop and phone share the subset.
+    pub ConversationBody = {
+        font_family: {
+            prose = font(
+                "crate://makepad_fonts_chinese_regular/resources/LXGWWenKaiRegular.ttf",
+                "crate://makepad_fonts_chinese_regular_2/resources/LXGWWenKaiRegular.ttf.2",
+                0.0, 0.0
+            )
+            latin = font("crate://makepad_widgets/resources/IBMPlexSans-Text.ttf", -0.1, 0.0)
+            emoji = font("crate://makepad_fonts_emoji/resources/NotoColorEmoji.ttf", 0.0, 0.0)
+        }
+        font_size: 12.0
+        line_spacing: 1.43
+    }
+
+    pub ConversationStrong = <ConversationBody> {
+        font_family: {
+            prose = font(
+                "crate://makepad_fonts_chinese_bold/resources/LXGWWenKaiBold.ttf",
+                "crate://makepad_fonts_chinese_bold_2/resources/LXGWWenKaiBold.ttf.2",
+                0.0, 0.0
+            )
+            latin = font("crate://makepad_widgets/resources/IBMPlexSans-SemiBold.ttf", -0.1, 0.0)
+        }
+    }
 
     // Monospace for code and tool output. Makepad's code font has Latin glyphs only, so Chinese
     // in a command's output fell back to empty boxes; this one keeps the theme's Chinese and
@@ -132,7 +159,7 @@ live_design! {
 
     // Kettu's greeting: 26sp semibold.
     pub LargeTitle = <ArcoText> {
-        draw_text: { text_style: <THEME_FONT_BOLD> { font_size: 19.5, line_spacing: 1.2 } }
+        draw_text: { text_style: <THEME_FONT_BOLD> { font_size: 23.0, line_spacing: 1.2 } }
     }
 
     // Kettu's navigation title: 17sp semibold.
@@ -162,29 +189,28 @@ live_design! {
     }
 
     // Kettu's glass circle buttons of the top bar: 42 across, white with a hairline rim.
+    // Without spacing the empty label takes no room, so the icon sits in the middle. Makepad
+    // scales an icon to the bounds of its paths and puts them in the top left corner of its
+    // walk, so one side of the walk is Fit: the walk is then the icon itself.
     pub GlassButton = <Button> {
         width: 42, height: 42
         padding: 0, margin: 0
+        spacing: 0
         text: ""
         align: {x: 0.5, y: 0.5}
-        icon_walk: { width: 18, height: 18, margin: 0 }
+        icon_walk: { width: Fit, height: 17, margin: 0 }
         draw_icon: {
-            color: (ARCO_TEXT)
-            color_hover: (ARCO_TEXT)
+            color: (ARCO_PRIMARY)
+            color_hover: (ARCO_PRIMARY)
             color_down: (ARCO_TEXT)
-            color_focus: (ARCO_TEXT)
+            color_focus: (ARCO_PRIMARY)
             color_disabled: (ARCO_FAINT)
         }
         draw_bg: {
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                let center = self.rect_size * 0.5;
-                let radius = min(self.rect_size.x, self.rect_size.y) * 0.5 - 1.0;
-                sdf.circle(center.x, center.y + 0.6, radius);
-                sdf.fill(#00000010);
-                sdf.circle(center.x, center.y, radius - 0.4);
-                sdf.fill_keep(mix(#FFFFFF, #F2F2F3, self.down));
-                sdf.stroke(#00000014, 0.8);
+                sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, 18.0);
+                sdf.fill(mix(#00000000, #11182712, self.down));
                 return sdf.result;
             }
         }
@@ -262,7 +288,7 @@ live_design! {
         }
     }
 
-    // The main action of a screen: orange, full height, rounded.
+    // The main action of a screen: blue, full height, rounded.
     pub ArcoButton = <Button> {
         width: Fit, height: 48
         padding: {left: 20, right: 20, top: 0, bottom: 0}
@@ -402,6 +428,7 @@ live_design! {
     pub IconButton = <Button> {
         width: 40, height: 40
         padding: 0, margin: 0
+        spacing: 0
         text: ""
         align: {x: 0.5, y: 0.5}
         icon_walk: { width: 20, height: 20, margin: 0 }
@@ -684,21 +711,21 @@ live_design! {
 
 /// Kettu's colours that the code sets at run time, the same values as the tokens above.
 pub const ARCO_PRIMARY_INK: u32 = 0x0A59CC;
-pub const ARCO_PRIMARY_SOFT: u32 = 0xE8F0FC;
+pub const ARCO_PRIMARY_SOFT: u32 = 0xEAF2FF;
 pub const ARCO_DANGER: u32 = 0xDC3F3A;
 pub const ARCO_DANGER_SOFT: u32 = 0xFAF3F2;
 pub const ARCO_WARNING: u32 = 0x936600;
 pub const ARCO_WARNING_BG: u32 = 0xF9F4E6;
-pub const ARCO_TEXT: u32 = 0x1F1F1F;
+pub const ARCO_TEXT: u32 = 0x1C1C1E;
 pub const ARCO_TEXT2: u32 = 0x5C5C5C;
-pub const ARCO_MUTED: u32 = 0x6E6E6E;
+pub const ARCO_MUTED: u32 = 0x707078;
 pub const ARCO_ONLINE: u32 = 0x2FB26A;
 pub const ARCO_SUCCESS_INK: u32 = 0x2E7550;
 pub const ARCO_SUCCESS_TINT: u32 = 0xEAF1ED;
-pub const ARCO_SUBTLE: u32 = 0xF4F4F5;
+pub const ARCO_SUBTLE: u32 = 0xEDF3FC;
 pub const ARCO_INK: u32 = 0x1B1C1F;
 pub const ARCO_DISABLED: u32 = 0xB0B0B0;
-pub const ARCO_DESK: u32 = 0xF6F6F7;
+pub const ARCO_DESK: u32 = 0xF2F2F7;
 pub const ARCO_BG: u32 = 0xFFFFFF;
 
 /// An opaque colour from its hex code.

@@ -38,6 +38,43 @@ pub enum Screen {
     Usage,
     /// The tokens, context, output speed and limits of the open conversation.
     ThreadUsage,
+    /// Each project's branch and uncommitted changes, see `crate::screens::changes`.
+    Changes,
+    /// Active and recent conversations across projects, see
+    /// `crate::screens::overview`.
+    Overview,
+}
+
+/// Primary phone destinations. The launcher is the parent route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Sessions,
+    Projects,
+    Archived,
+    Usage,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::Sessions, Tab::Projects, Tab::Archived, Tab::Usage];
+
+    pub fn screen(self) -> Screen {
+        match self {
+            Tab::Sessions => Screen::Overview,
+            Tab::Projects => Screen::Projects,
+            Tab::Archived => Screen::Archived,
+            Tab::Usage => Screen::Usage,
+        }
+    }
+}
+
+/// How the home orders its projects, as Kettu's chip beside the projects' title says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectSort {
+    /// Pinned ones first, then by their latest activity.
+    #[default]
+    Recent,
+    /// Pinned ones first, then by name.
+    Name,
 }
 
 /// The host the phone is connected to.
@@ -203,6 +240,7 @@ impl Picker {
 /// An image the viewer shows, named by where its data lives.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImageKey {
+    Project(String),
     /// The `index`-th inline image of an item of the open thread.
     Item { item_id: String, index: usize },
     /// A phone image attached to a draft.
@@ -222,6 +260,7 @@ pub struct AppState {
     pub expanded: Rc<HashSet<String>>,
     /// Projects of the home tree the user folded, by path.
     pub collapsed: HashSet<String>,
+    pub project_sort: ProjectSort,
     /// The file browser was opened to attach a file to this draft key.
     pub attach_to: Option<String>,
     pub toast: Option<Toast>,
@@ -312,6 +351,25 @@ impl AppState {
         self.revision += 1;
     }
 
+    /// Only root destinations get the dock. The same screen opened from
+    /// settings or a project retains its own back stack.
+    pub fn tab(&self) -> Option<Tab> {
+        if self.back.as_slice() != [Screen::Hosts] || self.active.is_none() {
+            return None;
+        }
+        Tab::ALL.into_iter().find(|tab| tab.screen() == self.screen)
+    }
+
+    /// Shows `tab` in place of the tab on screen. `false` when no tab is on screen.
+    pub fn switch_tab(&mut self, tab: Tab) -> bool {
+        if self.tab().is_none() {
+            return false;
+        }
+        self.screen = tab.screen();
+        self.revision += 1;
+        true
+    }
+
     pub fn toast(&mut self, text: impl Into<String>, error: bool) {
         self.revision += 1;
         self.toast = Some(Toast {
@@ -344,6 +402,17 @@ pub enum AppAction {
     NewThreadIn(String),
     /// Fold or unfold a project of the home tree.
     ToggleProject(String),
+    /// Order the home's projects by their latest activity or by name.
+    ToggleProjectSort,
+    RefreshProjects,
+    /// Show a tab of the dock.
+    Tab(Tab),
+    /// The dock's "+": a new conversation, in the project worked in last.
+    NewSession,
+    /// The conversations waiting for the user and those running.
+    OpenOverview,
+    /// The computers, to connect to another.
+    OpenHosts,
     MoreThreads,
     OpenFiles,
     // Conversation
@@ -353,6 +422,12 @@ pub enum AppAction {
     /// Deliver a waiting message into the running turn now.
     SteerQueued(String),
     LoadOlder,
+    LoadPictures {
+        host: String,
+        thread: String,
+        cwd: String,
+        paths: Vec<String>,
+    },
     ToggleItem(String),
     CopyText(String),
     Respond {

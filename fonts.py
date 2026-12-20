@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
-"""Shrink the Chinese and emoji fonts Makepad bundles in a phone package.
+"""Install Noto Sans SC and subset emoji in a phone package.
 
-Makepad ships LXGW WenKai (regular and bold, about 19 MB each) and Noto Color Emoji (about
-11 MB) with every app. The phone packages carry subsets instead: the common Chinese characters
-of GB2312 and Big5 level 1, punctuation, symbols and kana, every character the app's own text
-uses, and a selection of common emoji. Text outside these sets has no glyph on the phone; the
-desktop development build keeps the full fonts. Both fonts are licensed under the SIL Open Font
-License 1.1 without reserved font names; the subsets keep their names, copyright and license
-records and remain under that license.
-
-Makepad joins the files a font lists, in order (LXGWWenKaiRegular.ttf and .ttf.2), so a subset
-is written back split the same way.
+Makepad's theme references two resources per Chinese weight. Keep those paths,
+but populate them with our static Noto Sans SC subsets, including the original
+copyright and SIL Open Font License records. Desktop builds load the same subsets.
+The retained characters cover GB2312, Big5 level 1, kana, symbols and the UI.
 
 Usage:
+  fonts.py generate <NotoSansSC-VF.ttf>  regenerate both bundled static subsets
   fonts.py apk <input.apk> <output.apk>   replace the fonts inside an unsigned APK
   fonts.py dir <makepad-dir>              replace them in an app bundle's makepad/ folder
 
@@ -182,6 +177,27 @@ def subset_font(data, codes):
     return out.getvalue()
 
 
+def generate(source):
+    """Pin both weights before shipping. Makepad needs static TrueType outlines."""
+    from fontTools.varLib.instancer import instantiateVariableFont
+    from fontTools.ttLib import TTFont
+
+    target = WORKSPACE / "fonts"
+    target.mkdir(exist_ok=True)
+    codes = character_sets()["chinese"]
+    data = subset_font(Path(source).read_bytes(), codes)
+    for weight, style in [(400, "Regular"), (600, "SemiBold")]:
+        font = TTFont(io.BytesIO(data), recalcTimestamp=False)
+        instantiateVariableFont(font, {"wght": weight}, inplace=True)
+        # Give each static face its own name. Retain copyright and license fields.
+        for name_id, value in [(1, "Arco Sans SC"), (2, style), (3, "ArcoSansSC-" + style),
+                               (4, "Arco Sans SC " + style), (6, "ArcoSansSC-" + style),
+                               (16, "Arco Sans SC"), (17, style)]:
+            font["name"].removeNames(nameID=name_id)
+            font["name"].setName(value, name_id, 3, 1, 1033)
+        font.save(target / f"ArcoSansSC-{style}.ttf")
+
+
 def subsets():
     """The replacement files: relative path below makepad/ -> bytes."""
     dirs = crate_dirs()
@@ -189,7 +205,11 @@ def subsets():
     files = {}
     for parts, charset in FONTS:
         paths = [dirs[crate] / "resources" / name for crate, name in parts]
-        data = subset_font(b"".join(path.read_bytes() for path in paths), sets[charset])
+        if charset == "chinese":
+            weight = "SemiBold" if "bold" in parts[0][0] else "Regular"
+            data = (WORKSPACE / "fonts" / f"ArcoSansSC-{weight}.ttf").read_bytes()
+        else:
+            data = subset_font(b"".join(path.read_bytes() for path in paths), sets[charset])
         # Written back in as many parts as Makepad joins: the tail goes to the later parts.
         tails = [path.stat().st_size for path in paths[1:]]
         cut = len(data) - sum(tails)
@@ -230,7 +250,9 @@ def rewrite_dir(makepad):
 
 
 def main(arguments):
-    if len(arguments) == 3 and arguments[0] == "apk":
+    if len(arguments) == 2 and arguments[0] == "generate":
+        generate(arguments[1])
+    elif len(arguments) == 3 and arguments[0] == "apk":
         rewrite_apk(arguments[1], arguments[2])
     elif len(arguments) == 2 and arguments[0] == "dir":
         rewrite_dir(arguments[1])

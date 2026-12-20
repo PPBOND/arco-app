@@ -31,7 +31,10 @@ use crate::{
         sheet,
         viewer::ImageViewerWidgetRefExt,
     },
-    state::{Active, AppAction, AppState, Confirm, PairForm, Picker, QuestionsDraft, Screen},
+    state::{
+        Active, AppAction, AppState, Confirm, PairForm, Picker, ProjectSort, QuestionsDraft,
+        Screen, Tab,
+    },
     style,
     workbench::WorkAction,
 };
@@ -82,6 +85,9 @@ live_design! {
     use crate::screens::git::*;
     use crate::screens::folders::*;
     use crate::screens::usage::*;
+    use crate::screens::changes::*;
+    use crate::screens::chrome::*;
+    use crate::screens::overview::*;
 
     App = {{App}} {
         ui: <Root> {
@@ -110,7 +116,7 @@ live_design! {
                             show_bg: true
                             draw_bg: { color: (ARCO_BG) }
                             <View> {
-                                width: Fill, height: 54
+                                width: Fill, height: 52
                                 padding: {left: 8, right: 8}
                                 spacing: 4
                                 align: {y: 0.5}
@@ -141,12 +147,12 @@ live_design! {
                                                 fn pixel(self) -> vec4 {
                                                     let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                                                     sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, self.rect_size.x * 0.5);
-                                                    sdf.fill(#F4F4F5);
+                                                    sdf.fill(#00000000);
                                                     return sdf.result;
                                                 }
                                             }
                                             <Icon> {
-                                                icon_walk: { width: 9, height: 9 }
+                                                icon_walk: { width: 9, height: Fit }
                                                 draw_icon: { svg_file: dep("crate://self/resources/icons/down.svg"), color: (ARCO_MUTED) }
                                             }
                                         }
@@ -162,23 +168,22 @@ live_design! {
                                 // Search, settings and the project menu, see `crate::workbench`.
                                 search = <GlassButton> {
                                     visible: false
-                                    icon_walk: { width: 17, height: 17 }
+                                    icon_walk: { width: Fit, height: 15 }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/search.svg") }
                                 }
                                 settings = <GlassButton> {
                                     visible: false
-                                    icon_walk: { width: 17, height: 17 }
+                                    icon_walk: { width: 16, height: Fit }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/settings.svg") }
                                 }
                                 more = <GlassButton> {
                                     visible: false
-                                    // The icon scales to its dots' own bounds.
-                                    icon_walk: { width: 18, height: 4 }
+                                    icon_walk: { width: 15, height: Fit }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/more.svg") }
                                 }
                                 files = <GlassButton> {
                                     visible: false
-                                    icon_walk: { width: 17, height: 17 }
+                                    icon_walk: { width: 16, height: Fit }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg") }
                                 }
                                 balance = <View> { width: 42, height: 42 }
@@ -211,8 +216,12 @@ live_design! {
                             folders = <FoldersScreen> { visible: false }
                             usage = <UsageScreen> { visible: false }
                             thread_usage = <UsageScreen> { visible: false, thread: true }
+                            changes = <ChangesScreen> { visible: false }
+                            overview = <OverviewScreen> { visible: false }
                         }
                     }
+                    // The top bar and the dock of a computer's tabs, over the tab on screen.
+                    chrome = <MainChrome> { visible: false }
                     // Menus and the rename field over any screen.
                     work_layer = <WorkLayer> {}
                     toast = <View> {
@@ -267,13 +276,8 @@ live_design! {
 
 app_main!(App);
 
-/// Everything the connection thread and pairing threads report back to the UI thread.
+/// Results the pairing threads report back to the UI thread.
 enum Inbound {
-    Net {
-        host_id: String,
-        generation: u64,
-        event: Box<NetEvent>,
-    },
     Paired {
         origin: HostOrigin,
         device_name: String,
@@ -297,6 +301,7 @@ enum Inbound {
 
 /// Parts of the app that are not drawn.
 struct Runtime {
+    device_model: Option<String>,
     data_dir: PathBuf,
     book: HostBook,
     secrets: Box<dyn SecretStore>,
@@ -355,6 +360,9 @@ pub struct App {
     /// The header is tinted for the grey settings page.
     #[rust]
     header_desk: bool,
+    /// The frame of a computer's tabs is on screen.
+    #[rust]
+    chrome_on: bool,
 }
 
 impl LiveRegister for App {
@@ -456,6 +464,7 @@ impl MatchEvent for App {
             .max_by_key(|host| host.last_connected_at.unwrap_or(host.paired_at))
             .map(|host| host.id.clone());
         self.runtime = Some(Runtime {
+            device_model: platform::device_model(cx),
             data_dir,
             book,
             secrets,
@@ -472,6 +481,11 @@ impl MatchEvent for App {
         });
         if let Some(host_id) = last {
             self.connect(&host_id);
+            // Automatic connection populates the launcher's shortcuts without
+            // navigating away. Explicit connection still opens the full list.
+            if self.state.active.is_some() {
+                self.state.reset_to(Screen::Hosts);
+            }
         }
         self.state.phone = platform::is_phone();
         platform::observe_lifecycle();
@@ -483,26 +497,15 @@ impl MatchEvent for App {
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
-        let active_id = self
-            .state
-            .active
+        let events = runtime
+            .connection
             .as_ref()
-            .map(|active| active.record.id.clone());
-        let mut events = Vec::new();
+            .map_or_else(Vec::new, Connection::take_events);
         let mut paired = Vec::new();
         let mut relay_codes = Vec::new();
         let mut relay_paired = Vec::new();
         while let Ok(message) = runtime.inbox.try_recv() {
             match message {
-                Inbound::Net {
-                    host_id,
-                    generation,
-                    event,
-                } => {
-                    if generation == runtime.generation && active_id.as_ref() == Some(&host_id) {
-                        events.push(*event);
-                    }
-                }
                 Inbound::Paired {
                     origin,
                     device_name,
@@ -534,10 +537,7 @@ impl MatchEvent for App {
                 || matches!(self.state.picker, Some(Picker::Request { .. }));
             let previous = watching.then(|| active.session.action_context());
             let controls = active.session.controls_revision();
-            let streaming = events.iter().all(|e| matches!(e, NetEvent::Event(server)
-                if matches!(**server, arco_mobile_core::proto::rpc::ServerEvent::Thread {
-                    event: arco_mobile_core::proto::ThreadEvent::TextDelta { .. }, ..
-                })));
+            let streaming = events.iter().all(NetEvent::is_text_delta);
             active.session.on_net_batch(events);
             // A gap or a backlog can enqueue a reopen even in a batch of deltas.
             text_only = streaming && controls == active.session.controls_revision()
@@ -790,7 +790,8 @@ impl App {
                     .as_ref()
                     .is_some_and(|active| active.record.id == host_id);
                 if connected {
-                    self.state.show(Screen::Projects);
+                    self.state.reset_to(Screen::Hosts);
+                    self.state.show(Tab::Sessions.screen());
                 } else {
                     self.connect(&host_id);
                 }
@@ -862,6 +863,30 @@ impl App {
                     self.state.collapsed.insert(project);
                 }
             }
+            AppAction::RefreshProjects => {
+                if let Some(s)=self.state.session_mut() && !s.loading_projects() { s.refresh(); }
+            }
+            AppAction::ToggleProjectSort => {
+                self.state.project_sort = match self.state.project_sort {
+                    ProjectSort::Recent => ProjectSort::Name,
+                    ProjectSort::Name => ProjectSort::Recent,
+                };
+                self.state.revision += 1;
+            }
+            AppAction::Tab(tab) => self.open_tab(tab),
+            AppAction::NewSession => self.new_session(),
+            AppAction::OpenOverview => {
+                if self.state.screen == Screen::Hosts && self.state.active.is_some() {
+                    self.state.show(Tab::Sessions.screen());
+                } else {
+                    self.open_tab(Tab::Sessions);
+                }
+            }
+            AppAction::OpenHosts => {
+                let leaving = self.state.screen;
+                crate::workbench::left(&mut self.state, leaving);
+                self.state.reset_to(Screen::Hosts);
+            }
             AppAction::MoreThreads => {
                 if let Some(session) = self.state.session_mut() {
                     session.more_threads();
@@ -924,6 +949,18 @@ impl App {
                     .session_mut()
                     .map(|session| session.cancel_queued(&queue_id));
                 self.report(result);
+            }
+            AppAction::LoadPictures {
+                host,
+                thread,
+                cwd,
+                paths,
+            } => {
+                if self.state.screen == Screen::Chat
+                    && let Some(active) = self.state.active.as_mut().filter(|a| a.record.id == host)
+                {
+                    active.session.load_chat_pictures(&thread, &cwd, &paths);
+                }
             }
             AppAction::LoadOlder => {
                 if let Some(session) = self.state.session_mut() {
@@ -1125,6 +1162,11 @@ impl App {
         if self.state.viewer.take().is_some() {
             self.ui.image_viewer(ids!(viewer)).release(cx);
         }
+        // As in Kettu, Back on another tab goes to the conversations first.
+        if self.state.tab().is_some_and(|tab| tab != Tab::Sessions) {
+            self.open_tab(Tab::Sessions);
+            return;
+        }
         let leaving = self.state.screen;
         if !self.state.go_back() {
             return;
@@ -1318,6 +1360,52 @@ impl App {
 
     // --- hosts ------------------------------------------------------------------------------
 
+    /// Shows a tab of the dock, and what it reads when it opens.
+    fn open_tab(&mut self, tab: Tab) {
+        let leaving = self.state.screen;
+        if !self.state.switch_tab(tab) {
+            return;
+        }
+        crate::workbench::left(&mut self.state, leaving);
+        let Some(session) = self.state.session_mut() else {
+            return;
+        };
+        match tab {
+            Tab::Archived => session.show_archived(None),
+            Tab::Sessions | Tab::Projects | Tab::Usage => {}
+        }
+    }
+
+    /// The dock's "+": a new conversation in the project worked in last, whose folder the
+    /// form can change.
+    fn new_session(&mut self) {
+        let Some(session) = self.state.session_mut() else {
+            return;
+        };
+        let project = session
+            .visible_projects()
+            .max_by_key(|project| {
+                project
+                    .last_root_activity_at
+                    .or(project.last_activity_at)
+                    .unwrap_or(0)
+            })
+            .map(|project| project.path.clone());
+        match project {
+            Some(project) => {
+                session.begin_new_thread(&project);
+                self.state.show(Screen::NewThread);
+            }
+            None => self.state.toast(
+                tr!(
+                    "电脑还没有向这台设备共享项目，先在电脑上打开一个项目。",
+                    "No projects are shared with this device yet. Open one on the computer first."
+                ),
+                true,
+            ),
+        }
+    }
+
     fn connect(&mut self, host_id: &str) {
         self.disconnect();
         let Some(runtime) = self.runtime.as_mut() else {
@@ -1364,20 +1452,11 @@ impl App {
             }
         };
         runtime.generation += 1;
-        let generation = runtime.generation;
-        let sender = runtime.sender.clone();
-        let tagged = record.id.clone();
-        let connection = Connection::start(
+        let connection = Connection::start_buffered(
             route,
             format!("arco-mobile/{}", env!("CARGO_PKG_VERSION")),
-            move |event| {
-                let _ = sender.send(Inbound::Net {
-                    host_id: tagged.clone(),
-                    generation,
-                    event: Box::new(event),
-                });
-                SignalToUI::set_ui_signal();
-            },
+            runtime.device_model.clone(),
+            SignalToUI::set_ui_signal,
         );
         let connection = match connection {
             Ok(connection) => connection,
@@ -1422,7 +1501,7 @@ impl App {
         self.state.active = Some(Active { record, session });
         self.state.expanded = Default::default();
         self.state.reset_to(Screen::Hosts);
-        self.state.show(Screen::Projects);
+        self.state.show(Tab::Sessions.screen());
         if let Some(problem) = problem {
             self.state.toast(problem, true);
         }
@@ -2346,13 +2425,15 @@ impl App {
             (Screen::Folders, ids!(screens.folders)),
             (Screen::Usage, ids!(screens.usage)),
             (Screen::ThreadUsage, ids!(screens.thread_usage)),
+            (Screen::Changes, ids!(screens.changes)),
+            (Screen::Overview, ids!(screens.overview)),
         ];
         for (candidate, id) in screens {
             self.ui.widget(id).set_visible(cx, candidate == screen);
         }
         let (title, subtitle) = self.titles();
         let width = self.ui.view(ids!(header)).area().rect(cx).size.x;
-        let available = if width > 0. { width - 140. } else { 180. };
+        let available = if width > 0. { width - 124. } else { 205. };
         // The conversation's title opens its menu; the chevron takes room from the title.
         let menu = screen == Screen::Chat
             && self
@@ -2363,10 +2444,20 @@ impl App {
         let available = if menu { available - 21. } else { available };
         let title = crate::text::one_line(&title, crate::text::columns(available, 12.));
         let subtitle = crate::text::one_line(&subtitle, crate::text::columns(available, 10.));
-        // The home screen draws its own top bar.
+        // The computers list draws its own top bar, and a computer's tabs have the frame's.
+        let tab = self.state.tab();
         self.ui
             .view(ids!(header))
-            .set_visible(cx, screen != Screen::Hosts);
+            .set_visible(cx, screen != Screen::Hosts && tab.is_none());
+        self.ui.widget(ids!(chrome)).set_visible(cx, tab.is_some());
+        if self.chrome_on != tab.is_some() {
+            self.chrome_on = tab.is_some();
+            // The tab starts under the frame's top bar.
+            let top = if self.chrome_on { 58.0 } else { 0.0 };
+            self.ui
+                .view(ids!(screens))
+                .apply_over(cx, live! { padding: { top: (top) } });
+        }
         style::set_label(cx, &self.ui.label(ids!(header.title)), &title);
         style::set_label(cx, &self.ui.label(ids!(header.subtitle)), &subtitle);
         self.ui
@@ -2576,6 +2667,8 @@ impl App {
             | Screen::Folders
             | Screen::Usage
             | Screen::ThreadUsage => crate::workbench::titles(&self.state, self.state.screen),
+            Screen::Changes => (tr!("变更", "Changes").to_owned(), host),
+            Screen::Overview => (tr!("总览", "Overview").to_owned(), host),
         }
     }
 }

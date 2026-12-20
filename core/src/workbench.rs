@@ -14,7 +14,7 @@ use arco_proto::{
     },
 };
 use serde::de::DeserializeOwned;
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
 
 use crate::rpc::{Failure, Reply};
 
@@ -33,6 +33,8 @@ pub const ARCHIVED_SCREEN: usize = 30;
 pub const LOG_PAGE: u32 = 100;
 /// Lines one blame request covers, the most the host returns.
 pub const BLAME_LINES: u32 = 2_000;
+/// Workflow runs in one explicitly requested page.
+pub const WORKFLOW_PAGE: usize = 10;
 
 /// The result type of a request this module answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,7 @@ pub enum WorkKind {
     Search,
     Project,
     ArchiveProject,
+    Workflows,
     Folders,
     Worktrees,
     Branches,
@@ -55,6 +58,7 @@ pub enum WorkReply {
     Project(Box<Project>),
     /// How many conversations `projects.archiveThreads` archived.
     ArchivedProject(u32),
+    Workflows(WorkflowPage),
     Folders(FsListResult),
     Worktrees(WorktreesResult),
     Branches(GitBranchesResult),
@@ -76,6 +80,7 @@ pub fn decode(kind: WorkKind, raw: Option<&RawValue>) -> Result<WorkReply, Failu
         WorkKind::ArchiveProject => {
             WorkReply::ArchivedProject(parse::<ProjectArchiveResult>(raw)?.archived_count)
         }
+        WorkKind::Workflows => WorkReply::Workflows(WorkflowPage::read(&parse(raw)?)?),
         WorkKind::Folders => WorkReply::Folders(parse(raw)?),
         WorkKind::Worktrees => WorkReply::Worktrees(parse(raw)?),
         WorkKind::Branches => WorkReply::Branches(parse(raw)?),
@@ -91,6 +96,7 @@ pub fn decode(kind: WorkKind, raw: Option<&RawValue>) -> Result<WorkReply, Failu
 pub struct Workbench {
     pub search: Search,
     pub archived: Archived,
+    pub workflows: Workflows,
     pub folders: Folders,
     pub git: Git,
     pub device: Device,
@@ -299,6 +305,105 @@ impl Archived {
     /// The list should read another page on its own: it found less than a screenful so far.
     pub(crate) fn wants_page(&self) -> bool {
         self.has_more() && self.threads.len() < ARCHIVED_SCREEN && self.pages < ARCHIVED_AUTO_PAGES
+    }
+}
+
+// --- workflow progress -----------------------------------------------------------------------
+
+/// One project's workflows while its progress sheet is open.
+#[derive(Debug, Clone, Default)]
+pub struct Workflows {
+    pub project: Option<String>,
+    pub runs: Vec<WorkflowRunView>,
+    pub next_before: Option<String>,
+    pub request: Option<u64>,
+    pub error: Option<String>,
+}
+
+/// The fields the phone displays or uses to open a step's conversation. The optional host
+/// reply is read from JSON until the shared protocol exports its workflow types.
+#[derive(Debug, Clone)]
+pub struct WorkflowRunView {
+    pub id: String,
+    project: String,
+    pub title: String,
+    pub status: String,
+    pub steps: Vec<WorkflowStepView>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkflowStepView {
+    pub title: String,
+    pub status: String,
+    pub thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkflowPage {
+    runs: Vec<WorkflowRunView>,
+    next_before: Option<String>,
+}
+
+impl WorkflowPage {
+    fn read(data: &Value) -> Result<Self, Failure> {
+        let runs = data["runs"]
+            .as_array()
+            .ok_or_else(|| Failure::Malformed("workflows.list".into()))?;
+        Ok(Self {
+            runs: runs.iter().take(WORKFLOW_PAGE).filter_map(WorkflowRunView::read).collect(),
+            next_before: nonempty(&data["nextBefore"]).map(str::to_owned),
+        })
+    }
+}
+
+impl WorkflowRunView {
+    fn read(run: &Value) -> Option<Self> {
+        const MAX_STEPS: usize = 50;
+        let template = &run["template"];
+        let states: HashMap<&str, &Value> = run["steps"]
+            .as_array()?
+            .iter()
+            .take(MAX_STEPS)
+            .filter_map(|state| Some((nonempty(&state["stepId"])?, state)))
+            .collect();
+        let steps = template["steps"]
+            .as_array()?
+            .iter()
+            .take(MAX_STEPS)
+            .filter_map(|step| {
+                let step_id = nonempty(&step["id"])?;
+                let state = states.get(step_id);
+                Some(WorkflowStepView {
+                    title: nonempty(&step["title"]).unwrap_or(step_id).to_owned(),
+                    status: state.and_then(|state| nonempty(&state["status"])).unwrap_or_default().into(),
+                    thread_id: state.and_then(|state| nonempty(&state["threadId"])).map(str::to_owned),
+                })
+            })
+            .collect();
+        Some(Self {
+            id: nonempty(&run["id"])?.to_owned(),
+            project: nonempty(&run["cwd"])?.to_owned(),
+            title: nonempty(&template["name"])?.to_owned(),
+            status: nonempty(&run["status"]).unwrap_or_default().into(),
+            steps,
+        })
+    }
+}
+
+fn nonempty(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.trim().is_empty())
+}
+
+impl Workflows {
+    pub(crate) fn add_page(&mut self, page: WorkflowPage, before: Option<&str>) {
+        if before.is_none() {
+            self.runs.clear();
+        }
+        let mut known: HashSet<String> = self.runs.iter().map(|run| run.id.clone()).collect();
+        self.runs.extend(page.runs.into_iter().filter(|run| {
+            self.project.as_deref() == Some(run.project.as_str()) && known.insert(run.id.clone())
+        }));
+        self.next_before = page.next_before.filter(|next| Some(next.as_str()) != before);
     }
 }
 

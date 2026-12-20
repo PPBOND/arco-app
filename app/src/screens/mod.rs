@@ -24,6 +24,10 @@ pub mod search;
 pub mod settings;
 // Every agent's limits and the open conversation's usage.
 pub mod usage;
+// The frame of a computer's tabs, its changes tab and the overview of its top bar.
+pub mod changes;
+pub mod chrome;
+pub mod overview;
 
 pub fn live_design(cx: &mut Cx) {
     sheet::live_design(cx);
@@ -46,6 +50,10 @@ pub fn live_design(cx: &mut Cx) {
     git::live_design(cx);
     folders::live_design(cx);
     usage::live_design(cx);
+    changes::live_design(cx);
+    // The overview reuses the rows of the home.
+    overview::live_design(cx);
+    chrome::live_design(cx);
 }
 
 /// Rows of `list` the user tapped (not dragged) in this batch of actions.

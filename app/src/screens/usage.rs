@@ -97,7 +97,7 @@ live_design! {
         width: Fill, height: Fit
         flow: Down, spacing: 4
         padding: {left: 20, right: 20, top: 8, bottom: 4}
-        headline = <LargeTitle> { width: Fill }
+        headline = <StrongText> { width: Fill }
         line_box = <View> {
             width: Fill, height: Fit
             line = <Label> {
@@ -354,12 +354,19 @@ live_design! {
         }
     }
 
-    UsageTail = <View> { width: Fill, height: 28 }
+    // Room for the last cards above the dock when the page is its tab.
+    UsageTail = <View> { width: Fill, height: 96 }
 
     // Every agent's limits, or with `thread: true` the open conversation's usage.
     pub UsageScreen = {{UsageScreen}} {
+        show_bg: true, draw_bg: {color: (ARCO_DESK)}
         width: Fill, height: Fill
         flow: Down
+        tab_title = <View> {
+            visible: false, width: Fill, height: 50
+            padding: {left: 20, right: 20}, align: {y:0.5}
+            caption = <LargeTitle> {}
+        }
         list = <PortalList> {
             width: Fill, height: Fill
             Hello = <UsageHello> {}
@@ -441,6 +448,9 @@ impl Widget for UsageScreen {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let as_tab = scope.data.get::<AppState>().is_some_and(|s| s.tab()==Some(crate::state::Tab::Usage));
+        self.view(ids!(tab_title)).set_visible(cx,as_tab);
+        if as_tab {set_label(cx,&self.label(ids!(tab_title.caption)),tr!("用量","Usage"));}
         let list_uid = self.portal_list(ids!(list)).widget_uid();
         while let Some(widget) = self.view.draw_walk(cx, scope, walk).step() {
             if widget.widget_uid() != list_uid {

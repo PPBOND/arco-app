@@ -11,9 +11,9 @@
 use makepad_widgets::*;
 
 pub mod chat_line;
-pub mod message_loading;
 pub mod message_markdown;
 pub mod messages;
+mod motion;
 pub mod prompt_input;
 pub mod theme;
 
@@ -23,7 +23,6 @@ pub fn live_design(cx: &mut Cx) {
     cx.link(live_id!(moly_kit_theme), live_id!(theme_moly_kit_light));
     makepad_code_editor::live_design(cx);
     message_markdown::live_design(cx);
-    message_loading::live_design(cx);
     chat_line::live_design(cx);
     messages::live_design(cx);
     prompt_input::live_design(cx);

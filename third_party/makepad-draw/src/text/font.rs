@@ -38,6 +38,7 @@ pub struct Font {
     id: FontId,
     rasterizer: Rc<RefCell<Rasterizer>>,
     face: FontFace,
+    supports_prefix_reuse: bool,
     ascender_fudge_in_ems: f32,
     descender_fudge_in_ems: f32,
     cached_glyph_outline_bounds_in_ems: RefCell<HashMap<GlyphId, Option<Rect<f32>>>>,
@@ -51,10 +52,12 @@ impl Font {
         ascender_fudge_in_ems: f32,
         descender_fudge_in_ems: f32,
     ) -> Self {
+        let supports_prefix_reuse = supports_prefix_reuse(face.as_ttf_parser_face());
         Self {
             id,
             rasterizer,
             face,
+            supports_prefix_reuse,
             ascender_fudge_in_ems,
             descender_fudge_in_ems,
             cached_glyph_outline_bounds_in_ems: RefCell::new(HashMap::new()),
@@ -71,6 +74,10 @@ impl Font {
 
     pub(super) fn rustybuzz_face(&self) -> &rustybuzz::Face<'_> {
         self.face.as_rustybuzz_face()
+    }
+
+    pub(super) fn supports_prefix_reuse(&self) -> bool {
+        self.supports_prefix_reuse
     }
 
     pub fn units_per_em(&self) -> f32 {
@@ -120,6 +127,9 @@ impl Font {
                 .insert(glyph_id, Some(bounds_in_ems));
             Some(bounds_in_ems)
         } else {
+            self.cached_glyph_outline_bounds_in_ems
+                .borrow_mut()
+                .insert(glyph_id, None);
             None
         }
     }
@@ -140,6 +150,37 @@ impl Font {
             .borrow_mut()
             .rasterize_glyph(self, glyph_id, dpxs_per_em)
     }
+
+    pub(super) fn prewarm_glyph(&self, glyph_id: GlyphId) -> bool {
+        self.rasterizer.borrow_mut().prewarm_glyph(self, glyph_id)
+    }
+}
+
+/// The pinned Rustybuzz's break flags cover ordinary OpenType positioning
+/// and substitution. Use the full shaping path for cursive attachment and AAT.
+fn supports_prefix_reuse(face: &ttf_parser::Face<'_>) -> bool {
+    use ttf_parser::gpos::PositioningSubtable;
+
+    let tables = face.tables();
+    if tables.kern.is_some()
+        || tables.kerx.is_some()
+        || tables.morx.is_some()
+        || tables.trak.is_some()
+    {
+        return false;
+    }
+    tables.gpos.is_none_or(|table| {
+        (0..table.lookups.len()).all(|index| {
+            table.lookups.get(index).is_some_and(|lookup| {
+                (0..lookup.subtables.len()).all(|index| {
+                    match lookup.subtables.get::<PositioningSubtable>(index) {
+                        Some(PositioningSubtable::Cursive(_)) | None => false,
+                        Some(_) => true,
+                    }
+                })
+            })
+        })
+    })
 }
 
 impl Eq for Font {}

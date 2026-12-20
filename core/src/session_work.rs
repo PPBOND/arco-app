@@ -10,7 +10,8 @@ use arco_proto::rpc::{
 
 use super::*;
 use crate::workbench::{
-    ARCHIVED_PAGE, BLAME_LINES, LOG_PAGE, SCOPED_SEARCH_LIMIT, SEARCH_LIMIT, WorkKind, WorkReply,
+    ARCHIVED_PAGE, BLAME_LINES, LOG_PAGE, SCOPED_SEARCH_LIMIT, SEARCH_LIMIT, WORKFLOW_PAGE,
+    WorkKind, WorkReply, Workflows,
 };
 
 /// What a reply of this module answers.
@@ -29,6 +30,10 @@ pub(super) enum WorkPending {
     Project {
         path: String,
         change: Change,
+    },
+    Workflows {
+        id: u64,
+        before: Option<String>,
     },
     Folders {
         generation: u64,
@@ -578,6 +583,7 @@ impl Session {
                     None => self.projects.push(*project),
                 }
                 self.refilter_lists();
+                self.ask_unread_changes();
                 if change == Change::Hide(false) {
                     // Its conversations left the home's lists while hidden: read them again.
                     self.refresh();
@@ -918,6 +924,86 @@ impl Session {
         self.touch();
     }
 
+    // --- workflow progress ---------------------------------------------------------------
+
+    pub fn show_workflows(&mut self, path: &str) {
+        self.close_workflows();
+        self.workbench.workflows.project = Some(path.to_owned());
+        self.refresh_workflows();
+    }
+
+    pub fn refresh_workflows(&mut self) {
+        self.request_workflows(None);
+    }
+
+    pub fn more_workflows(&mut self) {
+        if let Some(before) = self.workbench.workflows.next_before.clone() {
+            self.request_workflows(Some(before));
+        }
+    }
+
+    fn request_workflows(&mut self, before: Option<String>) {
+        let view = &self.workbench.workflows;
+        let Some(project) = view.project.as_ref() else {
+            return;
+        };
+        if view.request.is_some() {
+            return;
+        }
+        let error = if self.ready().is_err() {
+            Some(Refusal::Offline.to_string())
+        } else if !self.projects.iter().any(|entry| entry.path == *project && !entry.hidden) {
+            Some(tr!("这个项目已不在列表中。", "This project is no longer listed.").into())
+        } else {
+            None
+        };
+        if error.is_some() {
+            self.workbench.workflows.error = error;
+            self.touch();
+            return;
+        }
+
+        let params = serde_json::json!({
+            "projectPath": project,
+            "beforeId": before,
+            "limit": WORKFLOW_PAGE,
+        });
+        let id = self.next_id;
+        let view = &mut self.workbench.workflows;
+        view.request = Some(id);
+        view.error = None;
+        self.work_request(
+            "workflows.list",
+            &params,
+            Self::work_reply(WorkKind::Workflows),
+            WorkPending::Workflows { id, before },
+        );
+    }
+
+    pub fn close_workflows(&mut self) {
+        if let Some(id) = self.workbench.workflows.request {
+            self.pending.remove(&id);
+            self.outbox.retain(|outgoing| outgoing.id != id);
+        }
+        self.workbench.workflows = Workflows::default();
+        self.touch();
+    }
+
+    /// A host that does not answer this optional request must not leave the sheet loading.
+    pub fn workflows_timed_out(&mut self, id: u64) {
+        let view = &mut self.workbench.workflows;
+        if view.request == Some(id) {
+            self.pending.remove(&id);
+            self.outbox.retain(|outgoing| outgoing.id != id);
+            view.request = None;
+            view.error = Some(tr!(
+                "主机未返回工作流进度，可能尚未支持此功能。",
+                "The host did not answer. It may not support workflow progress."
+            ).into());
+            self.touch();
+        }
+    }
+
     // --- this phone ----------------------------------------------------------------------
 
     /// Asks the host how it lists this phone.
@@ -981,6 +1067,30 @@ impl Session {
                     Ok(WorkReply::Search(hits)) => work.search.hits = hits,
                     Err(failure) => work.search.error = Some(failure.to_string()),
                     Ok(_) => {}
+                }
+            }
+            WorkPending::Workflows { id, before } if work.workflows.request == Some(id) => {
+                let view = &mut work.workflows;
+                view.request = None;
+                match reply {
+                    Ok(WorkReply::Workflows(page)) => {
+                        view.add_page(page, before.as_deref());
+                    }
+                    Err(failure) if failure.code() == Some(ErrorCode::NotFound) => {
+                        view.error = Some(tr!(
+                            "这台主机暂不支持查看工作流进度。",
+                            "This host does not support workflow progress."
+                        ).into());
+                    }
+                    Err(Failure::Disconnected | Failure::NotSent) => {
+                        view.error = Some(Refusal::Offline.to_string());
+                    }
+                    _ => {
+                        view.error = Some(tr!(
+                            "无法读取工作流进度。",
+                            "Could not load workflow progress."
+                        ).into());
+                    }
                 }
             }
             WorkPending::Folders { generation } if generation == work.folders.generation => {

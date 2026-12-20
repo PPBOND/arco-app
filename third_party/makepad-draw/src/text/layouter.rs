@@ -404,7 +404,7 @@ struct Fitter {
     font_family: Rc<FontFamily>,
     font_size_in_lpxs: f32,
     lens: Vec<usize>,
-    widths_in_lpxs: Vec<f32>,
+    widths_in_lpxs: Option<Vec<f32>>,
 }
 
 impl Fitter {
@@ -419,25 +419,28 @@ impl Fitter {
             SegmentKind::Grapheme => grapheme_lens(&text),
             SegmentKind::PlainGrapheme => text.graphemes(true).map(|segment| segment.len()).collect(),
         };
-        let widths_in_lpxs: Vec<_> = lens
-            .iter()
-            .copied()
-            .scan(0, |state, len| {
-                let start = *state;
-                let end = start + len;
-                let segment = font_family.get_or_shape(text.substr(start..end));
-                let width_in_lpxs = segment.width_in_ems * font_size_in_lpxs;
-                *state = end;
-                Some(width_in_lpxs)
-            })
-            .collect();
         Self {
             text,
             font_family,
             font_size_in_lpxs,
             lens,
-            widths_in_lpxs,
+            widths_in_lpxs: None,
         }
+    }
+
+    fn measure_segments(&mut self) -> &[f32] {
+        self.widths_in_lpxs.get_or_insert_with(|| {
+            self.lens
+                .iter()
+                .copied()
+                .scan(0, |start, len| {
+                    let end = *start + len;
+                    let segment = self.font_family.get_or_shape(self.text.substr(*start..end));
+                    *start = end;
+                    Some(segment.width_in_ems * self.font_size_in_lpxs)
+                })
+                .collect()
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -449,48 +452,102 @@ impl Fitter {
     }
 
     fn fit(&mut self, wrap_width_in_lpxs: f32) -> Option<Rc<ShapedText>> {
+        if let Some(text) = self.fit_remaining(wrap_width_in_lpxs) {
+            self.consume(self.lens.len(), text.text.len());
+            return Some(text);
+        }
+        self.fit_prefix(wrap_width_in_lpxs)
+    }
+
+    fn fit_remaining(&mut self, wrap_width_in_lpxs: f32) -> Option<Rc<ShapedText>> {
+        let font_size = self.font_size_in_lpxs;
+        if self.lens.len() < 2
+            || !font_size.is_finite()
+            || font_size <= 0.0
+            || !wrap_width_in_lpxs.is_finite()
+            || self.text.len() as f32 > 4.0 * (wrap_width_in_lpxs / font_size)
+        {
+            return None;
+        }
+
+        // If every probe succeeds, the original search goes right from this
+        // midpoint. At stable boundaries its shaped prefixes are slices of the
+        // whole run, so nonnegative advances bound their widths by the full width.
+        let first_probe_count = (self.lens.len() + 2) / 2;
+        let first_probe_len: usize = self.lens[..first_probe_count].iter().sum();
+        let text = self.font_family.get_or_shape(self.text.clone());
+        if text.width_in_ems * font_size > wrap_width_in_lpxs
+            || first_probe_len <= text.last_unstable_prefix_break
+            || !text.glyphs.iter().all(|glyph| glyph.advance_in_ems >= 0.0)
+        {
+            return None;
+        }
+
+        // Preserve the old rejection based on separately shaped segments.
+        // Basic Han characters use the same script in every font pass. With
+        // one glyph per segment and all breaks safe, their advances are exact.
+        let estimated_width: f32 = if text.last_unstable_prefix_break == 0
+            && text.glyphs.len() == self.lens.len()
+            && self.text.chars().all(shaper::is_basic_han)
+        {
+            text.glyphs
+                .iter()
+                .map(|glyph| glyph.advance_in_ems * font_size)
+                .sum()
+        } else {
+            self.measure_segments()
+                .iter()
+                .try_fold(0.0, |sum, &width| (width >= 0.0).then_some(sum + width))?
+        };
+        (0.5 * estimated_width <= wrap_width_in_lpxs).then_some(text)
+    }
+
+    fn fit_prefix(&mut self, wrap_width_in_lpxs: f32) -> Option<Rc<ShapedText>> {
+        self.measure_segments();
+
         let mut min_count = 1;
         let mut max_count = self.lens.len() + 1;
-        let mut best_count = None;
+        let mut best_fit = None;
         while min_count < max_count {
             let mid_count = (min_count + max_count) / 2;
-            if self.can_fit(mid_count, wrap_width_in_lpxs) {
-                best_count = Some(mid_count);
+            if let Some(text) = self.shape_if_fits(mid_count, wrap_width_in_lpxs) {
+                best_fit = Some((mid_count, text));
                 min_count = mid_count + 1;
             } else {
                 max_count = mid_count;
             }
         }
-        if let Some(best_count) = best_count {
-            let best_len = self.lens[..best_count].iter().sum();
-            let best_text = self.font_family.get_or_shape(self.text.substr(0..best_len));
-            self.lens.drain(..best_count);
-            self.widths_in_lpxs.drain(..best_count);
-            self.text = self.text.substr(best_len..);
-            Some(best_text)
-        } else {
-            None
-        }
+        let (count, text) = best_fit?;
+        self.consume(count, text.text.len());
+        Some(text)
     }
 
-    fn can_fit(&self, count: usize, wrap_width_in_lpxs: f32) -> bool {
-        let len = self.lens[..count].iter().sum();
-        let estimated_width_in_lpxs: f32 = self.widths_in_lpxs[..count].iter().sum();
+    fn shape_if_fits(&self, count: usize, wrap_width_in_lpxs: f32) -> Option<Rc<ShapedText>> {
+        let estimated_width_in_lpxs: f32 =
+            self.widths_in_lpxs.as_ref().unwrap()[..count].iter().sum();
         if 0.5 * estimated_width_in_lpxs > wrap_width_in_lpxs {
-            return false;
+            return None;
         }
+        let len = self.lens[..count].iter().sum();
         let text = self.font_family.get_or_shape(self.text.substr(0..len));
         let actual_width_in_lpxs = text.width_in_ems * self.font_size_in_lpxs;
         if actual_width_in_lpxs > wrap_width_in_lpxs {
-            return false;
+            return None;
         }
-        true
+        Some(text)
+    }
+
+    fn consume(&mut self, count: usize, len: usize) {
+        self.lens.drain(..count);
+        if let Some(widths) = &mut self.widths_in_lpxs {
+            widths.drain(..count);
+        }
+        self.text = self.text.substr(len..);
     }
 
     fn pop_next_len(&mut self) -> usize {
-        let len = self.lens.remove(0);
-        self.widths_in_lpxs.remove(0);
-        self.text = self.text.substr(len..);
+        let len = self.next_len();
+        self.consume(1, len);
         len
     }
 }
@@ -774,6 +831,18 @@ impl LaidoutText {
     }
 
     pub fn selection_rects(&self, selection: Selection) -> Vec<SelectionRect> {
+        let mut rects = Vec::new();
+        self.for_each_selection_rect(selection, |r| rects.push(r));
+        rects
+    }
+
+    // TextFlow consumes each rectangle immediately. Keep the owned result above
+    // for callers that need it after the layout has been released.
+    pub(crate) fn for_each_selection_rect(
+        &self,
+        selection: Selection,
+        mut emit: impl FnMut(SelectionRect),
+    ) {
         let CursorPosition {
             row_index: start_row_index,
             x_in_lpxs: start_x_in_lpxs,
@@ -782,10 +851,9 @@ impl LaidoutText {
             row_index: end_row_index,
             x_in_lpxs: end_x_in_lpxs,
         } = self.cursor_to_position(selection.end());
-        let mut selection_rects = Vec::new();
         if start_row_index == end_row_index {
             let row = &self.rows[start_row_index];
-            selection_rects.push(SelectionRect {
+            emit(SelectionRect {
                 rect_in_lpxs: Rect::new(
                     Point::new(start_x_in_lpxs, row.origin_in_lpxs.y - row.ascender_in_lpxs),
                     Size::new(
@@ -798,7 +866,7 @@ impl LaidoutText {
         } else {
             let start_row = &self.rows[start_row_index];
             let end_row = &self.rows[end_row_index];
-            selection_rects.push(SelectionRect {
+            emit(SelectionRect {
                 rect_in_lpxs: Rect::new(
                     Point::new(
                         start_x_in_lpxs,
@@ -813,7 +881,7 @@ impl LaidoutText {
             });
             for row_index in start_row_index + 1..end_row_index {
                 let row = &self.rows[row_index];
-                selection_rects.push(SelectionRect {
+                emit(SelectionRect {
                     rect_in_lpxs: Rect::new(
                         Point::new(
                             row.origin_in_lpxs.x,
@@ -827,7 +895,7 @@ impl LaidoutText {
                     ascender_in_lpxs: row.ascender_in_lpxs
                 });
             }
-            selection_rects.push(SelectionRect {
+            emit(SelectionRect {
                 rect_in_lpxs: Rect::new(
                     Point::new(0.0, end_row.origin_in_lpxs.y - end_row.ascender_in_lpxs),
                     Size::new(
@@ -838,7 +906,6 @@ impl LaidoutText {
                 ascender_in_lpxs: end_row.ascender_in_lpxs,
             });
         }
-        selection_rects
     }
 }
 
@@ -898,6 +965,11 @@ impl LaidoutRow {
     }
 
     pub fn index_to_x_in_lpxs(&self, index: usize) -> f32 {
+        // Whole-run decorations always ask for the end. No grapheme starts
+        // there: the previous loop would traverse every cluster and return width.
+        if index >= self.text.len() {
+            return self.width_in_lpxs;
+        }
         use {super::slice::SliceExt, unicode_segmentation::UnicodeSegmentation};
 
         let mut glyph_groups = self
@@ -969,11 +1041,268 @@ impl LaidoutGlyph {
     pub fn rasterize(&self, dpx_per_em: f32) -> Option<RasterizedGlyph> {
         self.font.rasterize_glyph(self.id, dpx_per_em)
     }
+
+    /// Queue this glyph's outline for rasterization before it is drawn.
+    /// Returns false when the queue is full and the caller can retry later.
+    pub fn prewarm(&self) -> bool {
+        self.font.prewarm_glyph(self.id)
+    }
 }
 
 #[cfg(test)]
 mod arco_tests {
-    use super::{grapheme_lens, word_lens};
+    use super::*;
+
+    const CHAT_LINE: &str = "第 115 条测试消息，核对上下滚动。";
+
+    const TEST_FONT: &[u8] = include_bytes!("../../../../fonts/ArcoSansSC-Regular.ttf");
+
+    fn test_family() -> (Rc<FontFamily>, Rc<RefCell<shaper::Shaper>>) {
+        test_family_with_data([TEST_FONT.to_vec()])
+    }
+
+    fn test_family_with_data(
+        data: impl IntoIterator<Item = Vec<u8>>,
+    ) -> (Rc<FontFamily>, Rc<RefCell<shaper::Shaper>>) {
+        use crate::text::font_face::FontFace;
+
+        let mut settings = Settings::default().loader.rasterizer;
+        settings.grayscale_atlas_size = Size::new(8, 8);
+        settings.color_atlas_size = Size::new(8, 8);
+        let rasterizer = Rc::new(RefCell::new(Rasterizer::new(settings)));
+        let fonts: Rc<[Rc<Font>]> = data
+            .into_iter()
+            .enumerate()
+            .map(|(index, data)| {
+                Rc::new(Font::new(
+                    (index as u64 + 1).into(),
+                    rasterizer.clone(),
+                    FontFace::from_data_and_index(Rc::new(data), 0).unwrap(),
+                    0.0,
+                    0.0,
+                ))
+            })
+            .collect();
+        let shaper = Rc::new(RefCell::new(shaper::Shaper::new(shaper::Settings {
+            cache_size: 1024,
+        })));
+        (
+            Rc::new(FontFamily::new(1_u64.into(), shaper.clone(), fonts)),
+            shaper,
+        )
+    }
+
+    #[test]
+    fn fitting_han_shapes_only_the_full_run() {
+        let (family, shaper) = test_family();
+        let text = "测试消息核对上下滚动";
+        let mut fitter = Fitter::new(text.into(), family, 16.0, SegmentKind::Word);
+
+        assert_eq!(fitter.fit(320.0).unwrap().text.as_str(), text);
+        assert!(fitter.is_empty());
+        assert_eq!(shaper.as_ref().borrow().cached_shape_count(), 1);
+    }
+
+    #[test]
+    fn fitting_cold_chat_line_does_not_shape_search_prefixes() {
+        let (family, shaper) = test_family();
+        let mut fitter = Fitter::new(CHAT_LINE.into(), family, 16.0, SegmentKind::Word);
+        let standalone_segments = fitter.lens.len();
+
+        assert_eq!(fitter.fit(320.0).unwrap().text.as_str(), CHAT_LINE);
+        assert!(fitter.is_empty());
+        assert!(shaper.as_ref().borrow().cached_shape_count() <= standalone_segments + 1);
+    }
+
+    fn test_font_with_table(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut data = TEST_FONT.to_vec();
+        let table_count = u16::from_be_bytes([data[4], data[5]]) as usize;
+        let entry = 12
+            + 16 * data[12..]
+                .chunks_exact(16)
+                .take(table_count)
+                .position(|table| &table[..4] == tag)
+                .unwrap();
+        let offset = data.len().next_multiple_of(4);
+        data.resize(offset, 0);
+        data[entry + 8..entry + 12].copy_from_slice(&(offset as u32).to_be_bytes());
+        data[entry + 12..entry + 16].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        data.extend_from_slice(payload);
+        data
+    }
+
+    #[test]
+    fn fitting_chat_line_with_font_fallback_matches_prefix_search() {
+        let face = makepad_rustybuzz::ttf_parser::Face::parse(TEST_FONT, 0).unwrap();
+        let primary_chars = [' ', '1', '5'];
+        let group_count = primary_chars.len() as u32;
+        // One Windows Unicode cmap record with a format 12 subtable. Each
+        // group maps one character to the original glyph in the bundled font.
+        let mut cmap = vec![0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12, 0, 12, 0, 0];
+        cmap.extend(
+            [16 + 12 * group_count, 0, group_count]
+                .into_iter()
+                .flat_map(u32::to_be_bytes),
+        );
+        for ch in primary_chars {
+            let codepoint = ch as u32;
+            let glyph = face.glyph_index(ch).unwrap().0 as u32;
+            cmap.extend(
+                [codepoint, codepoint, glyph]
+                    .into_iter()
+                    .flat_map(u32::to_be_bytes),
+            );
+        }
+
+        let primary = test_font_with_table(b"cmap", &cmap);
+        let (family, shaper) = test_family_with_data([primary, TEST_FONT.to_vec()]);
+        let new_fitter = || Fitter::new(CHAT_LINE.into(), family.clone(), 16.0, SegmentKind::Word);
+        let mut fitter = new_fitter();
+        let wide = fitter.fit(320.0).unwrap();
+
+        assert!(fitter.is_empty());
+        assert_eq!(wide.text.as_str(), CHAT_LINE);
+        assert_eq!(wide.glyphs[0].font.id(), 2_u64.into());
+        assert!(wide.glyphs[1..6]
+            .iter()
+            .all(|glyph| glyph.font.id() == 1_u64.into()));
+        assert!(wide.glyphs[6..].len() > 1);
+        assert!(wide.glyphs[6..]
+            .iter()
+            .all(|glyph| glyph.font.id() == 2_u64.into()));
+
+        let standalone_segments = segments(CHAT_LINE)
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        assert!(shaper.as_ref().borrow().cached_shape_count() <= standalone_segments.len() + 1);
+        assert!(Rc::ptr_eq(&wide, &new_fitter().fit_prefix(320.0).unwrap()));
+
+        let mut fitter = new_fitter();
+        let mut original = new_fitter();
+        let mut row_count = 0;
+        while !original.is_empty() {
+            let expected = original.fit_prefix(96.0).unwrap();
+            let actual = fitter.fit(96.0).unwrap();
+            assert!(Rc::ptr_eq(&actual, &expected));
+            row_count += 1;
+        }
+        assert!(fitter.is_empty());
+        assert!(row_count > 1);
+    }
+
+    #[test]
+    fn negative_advance_preserves_the_original_prefix_search() {
+        let face = makepad_rustybuzz::ttf_parser::Face::parse(TEST_FONT, 0).unwrap();
+        let x = face.glyph_index('X').unwrap().0;
+
+        // A default-script kern feature with one SinglePos rule gives X a
+        // negative x advance. Keep the bundled font's glyphs and coverage.
+        #[rustfmt::skip]
+        let gpos = [
+            1, 0, 10, 30, 44,                              // GPOS header
+            1, 0x4446, 0x4c54, 8, 4, 0, 0, 0xffff, 1, 0, // DFLT Script and LangSys
+            1, 0x6b65, 0x726e, 8, 0, 1, 0,               // kern feature
+            1, 4, 1, 0, 1, 8,                            // LookupList and SinglePos lookup
+            1, 8, 4, (-4000i16) as u16, 1, 1, x,          // SinglePos rule and coverage
+        ];
+        let gpos: Vec<_> = gpos.into_iter().flat_map(u16::to_be_bytes).collect();
+        let (family, _) = test_family_with_data([test_font_with_table(b"GPOS", &gpos)]);
+        let text = Substr::from("W W W X");
+        let size = 16.0;
+        let width = 28.0;
+        let whole = family.get_or_shape(text.clone());
+        assert!(whole.glyphs.last().unwrap().advance_in_ems < 0.0);
+        assert!(whole.width_in_ems * size <= width);
+
+        let mut fitter = Fitter::new(text, family, size, SegmentKind::Word);
+        assert_eq!(fitter.fit(width).unwrap().text.as_str(), "W ");
+    }
+
+    #[test]
+    fn fitting_agrees_with_prefix_search() {
+        let (family, _) = test_family();
+        for input in [
+            CHAT_LINE,
+            "准备发到 nas4 做对比，还没（开始）跑。“好”",
+            "office AT AV https://example.com/a?b=1 a",
+            "1 2 (测试) e\u{301} 👩‍💻 文字",
+            "🫥 العربية لا A",
+        ] {
+            for kind in [
+                SegmentKind::Word,
+                SegmentKind::Grapheme,
+                SegmentKind::PlainGrapheme,
+            ] {
+                for width in [0.0, 8.0, 32.0, 97.0, 180.0, 320.0] {
+                    let mut fitter = Fitter::new(input.into(), family.clone(), 16.0, kind);
+                    let mut original = Fitter::new(input.into(), family.clone(), 16.0, kind);
+                    while !original.is_empty() {
+                        let actual = fitter.fit(width);
+                        let expected = original.fit_prefix(width);
+                        match (actual, expected) {
+                            (Some(actual), Some(expected)) => {
+                                assert!(
+                                    Rc::ptr_eq(&actual, &expected),
+                                    "{input:?}, {kind:?}, {width}"
+                                );
+                            }
+                            (None, None) => {
+                                assert_eq!(fitter.pop_next_len(), original.pop_next_len())
+                            }
+                            result => {
+                                panic!("different fit for {input:?}, {kind:?}, {width}: {result:?}")
+                            }
+                        }
+                    }
+                    assert!(fitter.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_selection_visits_the_same_rects_in_both_directions() {
+        let text = Substr::from("中文abcdef");
+        let rows = [(0, 6, 40.), (6, 9, 23.), (9, 12, 21.)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (start, end, width))| LaidoutRow {
+                origin_in_lpxs: Point::new(0., 12. + 18. * i as f32),
+                text: text.substr(start..end),
+                newline: false,
+                width_in_lpxs: width,
+                ascender_in_lpxs: 12.,
+                descender_in_lpxs: -4.,
+                line_gap_in_lpxs: 2.,
+                line_spacing_scale: 1.,
+                glyphs: Vec::new(),
+            })
+            .collect();
+        let laid = LaidoutText {
+            text,
+            rows,
+            size_in_lpxs: Size::new(40., 54.),
+        };
+        let start = Cursor {
+            index: 0,
+            prefer_next_row: false,
+        };
+        let end = Cursor {
+            index: laid.text.len(),
+            prefer_next_row: false,
+        };
+        // A glyphless row places both edges at width. Preserve this zero-width
+        // first rectangle for callers, even though the painter skips it.
+        for (anchor, cursor) in [(start, end), (end, start)] {
+            let sel = Selection { anchor, cursor };
+            let mut actual = Vec::new();
+            laid.for_each_selection_rect(sel, |r| {
+                actual.push((r.rect_in_lpxs.origin.y, r.rect_in_lpxs.size.width))
+            });
+            assert_eq!(actual, [(0., 0.), (18., 23.), (36., 21.)]);
+            assert_eq!(laid.selection_rects(sel).len(), 3);
+        }
+    }
 
     #[test]
     fn a_word_cut_between_graphemes_keeps_its_closing_mark() {

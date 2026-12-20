@@ -12,7 +12,7 @@ use crate::{
         menu,
         threads::{Line, fill_section, fill_session_row, lines, local_offset_ms},
     },
-    state::{AppAction, AppState},
+    state::{AppAction, AppState, Tab},
     style::{self, set_label},
     workbench::WorkAction,
 };
@@ -33,8 +33,17 @@ live_design! {
     }
 
     pub ArchivedScreen = {{ArchivedScreen}} {
+        show_bg:true, draw_bg:{color:(ARCO_DESK)}
         width: Fill, height: Fill
         flow: Down
+        // As a tab of the dock, under the frame's top bar, the page names itself.
+        tab_title = <View> {
+            visible: false, width: Fill, height: 50
+            padding: {left: 20, right: 20}
+            align: {y:0.5}, spacing: 8
+            text = <LargeTitle> {}
+            count = <MutedText> {}
+        }
         status = <View> {
             width: Fill, height: Fit
             padding: {left: 20, right: 20, top: 6, bottom: 4}
@@ -50,7 +59,8 @@ live_design! {
                 align: {x: 0.5}
                 more = <QuietButton> {}
             }
-            Tail = <View> { width: Fill, height: 24 }
+            // Room for the last rows above the dock.
+            Tail = <View> { width: Fill, height: 96 }
         }
     }
 }
@@ -103,6 +113,30 @@ impl Widget for ArchivedScreen {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if let Some(state) = scope.data.get::<AppState>() {
+            let as_tab = state.tab() == Some(Tab::Archived);
+            let title = self.view(ids!(tab_title));
+            title.set_visible(cx, as_tab);
+            if as_tab {
+                let count = state
+                    .session()
+                    .map_or(0, |session| session.workbench.archived.threads.len());
+                set_label(
+                    cx,
+                    &title.label(ids!(text)),
+                    tr!("归档", "Archive"),
+                );
+                set_label(
+                    cx,
+                    &title.label(ids!(count)),
+                    &if count > 0 {
+                        count.to_string()
+                    } else {
+                        String::new()
+                    },
+                );
+            }
+        }
         if let Some(session) = scope.data.get::<AppState>().and_then(AppState::session) {
             let archived = &session.workbench.archived;
             let text = if let Some(error) = &archived.error {
@@ -164,7 +198,7 @@ impl Widget for ArchivedScreen {
                         };
                         let row = list.item(cx, index, live_id!(Row));
                         // The two buttons take the room the time had.
-                        fill_session_row(cx, &row, thread, 20.0, width - 90.0);
+                        fill_session_row(cx, &row, thread, width - 80.0 - 90.0);
                         style::set_button(cx, &row.button(ids!(restore)), tr!("恢复", "Restore"));
                         self.drawn.insert(index, thread.id.clone());
                         row

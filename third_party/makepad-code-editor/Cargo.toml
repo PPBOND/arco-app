@@ -1,0 +1,16 @@
+# Makepad's code editor crate at the pinned revision, with the change described in README.md. The
+# workspace's `[patch]` puts it in place of the git copy; its own dependency stays the pinned git
+# crate, so every other Makepad crate keeps using it.
+[package]
+name = "makepad-code-editor"
+version = "1.0.0"
+edition = "2021"
+authors = ["Makepad <info@makepad.nl>"]
+description = "Makepad studio"
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/makepad/makepad/"
+repository = "https://github.com/makepad/makepad/"
+publish = false
+
+[dependencies]
+makepad-widgets = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }

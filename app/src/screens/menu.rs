@@ -4,7 +4,7 @@
 use arco_mobile_core::{
     proto::{ThreadStatus, ThreadSummary},
     session::Session,
-    tr,
+    tr, trf,
 };
 use makepad_widgets::*;
 
@@ -68,6 +68,14 @@ pub struct WorkLayer {
     /// What each menu row did when it was last drawn.
     #[rust]
     hits: Vec<SheetHit>,
+    /// The host and menu those hits belong to.
+    #[rust]
+    shown: Option<(String, Menu)>,
+    /// An unanswered workflow request while the sheet is visible.
+    #[rust]
+    waiting: Option<(String, u64)>,
+    #[rust]
+    workflow_timeout: Timer,
     /// The rename the field was filled for, so typing is not overwritten.
     #[rust]
     filled: Option<Renaming>,
@@ -78,18 +86,30 @@ pub struct WorkLayer {
 
 impl Widget for WorkLayer {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let open = scope
-            .data
-            .get::<AppState>()
-            .is_some_and(crate::workbench::has_overlay);
-        if !open {
+        let Some(state) = scope.data.get::<AppState>() else {
+            return;
+        };
+        let uid = self.widget_uid();
+        if self.workflow_timeout.is_event(event).is_some() {
+            self.workflow_timeout = Timer::default();
+            if let Some((host, id)) = self.waiting.take()
+                && workflow_request(state) == Some((host.as_str(), id))
+            {
+                cx.widget_action(
+                    uid,
+                    &scope.path,
+                    AppAction::Work(WorkAction::WorkflowsTimedOut(id)),
+                );
+            }
+        }
+        if !crate::workbench::has_overlay(state) {
             return;
         }
+        let menu_matches = self.same_menu(state);
         self.view.handle_event(cx, event, scope);
         let Event::Actions(actions) = event else {
             return;
         };
-        let uid = self.widget_uid();
         let mut intents = Vec::new();
         let close = || AppAction::Work(WorkAction::CloseOverlay);
         if self.view(ids!(menu.scrim)).finger_up(actions).is_some()
@@ -98,11 +118,22 @@ impl Widget for WorkLayer {
         {
             intents.push(close());
         }
-        let list = self.portal_list(ids!(menu.list));
-        for action in sheet::tapped_hits(&list, actions, &self.hits) {
-            // Every entry closes the menu first, also those the shell carries out.
-            intents.push(close());
-            intents.push(action);
+        if menu_matches {
+            let list = self.portal_list(ids!(menu.list));
+            for action in sheet::tapped_hits(&list, actions, &self.hits) {
+                if !matches!(
+                    action,
+                    AppAction::Work(
+                        WorkAction::RefreshWorkflows
+                            | WorkAction::MoreWorkflows
+                            | WorkAction::ShowWorkflow(_)
+                            | WorkAction::OpenWorkflowThread(_)
+                    )
+                ) {
+                    intents.push(close());
+                }
+                intents.push(action);
+            }
         }
         let field = self.text_input(ids!(field));
         if let Some(text) = field.changed(actions)
@@ -125,6 +156,12 @@ impl Widget for WorkLayer {
         let Some(state) = scope.data.get::<AppState>() else {
             return DrawStep::done();
         };
+        self.track_workflows_request(cx, state);
+        if !self.same_menu(state) {
+            self.shown = menu_identity(state).map(|(host, menu)| (host.to_owned(), menu.clone()));
+            self.hits.clear();
+            self.portal_list(ids!(menu.list)).set_first_id_and_scroll(0, 0.0);
+        }
         let rows = menu_rows(state);
         let menu = self.view(ids!(menu));
         menu.set_visible(cx, state.work.menu.is_some());
@@ -153,6 +190,23 @@ impl Widget for WorkLayer {
 }
 
 impl WorkLayer {
+    fn same_menu(&self, state: &AppState) -> bool {
+        self.shown.as_ref().map(|(host, menu)| (host.as_str(), menu)) == menu_identity(state)
+    }
+
+    fn track_workflows_request(&mut self, cx: &mut Cx, state: &AppState) {
+        let request = workflow_request(state);
+        if request != self.waiting.as_ref().map(|(host, id)| (host.as_str(), *id)) {
+            cx.stop_timer(self.workflow_timeout);
+            self.waiting = request.map(|(host, id)| (host.to_owned(), id));
+            self.workflow_timeout = if request.is_some() {
+                cx.start_timeout(8.0)
+            } else {
+                Timer::default()
+            };
+        }
+    }
+
     fn fill_prompt(&mut self, cx: &mut Cx2d, state: &AppState) {
         let prompt = state.work.prompt.as_ref();
         self.view(ids!(prompt)).set_visible(cx, prompt.is_some());
@@ -226,6 +280,18 @@ pub fn held(view: &ViewRef, actions: &Actions) -> bool {
         })
 }
 
+fn menu_identity(state: &AppState) -> Option<(&str, &Menu)> {
+    Some((state.active.as_ref()?.record.id.as_str(), state.work.menu.as_ref()?))
+}
+
+fn workflow_request(state: &AppState) -> Option<(&str, u64)> {
+    let (host, Menu::Workflows { project, .. }) = menu_identity(state)? else {
+        return None;
+    };
+    let view = &state.session()?.workbench.workflows;
+    (view.project.as_ref() == Some(project)).then_some((host, view.request?))
+}
+
 /// The menu's title and rows, when a menu is open.
 fn menu_rows(state: &AppState) -> Option<(String, Vec<SheetRow>)> {
     let menu = state.work.menu.as_ref()?;
@@ -250,7 +316,86 @@ fn menu_rows(state: &AppState) -> Option<(String, Vec<SheetRow>)> {
                 && session.list.project.as_deref() == Some(path.as_str());
             project_menu(session, path, on_page)
         }
+        Menu::Workflows { project, run } => workflow_menu(session, project, run.as_deref()),
     })
+}
+
+fn workflow_menu(session: &Session, project: &str, selected: Option<&str>) -> (String, Vec<SheetRow>) {
+    let view = &session.workbench.workflows;
+    let title = tr!("工作流进度", "Workflow progress").to_owned();
+    if view.project.as_deref() != Some(project) {
+        return (title, Vec::new());
+    }
+    if let Some(run) = selected.and_then(|id| view.runs.iter().find(|run| run.id == id)) {
+        let mut rows = vec![row(tr!("返回工作流", "Back to workflows"), WorkAction::ShowWorkflow(None))];
+        rows.extend(run.steps.iter().map(|step| {
+            let name = text::one_line(&step.title, 44);
+            let status = workflow_status(&step.status);
+            match &step.thread_id {
+                Some(id) => SheetRow::Link {
+                    title: name,
+                    value: status.to_owned(),
+                    danger: false,
+                    action: AppAction::Work(WorkAction::OpenWorkflowThread(id.clone())),
+                },
+                None => SheetRow::Note(format!("{name} · {status}")),
+            }
+        }));
+        return (text::one_line(&run.title, 40), rows);
+    }
+
+    let mut rows = Vec::new();
+    if view.request.is_some() {
+        rows.push(SheetRow::Note(tr!("正在读取工作流进度…", "Loading workflow progress…").into()));
+    } else {
+        rows.push(row(tr!("刷新", "Refresh"), WorkAction::RefreshWorkflows));
+        if let Some(error) = &view.error {
+            rows.push(SheetRow::Note(error.clone()));
+        } else if view.runs.is_empty() {
+            rows.push(SheetRow::Note(tr!("这个项目暂无工作流。", "No workflows for this project.").into()));
+        }
+    }
+    rows.extend(view.runs.iter().map(|run| {
+        let total = run.steps.len();
+        let done = run.steps.iter().filter(|step| step.status == "done").count();
+        let status = workflow_status(&run.status);
+        let title = text::one_line(&run.title, 44);
+        let detail = trf!(
+            "{status} · 已完成 {done}/{total} 步",
+            "{status} · {done}/{total} steps complete"
+        );
+        if view.request.is_some() {
+            SheetRow::Note(format!("{title} · {detail}"))
+        } else {
+            SheetRow::Choice {
+                title,
+                detail,
+                chosen: false,
+                danger: false,
+                action: AppAction::Work(WorkAction::ShowWorkflow(Some(run.id.clone()))),
+            }
+        }
+    }));
+    if view.request.is_none() && view.next_before.is_some() {
+        rows.push(row(tr!("加载更早的工作流", "Load earlier workflows"), WorkAction::MoreWorkflows));
+    }
+    (title, rows)
+}
+
+fn workflow_status(status: &str) -> &'static str {
+    match status {
+        "pending" => tr!("等待中", "Pending"),
+        "queued" => tr!("已排队", "Queued"),
+        "running" => tr!("运行中", "Running"),
+        "awaiting_input" => tr!("等待输入", "Awaiting input"),
+        "awaiting_decision" => tr!("等待决定", "Awaiting decision"),
+        "rejected" => tr!("已退回", "Sent back"),
+        "awaiting_fix" => tr!("等待修改", "Awaiting changes"),
+        "needs_attention" => tr!("需要处理", "Needs attention"),
+        "done" => tr!("已完成", "Done"),
+        "stopped" => tr!("已停止", "Stopped"),
+        _ => tr!("状态未知", "Unknown status"),
+    }
 }
 
 fn title_of(thread: &ThreadSummary) -> String {
@@ -368,6 +513,10 @@ fn project_menu(session: &Session, path: &str, on_page: bool) -> (String, Vec<Sh
         row(
             tr!("Git 历史", "Git history"),
             WorkAction::OpenGit(path.clone()),
+        ),
+        row(
+            tr!("工作流进度", "Workflow progress"),
+            WorkAction::OpenWorkflows(path.clone()),
         ),
         row(
             tr!("已归档会话", "Archived conversations"),

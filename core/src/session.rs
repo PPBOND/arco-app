@@ -36,7 +36,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    net::NetEvent,
+    net::{NetEvent, TextDeltas},
     random,
     rpc::{self, Failure, Reply, ReplyKind},
     timeline::{Applied, Timeline},
@@ -56,7 +56,7 @@ pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Image types sent inline as `image` blocks.
 pub const IMAGE_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 
-/// Queued thread events the UI applies one by one. A larger backlog, for example after the app
+/// Queued thread events the UI applies in a batch. A larger backlog, for example after the app
 /// sat in the background during a long reply, is dropped and the open thread reloads instead.
 pub const BACKLOG_LIMIT: usize = 2048;
 
@@ -365,7 +365,7 @@ pub struct OpenThread {
     /// Queued messages being delivered into the running turn.
     pub steering: HashSet<String>,
     pub option_change: Option<OptionChange>,
-    pub interrupting: bool,
+    interrupt_request: Option<u64>,
     // An active-turn send can become queued before the phone receives its queue event.
     sent_during_turn: bool,
     action_revision: u64,
@@ -378,9 +378,34 @@ pub struct OpenThread {
     generation: u64,
     /// Forks, history edits, side questions, find and the other operations of [`thread_ops`].
     pub ops: ThreadOps,
+    /// Only the project pictures currently in view, separate from the file browser.
+    pictures: HashMap<String, ChatPicture>,
 }
 
+#[derive(Debug, Clone)]
+pub enum ChatPicture {
+    Loading,
+    Ready { id: u64, data: Arc<str> },
+    Missing,
+    TooLarge,
+}
+
+pub const CHAT_PICTURES: usize = 4;
+
 impl OpenThread {
+    pub fn picture(&self, path: &str) -> Option<&ChatPicture> {
+        self.pictures.get(path)
+    }
+
+    fn picture_slots(&self) -> usize {
+        2usize.saturating_sub(
+            self.pictures
+                .values()
+                .filter(|v| matches!(v, ChatPicture::Loading))
+                .count(),
+        )
+    }
+
     fn new(id: String, generation: u64) -> Self {
         Self {
             id,
@@ -397,7 +422,7 @@ impl OpenThread {
             cancelling: HashSet::new(),
             steering: HashSet::new(),
             option_change: None,
-            interrupting: false,
+            interrupt_request: None,
             sent_during_turn: false,
             action_revision: 0,
             options_revision: 0,
@@ -405,6 +430,7 @@ impl OpenThread {
             relay: None,
             generation,
             ops: ThreadOps::new(generation),
+            pictures: HashMap::new(),
         }
     }
 
@@ -416,6 +442,10 @@ impl OpenThread {
                 arco_proto::ThreadStatus::Running | arco_proto::ThreadStatus::AwaitingInput
             )
         })
+    }
+
+    pub fn interrupting(&self) -> bool {
+        self.interrupt_request.is_some()
     }
 
     /// A fresh snapshot is on its way while an older one is on screen. Answers wait for it.
@@ -447,6 +477,7 @@ impl OpenThread {
     }
 
     fn apply_snapshot(&mut self, snapshot: ThreadOpenResult) {
+        self.pictures.clear();
         let timeline = Timeline::from_snapshot(snapshot.items, snapshot.seq, snapshot.has_more);
         self.responding.retain(|request_id| {
             timeline
@@ -610,6 +641,25 @@ pub struct Started {
     pub summary: ThreadSummary,
 }
 
+/// Each project's branch and uncommitted changes, for the changes tab.
+#[derive(Debug, Clone, Default)]
+pub struct Changes {
+    generation: u64,
+    /// By project path. What was read before stays until the new answer.
+    pub by_project: HashMap<String, ProjectChanges>,
+}
+
+/// One project's Git state as the changes tab shows it.
+#[derive(Debug, Clone)]
+pub enum ProjectChanges {
+    Loading,
+    Ready(GitStatusResult),
+    Failed(String),
+}
+
+/// Projects the changes tab asks about at most, the newest first.
+const CHANGES_LIMIT: usize = 40;
+
 /// The new-conversation form.
 #[derive(Debug, Clone, Default)]
 pub struct NewThread {
@@ -721,6 +771,16 @@ enum Pending {
     NewThreadGit {
         cwd: String,
     },
+    /// A project's Git state for the changes tab.
+    ProjectChanges {
+        cwd: String,
+        generation: u64,
+    },
+    ChatPicture {
+        generation: u64,
+        cwd: String,
+        path: String,
+    },
     Preview {
         generation: u64,
         path: String,
@@ -739,6 +799,7 @@ pub struct Session {
     next_id: u64,
     outbox: Vec<Outgoing>,
     home_generation: u64,
+    projects_failed: bool,
     pending: HashMap<u64, Pending>,
     link: Link,
     /// See [`Self::latency_ms`].
@@ -767,6 +828,7 @@ pub struct Session {
     pub recent: Vec<ThreadSummary>,
     pub thread: Option<OpenThread>,
     pub new_thread: NewThread,
+    pub changes: Changes,
     pub files: Files,
     /// Search, archived conversations, folders, Git history and this phone's pairing.
     pub workbench: crate::workbench::Workbench,
@@ -792,6 +854,7 @@ impl Session {
             next_id: 1,
             outbox: Vec::new(),
             home_generation: 0,
+            projects_failed: false,
             pending: HashMap::new(),
             link: Link::Connecting { attempt: 0 },
             latency_ms: None,
@@ -808,6 +871,7 @@ impl Session {
             recent: Vec::new(),
             thread: None,
             new_thread: NewThread::default(),
+            changes: Changes::default(),
             files: Files::default(),
             workbench: Default::default(),
             drafts: HashMap::new(),
@@ -905,11 +969,25 @@ impl Session {
         self.drafts.get(key)
     }
 
+    pub fn loading_projects(&self) -> bool {
+        self.pending.values().any(|p| matches!(p, Pending::Projects(generation) if *generation==self.home_generation))
+    }
+
+    pub fn projects_failed(&self) -> bool {
+        self.projects_failed
+    }
+
     /// Projects to list: hidden ones and missing folders are left out.
     pub fn visible_projects(&self) -> impl Iterator<Item = &Project> {
+        self.indexed_projects().map(|(_, project)| project)
+    }
+
+    /// Indexes belong to the current session revision only.
+    pub fn indexed_projects(&self) -> impl Iterator<Item = (usize, &Project)> {
         self.projects
             .iter()
-            .filter(|project| !project.hidden && project.exists)
+            .enumerate()
+            .filter(|(_, project)| !project.hidden && project.exists)
     }
 
     fn touch(&mut self) {
@@ -981,6 +1059,7 @@ impl Session {
             }
             NetEvent::Reply { id, result } => self.on_reply(id, result),
             NetEvent::Event(event) => self.on_event(*event),
+            NetEvent::TextDeltas(run) => self.on_text_deltas(&run),
             NetEvent::SkippedThreadEvent { thread_id, seq } => {
                 self.on_thread_event(&thread_id, seq, None);
             }
@@ -1010,25 +1089,33 @@ impl Session {
     /// [`BACKLOG_LIMIT`] thread events piled up, they are skipped and the open thread reloads
     /// from one snapshot instead; replies and other events are still applied in order.
     pub fn on_net_batch(&mut self, events: Vec<NetEvent>) {
-        let is_thread_event = |event: &NetEvent| match event {
-            NetEvent::SkippedThreadEvent { .. } => true,
-            NetEvent::Event(event) => matches!(**event, ServerEvent::Thread { .. }),
-            _ => false,
-        };
-        let backlog = events.iter().filter(|event| is_thread_event(event)).count();
-        if backlog <= BACKLOG_LIMIT {
-            for event in events {
+        let mut backlog = 0;
+        if events.iter().any(|event| {
+            backlog += event.thread_event_count();
+            backlog > BACKLOG_LIMIT
+        }) {
+            for event in events
+                .into_iter()
+                .filter(|event| event.thread_event_count() == 0)
+            {
                 self.on_net(event);
+            }
+            if self.thread.as_ref().is_some_and(|thread| !thread.loading) {
+                self.reopen_thread();
             }
             return;
         }
-        for event in events {
-            if !is_thread_event(&event) {
-                self.on_net(event);
+        let mut events = events.into_iter().peekable();
+        while let Some(mut event) = events.next() {
+            if event.is_text_delta() {
+                while events
+                    .peek()
+                    .is_some_and(|next| event.merge_text_delta(next))
+                {
+                    let _ = events.next();
+                }
             }
-        }
-        if self.thread.as_ref().is_some_and(|thread| !thread.loading) {
-            self.reopen_thread();
+            self.on_net(event);
         }
     }
 
@@ -1052,6 +1139,9 @@ impl Session {
         }
         self.retry_git();
         self.ask_new_thread_git();
+        if self.changes.generation > 0 {
+            self.ask_changes();
+        }
         self.recover_attempts();
     }
 
@@ -1387,6 +1477,9 @@ impl Session {
                 {
                     thread.action_revision += 1;
                 }
+                if thread.summary.as_ref().and_then(|s| s.cwd.as_ref()) != summary.cwd.as_ref() {
+                    thread.pictures.clear();
+                }
                 thread.summary = Some(summary.clone());
                 if !thread.is_active() {
                     thread.sent_during_turn = false;
@@ -1479,6 +1572,7 @@ impl Session {
     /// Loads a fresh snapshot while keeping the current one on screen. Used after a missed
     /// event, a reconnect, `app.resync` or `history_changed`.
     pub fn reopen_thread(&mut self) {
+        self.clear_interrupt();
         let generation = self.next_generation();
         let Some(thread) = self.thread.as_mut() else {
             return;
@@ -1490,7 +1584,6 @@ impl Session {
         thread.cancelling.clear();
         thread.responding.clear();
         thread.option_change = None;
-        thread.interrupting = false;
         thread.loading = true;
         thread.loading_older = false;
         let thread_id = thread.id.clone();
@@ -1581,6 +1674,24 @@ impl Session {
             .filter(|thread| thread.id == thread_id && thread.generation == generation)
     }
 
+    fn on_text_deltas(&mut self, run: &TextDeltas) {
+        let Some(thread) = self
+            .thread
+            .as_mut()
+            .filter(|thread| thread.id == run.thread_id)
+        else {
+            return;
+        };
+        let Some(timeline) = thread.timeline.as_mut() else {
+            return;
+        };
+        match timeline.apply_text_deltas(&run.item_id, run.first_seq, &run.text, &run.ends) {
+            Applied::Changed => self.revision += 1,
+            Applied::Gap if !thread.loading => self.reopen_thread(),
+            Applied::Stale | Applied::Gap => {}
+        }
+    }
+
     fn on_thread_event(&mut self, thread_id: &str, seq: u64, event: Option<ThreadEvent>) {
         let Some(thread) = self.thread.as_mut().filter(|thread| thread.id == thread_id) else {
             return;
@@ -1619,9 +1730,20 @@ impl Session {
         let summary_event = matches!(&event, Some(ThreadEvent::Summary { .. }));
         match event {
             Some(ThreadEvent::Summary { thread: summary }) => {
+                if !self.on_relay()
+                    && !matches!(
+                        summary.status,
+                        arco_proto::ThreadStatus::Running | arco_proto::ThreadStatus::AwaitingInput
+                    )
+                {
+                    self.clear_interrupt();
+                }
                 self.merge_summaries(vec![summary]);
             }
             Some(ThreadEvent::Options { options }) => {
+                if thread.options == options {
+                    return;
+                }
                 thread.options = options;
                 thread.options_revision += 1;
             }
@@ -1762,6 +1884,7 @@ impl Session {
             }
             ServerEvent::ProjectsUpdated { projects } => {
                 self.projects = projects;
+                self.ask_unread_changes();
                 self.touch();
             }
             _ => {}
@@ -1835,6 +1958,7 @@ impl Session {
                 if generation != self.home_generation {
                     return;
                 }
+                self.projects_failed = !matches!(result,Ok(Reply::Projects(_)));
                 if let Ok(Reply::Projects(result)) = result {
                     self.projects = result.projects;
                     let active = std::mem::take(&mut self.active);
@@ -1847,6 +1971,7 @@ impl Session {
                         .into_iter()
                         .filter(|summary| self.is_visible_root(summary))
                         .collect();
+                    self.ask_unread_changes();
                 }
             }
             Pending::Active(generation) => {
@@ -1898,12 +2023,13 @@ impl Session {
                 generation,
                 thread_id,
             } => {
-                if self.current_thread(&thread_id, generation).is_none() {
+                let Some(thread) = self.current_thread(&thread_id, generation) else {
+                    return;
+                };
+                if thread.interrupt_request != Some(id) {
                     return;
                 }
-                if let Some(thread) = self.thread.as_mut().filter(|thread| thread.id == thread_id) {
-                    thread.interrupting = false;
-                }
+                thread.interrupt_request = None;
                 if let Err(failure) = result {
                     self.notify(
                         NoticeKind::Error,
@@ -2004,10 +2130,17 @@ impl Session {
                     return;
                 };
                 guards.refreshing = false;
+                let mut turn_changed = false;
                 if let Ok(Reply::RelayActions(actions)) = result {
+                    turn_changed = guards.incarnation != actions.incarnation
+                        || guards.turn_id != actions.turn_id;
                     guards.replace(*actions);
                 }
-                if std::mem::take(&mut guards.again) {
+                let again = std::mem::take(&mut guards.again);
+                if turn_changed {
+                    self.clear_interrupt();
+                }
+                if again {
                     self.refresh_guards();
                 }
             }
@@ -2067,6 +2200,18 @@ impl Session {
                     Ok(_) => {}
                 }
             }
+            Pending::ProjectChanges { cwd, generation } => {
+                if generation != self.changes.generation {
+                    return;
+                }
+                let changes = match result {
+                    Ok(Reply::GitStatus(status)) => ProjectChanges::Ready(status),
+                    Ok(_) => return,
+                    Err(failure) => ProjectChanges::Failed(failure.to_string()),
+                };
+                self.changes.by_project.insert(cwd, changes);
+                self.touch();
+            }
             Pending::NewThreadGit { cwd } => {
                 if self.new_thread.git_asked != Some(id)
                     || self.new_thread.cwd.as_deref() != Some(cwd.as_str())
@@ -2090,6 +2235,39 @@ impl Session {
                     Err(failure) => self.files.error = Some(failure.to_string()),
                     Ok(_) => {}
                 }
+            }
+            Pending::ChatPicture {
+                generation,
+                cwd,
+                path,
+            } => {
+                use arco_proto::rpc::FilePreviewContent;
+                let Some(thread) = self.thread.as_mut().filter(|t| {
+                    t.generation == generation
+                        && t.summary.as_ref().and_then(|s| s.cwd.as_ref()) == Some(&cwd)
+                }) else {
+                    return;
+                };
+                let picture = match result {
+                    Ok(Reply::File(file)) if file.size_bytes > 4 * 1024 * 1024 => {
+                        ChatPicture::TooLarge
+                    }
+                    Ok(Reply::File(file)) => match file.content {
+                        FilePreviewContent::Image { mime_type, base64 }
+                            if IMAGE_TYPES.contains(&mime_type.as_str())
+                                && !base64.is_empty()
+                                && base64.len() <= 5_592_408 =>
+                        {
+                            ChatPicture::Ready {
+                                id,
+                                data: base64.into(),
+                            }
+                        }
+                        _ => ChatPicture::Missing,
+                    },
+                    _ => ChatPicture::Missing,
+                };
+                thread.pictures.insert(path, picture);
             }
             Pending::Preview { generation, path } => {
                 let Some(preview) =
@@ -2746,12 +2924,13 @@ impl Session {
     pub fn interrupt(&mut self) -> Result<(), Refusal> {
         self.ready()?;
         let relay = self.on_relay();
+        let id = self.next_id;
         let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
         thread.check_write()?;
         if !relay && !thread.is_active() {
             return Err(Refusal::NotPending);
         }
-        if thread.interrupting {
+        if thread.interrupting() {
             return Err(Refusal::Busy);
         }
         let thread_id = thread.id.clone();
@@ -2768,7 +2947,7 @@ impl Session {
         } else {
             None
         };
-        thread.interrupting = true;
+        thread.interrupt_request = Some(id);
         let pending = Pending::Interrupt {
             generation: thread.generation,
             thread_id: thread_id.clone(),
@@ -2782,6 +2961,19 @@ impl Session {
         }
         self.touch();
         Ok(())
+    }
+
+    /// A stop only belongs to the turn for which the user requested it. Drop an unsent
+    /// request once that turn is gone and ignore any answer to an already forwarded one.
+    fn clear_interrupt(&mut self) {
+        if let Some(id) = self
+            .thread
+            .as_mut()
+            .and_then(|thread| thread.interrupt_request.take())
+        {
+            self.pending.remove(&id);
+            self.outbox.retain(|outgoing| outgoing.id != id);
+        }
     }
 
     /// Removes one waiting message from the open thread's queue. The host checks that this
@@ -3072,6 +3264,77 @@ impl Session {
         );
     }
 
+    /// Asks for the branch and the uncommitted changes of the projects the home lists, the
+    /// newest first, for the changes tab. What was read before shows until the new answers.
+    /// Offline it only marks the tab as open: the next connection asks.
+    pub fn ask_changes(&mut self) {
+        self.changes.generation += 1;
+        if self.ready().is_err() {
+            return;
+        }
+        for cwd in self.changes_paths() {
+            self.changes
+                .by_project
+                .entry(cwd.clone())
+                .or_insert(ProjectChanges::Loading);
+            self.ask_project_changes(cwd);
+        }
+        self.touch();
+    }
+
+    /// Once the changes tab was open, asks about the projects that came into its list without
+    /// an answer, such as those of a list that arrived after the tab opened.
+    fn ask_unread_changes(&mut self) {
+        if self.changes.generation == 0 || self.ready().is_err() {
+            return;
+        }
+        let unread: Vec<String> = self
+            .changes_paths()
+            .into_iter()
+            .filter(|path| !self.changes.by_project.contains_key(path))
+            .collect();
+        if unread.is_empty() {
+            return;
+        }
+        for cwd in unread {
+            self.changes
+                .by_project
+                .insert(cwd.clone(), ProjectChanges::Loading);
+            self.ask_project_changes(cwd);
+        }
+        self.touch();
+    }
+
+    /// The projects the changes tab asks about: those the home lists, the newest first, at most
+    /// `CHANGES_LIMIT`.
+    fn changes_paths(&self) -> Vec<String> {
+        let mut projects: Vec<&Project> = self.visible_projects().collect();
+        projects.sort_by_key(|project| {
+            std::cmp::Reverse(
+                project
+                    .last_root_activity_at
+                    .or(project.last_activity_at)
+                    .unwrap_or(0),
+            )
+        });
+        projects
+            .into_iter()
+            .take(CHANGES_LIMIT)
+            .map(|project| project.path.clone())
+            .collect()
+    }
+
+    fn ask_project_changes(&mut self, cwd: String) {
+        let params = WorkspacePathParams { cwd: cwd.clone() };
+        let generation = self.changes.generation;
+        self.request(
+            "workspace.gitStatus",
+            &params,
+            ReplyKind::GitStatus,
+            Pending::ProjectChanges { cwd, generation },
+        );
+    }
+
     fn pick_default_agent(&mut self) {
         let usable = |agent: &&AgentInfo| agent.installed && agent.error.is_none();
         let agent = self
@@ -3278,6 +3541,63 @@ impl Session {
             ReplyKind::GitStatus,
             Pending::GitStatus { generation },
         );
+    }
+
+    /// Keep at most two file reads in flight. Offscreen replies free their slot on the next draw.
+    pub fn wants_chat_pictures(&self, paths: &[String]) -> bool {
+        self.thread.as_ref().is_some_and(|t| {
+            !t.loading
+                && self.ready().is_ok()
+                && t.picture_slots() > 0
+                && paths
+                    .iter()
+                    .take(CHAT_PICTURES)
+                    .any(|p| !t.pictures.contains_key(p) && crate::media::relative_image(p))
+        })
+    }
+
+    pub fn load_chat_pictures(&mut self, thread_id: &str, cwd: &str, paths: &[String]) {
+        if !self.wants_chat_pictures(paths) {
+            return;
+        }
+        let Some(thread) = self.thread.as_mut().filter(|t| {
+            t.id == thread_id && t.summary.as_ref().and_then(|s| s.cwd.as_deref()) == Some(cwd)
+        }) else {
+            return;
+        };
+        let generation = thread.generation;
+        let visible = &paths[..paths.len().min(CHAT_PICTURES)];
+        thread
+            .pictures
+            .retain(|p, v| visible.contains(p) || matches!(v, ChatPicture::Loading));
+        let mut slots = thread.picture_slots();
+        let mut requests = Vec::new();
+        for path in visible {
+            if slots > 0
+                && !thread.pictures.contains_key(path)
+                && crate::media::relative_image(path)
+            {
+                thread.pictures.insert(path.clone(), ChatPicture::Loading);
+                requests.push(path.clone());
+                slots -= 1;
+            }
+        }
+        for path in requests {
+            let params = WorkspaceFileParams {
+                cwd: cwd.to_owned(),
+                path: path.clone(),
+            };
+            self.request(
+                "workspace.readFile",
+                &params,
+                ReplyKind::File,
+                Pending::ChatPicture {
+                    generation,
+                    cwd: cwd.to_owned(),
+                    path,
+                },
+            );
+        }
     }
 
     /// Shows a read-only preview of a file in the browsed project.

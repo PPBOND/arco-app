@@ -2,8 +2,8 @@
 //!
 //! A snapshot from `threads.open` holds the newest page and the `seq` it was taken at. Events with
 //! a higher `seq` are applied in order; a gap means some were missed and the caller reopens.
-//! Streaming text is appended in place, so a long reply costs one append per delta instead of a
-//! copy of the history. Older pages are prepended without disturbing the items already shown.
+//! Adjacent text deltas append in place with one update per run. Older pages are prepended
+//! without disturbing the items already shown.
 //!
 //! The loaded items are one contiguous range of the history, from the paging cursor to the newest
 //! item. An event about an item older than that range (another device answering an old request,
@@ -208,6 +208,28 @@ impl Timeline {
             | ThreadEvent::Usage { .. }
             | ThreadEvent::Queue { .. } => {}
         }
+        Applied::Changed
+    }
+
+    /// Applies consecutive text events in one append and keeps only the suffix after
+    /// the current sequence. The offsets are UTF-8 boundaries in the joined text.
+    pub(crate) fn apply_text_deltas(
+        &mut self,
+        item_id: &str,
+        first: u64,
+        text: &str,
+        ends: &[usize],
+    ) -> Applied {
+        let last = first + (ends.len() - 1) as u64;
+        if last <= self.seq {
+            return Applied::Stale;
+        }
+        if first > self.seq + 1 {
+            return Applied::Gap;
+        }
+        let start = self.seq.checked_sub(first).map_or(0, |i| ends[i as usize]);
+        self.seq = last;
+        self.append_text(item_id, &text[start..]);
         Applied::Changed
     }
 

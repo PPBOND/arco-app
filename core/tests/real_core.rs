@@ -792,7 +792,7 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
     restarted.until("phone interrupted desktop", |s| {
         s.thread
             .as_ref()
-            .is_some_and(|t| !t.is_active() && !t.interrupting)
+            .is_some_and(|t| !t.is_active() && !t.interrupting())
     });
     restarted.connection.shutdown();
 
@@ -961,6 +961,51 @@ fn paired_phone(fixture: &mut Fixture, desk: &mut Desk) -> (Phone, HostOrigin, S
             && session.agents.iter().any(|agent| agent.id == "fake")
     });
     (phone, link.origin, credential)
+}
+
+#[test]
+#[ignore = "needs ARCO_CORE_FIXTURE; see the module docs"]
+fn project_picture_round_trips_over_the_phone_connection() {
+    use arco_mobile_core::{media, session::ChatPicture};
+    let mut fixture = Fixture::start();
+    let mut desk = Desk::connect(&fixture);
+    let (mut phone, _, _) = paired_phone(&mut fixture, &mut desk);
+    phone.session.open_thread("fake:history");
+    phone.until("history snapshot", |s| {
+        s.thread.as_ref().is_some_and(|t| t.timeline.is_some())
+    });
+    let cwd = phone
+        .session
+        .thread
+        .as_ref()
+        .unwrap()
+        .summary
+        .as_ref()
+        .unwrap()
+        .cwd
+        .clone()
+        .unwrap();
+    let file = PathBuf::from(&cwd).join("build/share/chart.png");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let bytes = media::decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=").unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    let path = media::image_path(&cwd, &file.to_string_lossy().replace('\\', "/")).unwrap();
+    phone
+        .session
+        .load_chat_pictures("fake:history", &cwd, std::slice::from_ref(&path));
+    phone.until("project picture", |s| {
+        !matches!(
+            s.thread.as_ref().unwrap().picture(&path),
+            Some(ChatPicture::Loading)
+        )
+    });
+    let Some(ChatPicture::Ready { data, .. }) =
+        phone.session.thread.as_ref().unwrap().picture(&path)
+    else {
+        panic!("project picture unavailable");
+    };
+    assert!(media::decode(data).unwrap() == bytes);
+    assert!(phone.session.files.preview.is_none());
 }
 
 /// Starts a conversation with `text`, approves the fake agent's request and waits for the turn

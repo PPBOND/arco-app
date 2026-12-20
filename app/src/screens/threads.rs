@@ -110,7 +110,10 @@ live_design! {
         <View> {
             width: 20, height: 20
             align: {x: 0.5, y: 0.5}
-            mark = <AgentMark> {}
+            <Icon> {
+                icon_walk: {width: 16,height: Fit}
+                draw_icon: {svg_file: dep("crate://self/resources/icons/nav-chats.svg"),color:(ARCO_MUTED)}
+            }
         }
         title = <Label> {
             width: Fill
@@ -487,7 +490,7 @@ impl Widget for ThreadsScreen {
                             continue;
                         };
                         let row = list.item(cx, index, live_id!(Row));
-                        fill_session_row(cx, &row, thread, 20.0, width);
+                        fill_session_row(cx, &row, thread, width - 80.0);
                         self.drawn.insert(index, thread.id.clone());
                         row.draw_all(cx, &mut Scope::empty());
                     }
@@ -564,20 +567,15 @@ pub fn fill_agent_mark(cx: &mut Cx2d, mark: &ViewRef, agent_id: &str) {
     set_label(cx, &mark.label(ids!(letter)), &letter);
 }
 
-/// One conversation row, Kettu's tree row: `indent` is where the agent slot starts (50 inside a
-/// project of the home tree, 20 on the project page) and `width` is the list's. The title reads
-/// as one line, as in the desktop's sidebar. The right side says "Waiting", runs the dot
-/// matrix, says "Failed", or gives the time.
+/// The caller accounts for insets, icon and gaps in the row template. Keep
+/// room for the trailing time or state without applying layout on every bind.
 pub fn fill_session_row(
     cx: &mut Cx2d,
     row: &WidgetRef,
     thread: &ThreadSummary,
-    indent: f64,
-    width: f64,
+    content_width: f64,
 ) {
-    row.apply_over(cx, live! { padding: { left: (indent) } });
-    // The agent slot, the gaps and the state or time on the right take the rest.
-    let columns = text::columns(width - indent - 20.0 - 20.0 - 20.0 - 64.0, 11.25);
+    let columns = text::columns(content_width - 64.0, 11.25);
     let title = text::one_line(&thread.title, columns);
     let title = if title.is_empty() {
         tr!("未命名会话", "Untitled").to_owned()
@@ -585,7 +583,7 @@ pub fn fill_session_row(
         title
     };
     set_label(cx, &row.label(ids!(title)), &title);
-    fill_agent_mark(cx, &row.view(ids!(mark)), &thread.agent_id);
+
     let waiting = thread.status == ThreadStatus::AwaitingInput;
     let running = thread.status == ThreadStatus::Running;
     // Like the desktop's sidebar: a failure is marked until it was viewed.

@@ -18,7 +18,6 @@ live_design! {
     use link::shaders::*;
 
     use crate::kit::message_markdown::*;
-    use crate::kit::message_loading::*;
     use crate::style::*;
 
     // A picture in a message. Its size follows the picture; a tap opens it full screen, where
@@ -44,17 +43,17 @@ live_design! {
 
     // The user's text in the bubble: on its own a rounded bubble; a long message is several of
     // these, square where they meet (see `fill_user_part`).
-    pub UserBubbleFont = <THEME_FONT_REGULAR> { font_size: 11.6, line_spacing: 1.52 }
+    pub UserBubbleFont = <ConversationBody> {}
 
     UserBubble = <View> {
         width: Fit, height: Fit
         bubble = <View> {
             width: Fit, height: Fit,
-            padding: {left: 14, right: 14, top: 10, bottom: 10}
+            padding: {left: 13, right: 13, top: 9, bottom: 9}
             show_bg: true
             draw_bg: {
-                color: (ARCO_SUBTLE)
-                uniform radius: 10.0
+                color: #EDF2FA
+                uniform radius: 9.0
                 // 1.0 where this part of a long message meets the part above or below.
                 instance joined_top: 0.0
                 instance joined_bottom: 0.0
@@ -92,7 +91,7 @@ live_design! {
     pub UserLine = {{ChatLine}} <View> {
         width: Fill, height: Fit,
         flow: Down, spacing: 6
-        padding: {left: 72, right: 16, top: 12, bottom: 6},
+        padding: {left: 54, right: 18, top: 10, bottom: 7},
         align: {x: 1.0}
         images = <View> {
             visible: false
@@ -122,7 +121,7 @@ live_design! {
     pub UserPart = {{ChatLine}} <View> {
         width: Fill, height: Fit,
         flow: Down, spacing: 6
-        padding: {left: 72, right: 16, top: 0, bottom: 0},
+        padding: {left: 54, right: 18, top: 0, bottom: 0},
         align: {x: 1.0}
         bubble_box = <UserBubble> {}
         files_box = <View> {
@@ -138,15 +137,24 @@ live_design! {
         }
     }
 
-    // The agent's answer as plain text, its pictures under it.
+    ProjectPicture = <View> {
+        visible: false
+        width: Fill, height: Fit
+        flow: Down
+        linked = <ThumbSlot> {}
+        hint = <View> {
+            width: Fill, height: Fit
+            text = <SmallText> { draw_text: { color: (ARCO_MUTED) } }
+        }
+    }
+
+    // Every part of a reply uses the same Markdown widget and full available width.
     pub AgentLine = {{ChatLine}} <View> {
         width: Fill, height: Fit,
         flow: Down, spacing: 8
-        padding: {left: 16, right: 16, top: 8, bottom: 6},
-        body = <View> {
-            width: Fill, height: Fit
-            markdown = <MessageMarkdown> {}
-        }
+        padding: {left: 18, right: 18, top: 9, bottom: 7},
+        markdown = <MessageMarkdown> {}
+        project_picture = <ProjectPicture> {}
         images = <View> {
             visible: false
             width: Fill, height: Fit
@@ -163,35 +171,14 @@ live_design! {
         }
     }
 
-    // A later part of a long answer, a paragraph's distance under the part before; the pictures
-    // and the writing note come under the last part.
-    pub AgentPart = {{ChatLine}} <View> {
-        width: Fill, height: Fit,
-        flow: Down, spacing: 8
-        padding: {left: 16, right: 16, top: 5, bottom: 6},
-        body = <View> {
-            width: Fill, height: Fit
-            markdown = <MessageMarkdown> {}
+    StepBadge = <RoundedView> {
+        width: 23, height: 23
+        align: {x: 0.5, y: 0.5}
+        draw_bg: { color: #EFF2F6, border_radius: 3.0 }
+        icon = <Icon> {
+            icon_walk: { width: 12, height: 12, margin: 0 }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/tool.svg"), color: (ARCO_MUTED) }
         }
-        images = <View> {
-            visible: false
-            width: Fill, height: Fit
-            flow: RightWrap, spacing: 6
-            img0 = <ThumbSlot> {}
-            img1 = <ThumbSlot> {}
-            img2 = <ThumbSlot> {}
-            img3 = <ThumbSlot> {}
-        }
-        meta_box = <View> {
-            visible: false
-            width: Fill, height: Fit
-            meta = <SmallText> {}
-        }
-    }
-
-    StepIcon = <Icon> {
-        icon_walk: { width: 13, height: 13 }
-        draw_icon: { svg_file: dep("crate://self/resources/icons/tool.svg"), color: (ARCO_MUTED) }
     }
 
     Chevron = <Icon> {
@@ -202,19 +189,19 @@ live_design! {
     // Several reasoning and tool steps in a row, folded into what they did.
     pub WorkLine = {{ChatLine}} <View> {
         width: Fill, height: Fit,
-        padding: {left: 12, right: 14, top: 2, bottom: 2},
+        padding: {left: 14, right: 18, top: 3, bottom: 3},
         toggle = <View> {
-            width: Fill, height: 36
+            width: Fill, height: 32
             cursor: Hand
             spacing: 9
             align: {y: 0.5}
             padding: {left: 4, right: 4}
             chevron = <Chevron> {}
-            icon = <StepIcon> {}
+            badge = <StepBadge> {}
             summary = <Label> {
                 width: Fill
                 padding: 0
-                flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 10.0 } }
+                flow: Right, draw_text: { color: #656F7C, text_style: <ConversationBody> { font_size: 10.0 } }
             }
             live = <Dot> { visible: false, width: 7, height: 7, draw_bg: { color: (ARCO_PRIMARY) } }
         }
@@ -224,18 +211,18 @@ live_design! {
     pub StepLine = {{ChatLine}} <View> {
         width: Fill, height: Fit,
         flow: Down,
-        padding: {left: 12, right: 14, top: 1, bottom: 1},
+        padding: {left: 14, right: 18, top: 2, bottom: 2},
         toggle = <View> {
-            width: Fill, height: 34
+            width: Fill, height: 32
             cursor: Hand
             spacing: 9
             align: {y: 0.5}
             padding: {left: 4, right: 4}
-            icon = <StepIcon> {}
+            badge = <StepBadge> {}
             title = <Label> {
                 width: Fill
                 padding: 0
-                flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 10.0 } }
+                flow: Right, draw_text: { color: #656F7C, text_style: <ConversationBody> { font_size: 10.0 } }
             }
             state_box = <View> {
                 visible: false
@@ -269,6 +256,7 @@ live_design! {
                 width: Fill, height: Fit
                 text = <MutedMarkdown> {}
             }
+            project_picture = <ProjectPicture> {}
             images = <View> {
                 visible: false
                 width: Fill, height: Fit
@@ -283,7 +271,7 @@ live_design! {
     pub StepPart = {{ChatLine}} <View> {
         width: Fill, height: Fit,
         flow: Down,
-        padding: {left: 38, right: 14, top: 0, bottom: 8},
+        padding: {left: 38, right: 18, top: 0, bottom: 8},
         code = <RoundedView> {
             width: Fill, height: Fit
             padding: {left: 11, right: 11, top: 9, bottom: 9}
@@ -465,10 +453,21 @@ live_design! {
         }
     }
 
-    pub LoadingLine = <View> {
-        width: Fill, height: Fit,
-        padding: {left: 16, right: 16, top: 8, bottom: 8},
-        loading = <MessageLoading> {}
+    // A running turn has no measurable completion percentage. This row
+    // needs no timer or per-frame redraw while the agent is quiet.
+    pub WorkingLine = <View> {
+        width: Fill, height: 36
+        padding: {left: 16, right: 16}
+        align: {y: 0.5}
+        spacing: 7
+        <Icon> {
+            icon_walk: {width: 14, height: 14}
+            draw_icon: {svg_file: dep("crate://self/resources/icons/spark.svg"), color: (ARCO_PRIMARY)}
+        }
+        status = <Label> {
+            padding: 0
+            draw_text: {color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> {font_size: 10.5}}
+        }
     }
 
     pub OlderLine = <View> {
@@ -494,6 +493,7 @@ pub enum ChatLineAction {
     Dismiss,
     /// A picture of the line, by position.
     Image(usize),
+    ProjectPicture,
     None,
 }
 
@@ -518,6 +518,9 @@ impl Widget for ChatLine {
         let uid = self.widget_uid();
         if let Event::Actions(actions) = event {
             let tapped = |view: ViewRef| view.finger_up(actions).is_some_and(|up| up.was_tap());
+            if tapped(self.view(ids!(project_picture.linked))) {
+                cx.widget_action(uid, &scope.path, ChatLineAction::ProjectPicture);
+            }
             if tapped(self.view(ids!(toggle))) {
                 cx.widget_action(uid, &scope.path, ChatLineAction::Toggle);
             }

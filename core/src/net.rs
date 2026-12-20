@@ -13,14 +13,14 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll},
     thread::JoinHandle,
     time::Duration,
 };
 
 use arco_proto::{
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION, ThreadEvent,
     rpc::{AppInfo, AuthSession, ErrorCode, HelloParams, ServerEvent},
 };
 use arco_relay_client::{Target, Untrusted};
@@ -29,7 +29,7 @@ use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    sync::mpsc,
+    sync::{Notify, mpsc},
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -60,6 +60,8 @@ const HEARTBEAT_TIMEOUT_CLOSE_CODE: u16 = 4000;
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// The host accepts frames up to 32 MiB; a history page can come close.
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const INBOX_MAX_EVENTS: usize = 256;
+const INBOX_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// IDs this module uses for `app.hello` and `app.ping`, far above the session's own counter.
 const INTERNAL_ID_BASE: u64 = 1 << 52;
 
@@ -291,6 +293,7 @@ pub enum NetEvent {
         result: Result<Reply, Failure>,
     },
     Event(Box<ServerEvent>),
+    TextDeltas(TextDeltas),
     /// A thread event this build cannot read. It still takes its place in the `seq` order.
     SkippedThreadEvent {
         thread_id: String,
@@ -304,6 +307,227 @@ pub enum NetEvent {
     /// The host no longer accepts this device's credential, or a relay peer could not prove the
     /// host's key. The thread stops retrying.
     CredentialRejected,
+}
+
+/// Adjacent text events for the same item. The byte offsets let a snapshot
+/// discard the prefix it already contains, including when it covers part of a run.
+#[derive(Debug, Clone)]
+pub struct TextDeltas {
+    pub(crate) thread_id: String,
+    pub(crate) item_id: String,
+    pub(crate) first_seq: u64,
+    pub(crate) text: String,
+    pub(crate) ends: Vec<usize>,
+}
+
+impl NetEvent {
+    pub fn is_text_delta(&self) -> bool {
+        matches!(self, Self::TextDeltas(_))
+            || matches!(self, Self::Event(event) if matches!(
+                event.as_ref(),
+                ServerEvent::Thread { event: ThreadEvent::TextDelta { .. }, .. }
+            ))
+    }
+
+    pub(crate) fn thread_event_count(&self) -> usize {
+        match self {
+            Self::TextDeltas(run) => run.ends.len(),
+            Self::SkippedThreadEvent { .. } => 1,
+            Self::Event(event) => usize::from(matches!(**event, ServerEvent::Thread { .. })),
+            _ => 0,
+        }
+    }
+
+    fn text_delta_bytes(&self) -> Option<usize> {
+        let Self::Event(event) = self else {
+            return None;
+        };
+        let ServerEvent::Thread {
+            event: ThreadEvent::TextDelta { delta, .. },
+            ..
+        } = event.as_ref()
+        else {
+            return None;
+        };
+        Some(delta.len() + std::mem::size_of::<usize>())
+    }
+
+    // Runs stay small even if the UI is suspended. An event too large to join still
+    // takes its normal place in sequence and is handled by the backlog policy.
+    pub(crate) fn merge_text_delta(&mut self, next: &Self) -> bool {
+        const MAX_EVENTS: usize = 64;
+        const MAX_BYTES: usize = 64 * 1024;
+        let Self::Event(next) = next else {
+            return false;
+        };
+        let ServerEvent::Thread {
+            thread_id: next_thread,
+            seq: next_seq,
+            event:
+                ThreadEvent::TextDelta {
+                    item_id: next_item,
+                    delta: next_text,
+                },
+        } = next.as_ref()
+        else {
+            return false;
+        };
+        match self {
+            Self::TextDeltas(run) => {
+                if run.thread_id != *next_thread
+                    || run.item_id != *next_item
+                    || run.ends.len() >= MAX_EVENTS
+                    || run.first_seq.checked_add(run.ends.len() as u64) != Some(*next_seq)
+                    || run.text.len().saturating_add(next_text.len()) > MAX_BYTES
+                {
+                    return false;
+                }
+                run.text.push_str(next_text);
+                run.ends.push(run.text.len());
+            }
+            Self::Event(event) => {
+                let ServerEvent::Thread {
+                    thread_id,
+                    seq,
+                    event: ThreadEvent::TextDelta { item_id, delta },
+                } = event.as_mut()
+                else {
+                    return false;
+                };
+                if thread_id.as_str() != next_thread.as_str()
+                    || item_id.as_str() != next_item.as_str()
+                    || seq.checked_add(1) != Some(*next_seq)
+                    || delta.len().saturating_add(next_text.len()) > MAX_BYTES
+                {
+                    return false;
+                }
+                let mut text = std::mem::take(delta);
+                let first_end = text.len();
+                text.push_str(next_text);
+                let ends = vec![first_end, text.len()];
+                *self = Self::TextDeltas(TextDeltas {
+                    thread_id: std::mem::take(thread_id),
+                    item_id: std::mem::take(item_id),
+                    first_seq: *seq,
+                    text,
+                    ends,
+                });
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct InboxState {
+    events: Vec<NetEvent>,
+    bytes: usize,
+    closed: bool,
+}
+
+/// One connection's ordered queue. The first event wakes the UI. Later arrivals
+/// before the drain can join it without posting another signal.
+#[derive(Default)]
+struct NetInbox {
+    state: Mutex<InboxState>,
+    room: Notify,
+}
+
+impl NetInbox {
+    fn try_push(&self, event: &mut Option<NetEvent>, wire_bytes: usize) -> Option<bool> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Some(false);
+        }
+        let next = event.as_ref().unwrap();
+        if let Some(extra) = next.text_delta_bytes()
+            && state.bytes.saturating_add(extra) <= INBOX_MAX_BYTES
+            && state
+                .events
+                .last_mut()
+                .is_some_and(|last| last.merge_text_delta(next))
+        {
+            state.bytes += extra;
+            return Some(false);
+        }
+        let bytes = wire_bytes.saturating_add(std::mem::size_of::<NetEvent>());
+        let wake = state.events.is_empty();
+        // A single large history page passes through an empty queue. Every other
+        // reliable update waits for space and keeps its place after that page.
+        if state.events.len() >= INBOX_MAX_EVENTS
+            || (!wake && state.bytes.saturating_add(bytes) > INBOX_MAX_BYTES)
+        {
+            return None;
+        }
+        state.bytes += bytes;
+        state.events.push(event.take().unwrap());
+        Some(wake)
+    }
+
+    async fn push(&self, event: NetEvent, wire_bytes: usize) -> (bool, Duration) {
+        let mut event = Some(event);
+        if let Some(wake) = self.try_push(&mut event, wire_bytes) {
+            return (wake, Duration::ZERO);
+        }
+        let start = Instant::now();
+        loop {
+            let room = self.room.notified();
+            tokio::pin!(room);
+            room.as_mut().enable();
+            if let Some(wake) = self.try_push(&mut event, wire_bytes) {
+                return (wake, start.elapsed());
+            }
+            room.await;
+        }
+    }
+
+    fn take(&self) -> Vec<NetEvent> {
+        let mut state = self.state.lock().unwrap();
+        let events = std::mem::take(&mut state.events);
+        state.bytes = 0;
+        drop(state);
+        if !events.is_empty() {
+            self.room.notify_waiters();
+        }
+        events
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+        self.room.notify_waiters();
+    }
+}
+
+trait EventSink {
+    /// Returns how long receiving was paused while waiting for space in the UI queue.
+    async fn send_frame(&self, event: NetEvent, wire_bytes: usize) -> Duration;
+
+    async fn send(&self, event: NetEvent) {
+        self.send_frame(event, 0).await;
+    }
+}
+
+impl<F: Fn(NetEvent)> EventSink for F {
+    async fn send_frame(&self, event: NetEvent, _wire_bytes: usize) -> Duration {
+        self(event);
+        Duration::ZERO
+    }
+}
+
+struct BufferedSink<F> {
+    inbox: Arc<NetInbox>,
+    wake: F,
+}
+
+impl<F: Fn()> EventSink for BufferedSink<F> {
+    async fn send_frame(&self, event: NetEvent, wire_bytes: usize) -> Duration {
+        let (wake, waited) = self.inbox.push(event, wire_bytes).await;
+        if wake {
+            (self.wake)();
+        }
+        waited
+    }
 }
 
 enum Command {
@@ -321,6 +545,7 @@ enum Command {
 pub struct Connection {
     commands: mpsc::UnboundedSender<Command>,
     thread: Option<JoinHandle<()>>,
+    inbox: Option<Arc<NetInbox>>,
 }
 
 impl Connection {
@@ -330,16 +555,55 @@ impl Connection {
         client_name: String,
         sink: impl Fn(NetEvent) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_with(route, client_name, None, sink)
+    }
+
+    /// Starts the UI connection. The device model is a display hint in the hello.
+    pub fn start_buffered(
+        route: Route,
+        client_name: String,
+        device_model: Option<String>,
+        wake: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        let inbox = Arc::new(NetInbox::default());
+        let sink = BufferedSink {
+            inbox: inbox.clone(),
+            wake,
+        };
+        let mut connection = Self::start_with(route, client_name, device_model, sink)?;
+        connection.inbox = Some(inbox);
+        Ok(connection)
+    }
+
+    /// Drains this connection's buffered events in order.
+    pub fn take_events(&self) -> Vec<NetEvent> {
+        self.inbox
+            .as_ref()
+            .map_or_else(Vec::new, |inbox| inbox.take())
+    }
+
+    fn start_with(
+        route: Route,
+        client_name: String,
+        device_model: Option<String>,
+        sink: impl EventSink + Send + 'static,
+    ) -> io::Result<Self> {
+        let session = match &route {
+            Route::Direct { session, .. } => Some(session.clone()),
+            Route::Relay(_) => None,
+        };
+        let hello = client_hello(client_name, std::env::consts::OS, device_model, session);
         let (commands, receiver) = mpsc::unbounded_channel();
         let runtime = runtime()?;
         let thread = std::thread::Builder::new()
             .name("arco-host".into())
             .spawn(move || {
-                runtime.block_on(run(route, client_name, receiver, &sink));
+                runtime.block_on(run(route, hello, receiver, &sink));
             })?;
         Ok(Self {
             commands,
             thread: Some(thread),
+            inbox: None,
         })
     }
 
@@ -358,16 +622,23 @@ impl Connection {
 
     /// Stops the thread and waits for it, at most for one connect timeout.
     pub fn shutdown(mut self) {
-        let _ = self.commands.send(Command::Shutdown);
+        self.close();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+
+    fn close(&self) {
+        if let Some(inbox) = &self.inbox {
+            inbox.close();
+        }
+        let _ = self.commands.send(Command::Shutdown);
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Shutdown);
+        self.close();
     }
 }
 
@@ -377,26 +648,46 @@ enum Outcome {
     Lost { reason: String, was_ready: bool },
 }
 
+fn client_hello(
+    client_name: String,
+    platform: &str,
+    device_model: Option<String>,
+    session: Option<String>,
+) -> HelloParams {
+    HelloParams {
+        client_name,
+        device_platform: matches!(platform, "android" | "ios" | "windows")
+            .then(|| platform.to_owned()),
+        device_model: device_model
+            .filter(|model| matches!(platform, "android" | "ios") && !model.trim().is_empty()),
+        protocol_version: PROTOCOL_VERSION,
+        session,
+    }
+}
+
 async fn run(
     route: Route,
-    client_name: String,
+    hello: HelloParams,
     mut commands: mpsc::UnboundedReceiver<Command>,
-    sink: &(impl Fn(NetEvent) + Send),
+    sink: &impl EventSink,
 ) {
     let mut attempt: u32 = 0;
     loop {
-        sink(NetEvent::Connecting { attempt });
-        let outcome = serve(&route, &client_name, &mut commands, sink).await;
+        sink.send(NetEvent::Connecting { attempt }).await;
+        let outcome = serve(&route, &hello, &mut commands, sink).await;
         match outcome {
             Outcome::Shutdown => return,
             Outcome::CredentialRejected => {
-                sink(NetEvent::CredentialRejected);
+                sink.send(NetEvent::CredentialRejected).await;
                 while let Some(command) = commands.recv().await {
                     match command {
-                        Command::Request { id, .. } => sink(NetEvent::Reply {
-                            id,
-                            result: Err(Failure::NotSent),
-                        }),
+                        Command::Request { id, .. } => {
+                            sink.send(NetEvent::Reply {
+                                id,
+                                result: Err(Failure::NotSent),
+                            })
+                            .await
+                        }
                         Command::Reconnect => {}
                         Command::Shutdown => return,
                     }
@@ -409,10 +700,11 @@ async fn run(
                 }
                 let delay = backoff(attempt);
                 attempt = attempt.saturating_add(1);
-                sink(NetEvent::Offline {
+                sink.send(NetEvent::Offline {
                     reason,
                     retry_in: delay,
-                });
+                })
+                .await;
                 let wake = sleep(delay);
                 tokio::pin!(wake);
                 loop {
@@ -420,7 +712,7 @@ async fn run(
                         _ = &mut wake => break,
                         command = commands.recv() => match command {
                             None | Some(Command::Shutdown) => return,
-                            Some(Command::Request { id, .. }) => sink(NetEvent::Reply { id, result: Err(Failure::NotSent) }),
+                            Some(Command::Request { id, .. }) => sink.send(NetEvent::Reply { id, result: Err(Failure::NotSent) }).await,
                             Some(Command::Reconnect) => {
                                 attempt = 0;
                                 break;
@@ -514,18 +806,18 @@ fn host_closed() -> String {
 
 async fn serve(
     route: &Route,
-    client_name: &str,
+    hello: &HelloParams,
     commands: &mut mpsc::UnboundedReceiver<Command>,
-    sink: &(impl Fn(NetEvent) + Send),
+    sink: &impl EventSink,
 ) -> Outcome {
-    let handshake = handshake(route, client_name);
+    let handshake = handshake(route, hello);
     tokio::pin!(handshake);
     let wire = loop {
         tokio::select! {
             result = &mut handshake => match result {
                 Ok((wire, info, device_id, round_trip)) => {
-                    sink(NetEvent::Ready { info, device_id });
-                    sink(NetEvent::Latency { round_trip });
+                    sink.send(NetEvent::Ready { info, device_id }).await;
+                    sink.send(NetEvent::Latency { round_trip }).await;
                     break wire;
                 }
                 Err(HandshakeError::Rejected) => {
@@ -546,7 +838,7 @@ async fn serve(
             },
             command = commands.recv() => match command {
                 None | Some(Command::Shutdown) => return Outcome::Shutdown,
-                Some(Command::Request { id, .. }) => sink(NetEvent::Reply { id, result: Err(Failure::NotSent) }),
+                Some(Command::Request { id, .. }) => sink.send(NetEvent::Reply { id, result: Err(Failure::NotSent) }).await,
                 Some(Command::Reconnect) => {}
             },
         }
@@ -554,23 +846,25 @@ async fn serve(
     pump(wire, commands, sink).await
 }
 
+async fn fail_requests(pending: &mut HashMap<u64, ReplyKind>, sink: &impl EventSink) {
+    let mut ids: Vec<u64> = pending.drain().map(|(id, _)| id).collect();
+    ids.sort_unstable();
+    for id in ids {
+        sink.send(NetEvent::Reply {
+            id,
+            result: Err(Failure::Disconnected),
+        })
+        .await;
+    }
+}
+
 /// Forwards requests and frames on an open link until it closes or the app stops it.
 async fn pump(
     mut wire: Wire,
     commands: &mut mpsc::UnboundedReceiver<Command>,
-    sink: &(impl Fn(NetEvent) + Send),
+    sink: &impl EventSink,
 ) -> Outcome {
     let mut pending: HashMap<u64, ReplyKind> = HashMap::new();
-    let fail_pending = |pending: &mut HashMap<u64, ReplyKind>| {
-        let mut ids: Vec<u64> = pending.drain().map(|(id, _)| id).collect();
-        ids.sort_unstable();
-        for id in ids {
-            sink(NetEvent::Reply {
-                id,
-                result: Err(Failure::Disconnected),
-            });
-        }
-    };
     let mut next_internal = INTERNAL_ID_BASE + 1;
     let mut ping: Option<u64> = None;
     let mut ping_sent = Instant::now();
@@ -580,13 +874,13 @@ async fn pump(
             command = commands.recv() => match command {
                 None | Some(Command::Shutdown) => {
                     wire.close(None).await;
-                    fail_pending(&mut pending);
+                    fail_requests(&mut pending, sink).await;
                     return Outcome::Shutdown;
                 }
                 Some(Command::Request { id, kind, text }) => {
                     pending.insert(id, kind);
                     if let Err(error) = wire.send(text).await {
-                        fail_pending(&mut pending);
+                        fail_requests(&mut pending, sink).await;
                         return lost(&error, true);
                     }
                 }
@@ -598,29 +892,43 @@ async fn pump(
             },
             message = wire.recv() => match message {
                 Ok(text) => {
-                    match rpc::parse_frame(text.as_str()) {
+                    let bytes = text.as_str().len();
+                    let frame = rpc::parse_frame(text.as_str());
+                    drop(text);
+                    let event = match frame {
                         Ok(Frame::Reply { id, result }) => {
                             if Some(id) == ping {
                                 ping = None;
                                 deadline = Instant::now() + HEARTBEAT_INTERVAL;
-                                sink(NetEvent::Latency { round_trip: ping_sent.elapsed() });
+                                Some(NetEvent::Latency { round_trip: ping_sent.elapsed() })
                             } else if let Some(kind) = pending.remove(&id) {
                                 let result = match result {
                                     Ok(raw) => rpc::decode(kind, raw.as_deref()),
                                     Err(error) => Err(Failure::from(error)),
                                 };
-                                sink(NetEvent::Reply { id, result });
+                                Some(NetEvent::Reply { id, result })
+                            } else {
+                                None
                             }
                         }
-                        Ok(Frame::Event(event)) => sink(NetEvent::Event(event)),
+                        Ok(Frame::Event(event)) => Some(NetEvent::Event(event)),
                         Ok(Frame::SkippedThreadEvent { thread_id, seq }) => {
-                            sink(NetEvent::SkippedThreadEvent { thread_id, seq });
+                            Some(NetEvent::SkippedThreadEvent { thread_id, seq })
                         }
-                        Ok(Frame::Ignored) | Err(_) => {}
+                        Ok(Frame::Ignored) | Err(_) => None,
+                    };
+                    if let Some(event) = event {
+                        let waited = sink.send_frame(event, bytes).await;
+                        // The phone paused the receive loop. Do not count that delay
+                        // against a heartbeat the host may already have answered.
+                        if !waited.is_zero() {
+                            deadline += waited;
+                            ping_sent += waited;
+                        }
                     }
                 }
                 Err(reason) => {
-                    fail_pending(&mut pending);
+                    fail_requests(&mut pending, sink).await;
                     return lost(&reason, true);
                 }
             },
@@ -631,7 +939,7 @@ async fn pump(
                         reason: "heartbeat timed out".into(),
                     }))
                     .await;
-                    fail_pending(&mut pending);
+                    fail_requests(&mut pending, sink).await;
                     return lost(tr!("主机没有响应。", "The host stopped answering."), true);
                 }
                 let id = next_internal;
@@ -641,7 +949,7 @@ async fn pump(
                 deadline = ping_sent + HEARTBEAT_TIMEOUT;
                 let text = rpc::request_text(id, "app.ping", &serde_json::json!({}));
                 if let Err(error) = wire.send(text).await {
-                    fail_pending(&mut pending);
+                    fail_requests(&mut pending, sink).await;
                     return lost(&error, true);
                 }
             }
@@ -673,17 +981,12 @@ enum HandshakeError {
 /// route, and how long the hello took to be answered.
 async fn handshake(
     route: &Route,
-    client_name: &str,
+    hello: &HelloParams,
 ) -> Result<(Wire, AppInfo, Option<String>, Duration), HandshakeError> {
     match route {
-        Route::Direct { endpoint, session } => {
+        Route::Direct { endpoint, .. } => {
             let mut wire = open_direct(endpoint).await?;
-            let hello = HelloParams {
-                client_name: client_name.to_owned(),
-                protocol_version: PROTOCOL_VERSION,
-                session: Some(session.clone()),
-            };
-            let (info, round_trip) = say_hello(&mut wire, &hello, false).await?;
+            let (info, round_trip) = say_hello(&mut wire, hello, false).await?;
             Ok((wire, info, None, round_trip))
         }
         Route::Relay(relay) => {
@@ -706,12 +1009,7 @@ async fn handshake(
             })?;
             let device_id = connection.device_id().to_owned();
             let mut wire = Wire::Relay(Box::new(connection));
-            // The relay channel authenticates the device: the hello carries no session field.
-            let hello = serde_json::json!({
-                "clientName": client_name,
-                "protocolVersion": PROTOCOL_VERSION,
-            });
-            let (info, round_trip) = say_hello(&mut wire, &hello, true).await?;
+            let (info, round_trip) = say_hello(&mut wire, hello, true).await?;
             Ok((wire, info, Some(device_id), round_trip))
         }
     }
@@ -749,11 +1047,27 @@ async fn open_direct(endpoint: &Endpoint) -> Result<Wire, HandshakeError> {
 /// long the answer took, from sending the request to reading the reply.
 async fn say_hello(
     wire: &mut Wire,
-    hello: &impl serde::Serialize,
+    hello: &HelloParams,
     relay: bool,
 ) -> Result<(AppInfo, Duration), HandshakeError> {
     let failed = |reason: String| HandshakeError::Failed(reason);
-    let text = rpc::request_text(INTERNAL_ID_BASE, "app.hello", hello);
+    let text = if relay {
+        // The circuit authenticates the device. Older hosts expect the empty session
+        // field to be omitted, while the shared type serializes it as null.
+        assert!(
+            hello.session.is_none(),
+            "relay hello cannot carry a direct session"
+        );
+        let serde_json::Value::Object(mut fields) =
+            serde_json::to_value(hello).expect("the hello parameters serialize")
+        else {
+            unreachable!("hello parameters are an object");
+        };
+        fields.retain(|_, value| !value.is_null());
+        rpc::request_text(INTERNAL_ID_BASE, "app.hello", &fields)
+    } else {
+        rpc::request_text(INTERNAL_ID_BASE, "app.hello", hello)
+    };
     let sent = Instant::now();
     wire.send(text).await.map_err(failed)?;
     let (reply, round_trip) = timeout(HELLO_TIMEOUT, async {
@@ -835,6 +1149,118 @@ mod tests {
     use arco_relay_client::Link;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use serde_json::{Value, json};
+
+    fn delta(seq: u64, text: &str) -> NetEvent {
+        NetEvent::Event(Box::new(ServerEvent::Thread {
+            thread_id: "thread".into(),
+            seq,
+            event: ThreadEvent::TextDelta {
+                item_id: "item".into(),
+                delta: text.into(),
+            },
+        }))
+    }
+
+    #[tokio::test]
+    async fn buffered_events_merge_text_and_wake_for_each_new_batch() {
+        let inbox = NetInbox::default();
+        assert!(inbox.push(delta(7, "中"), 100).await.0);
+        assert!(!inbox.push(delta(8, "🙂"), 100).await.0);
+        assert!(!inbox.push(delta(9, ""), 100).await.0);
+        assert!(!inbox.push(delta(11, "?"), 100).await.0);
+        let reply = NetEvent::Reply {
+            id: 4,
+            result: Ok(Reply::Empty),
+        };
+        assert!(!inbox.push(reply, 100).await.0);
+        assert!(!inbox.push(delta(12, "!"), 100).await.0);
+        let events = inbox.take();
+        let [
+            NetEvent::TextDeltas(run),
+            NetEvent::Event(before),
+            NetEvent::Reply { id: 4, .. },
+            NetEvent::Event(after),
+        ] = events.as_slice()
+        else {
+            panic!("wrong event order: {events:?}");
+        };
+        assert_eq!(
+            (run.first_seq, run.text.as_str(), run.ends.as_slice()),
+            (7, "中🙂", &[3, 7, 7][..])
+        );
+        assert!(matches!(**before, ServerEvent::Thread { seq: 11, .. }));
+        assert!(matches!(**after, ServerEvent::Thread { seq: 12, .. }));
+        assert!(inbox.push(delta(13, "."), 100).await.0);
+    }
+
+    #[tokio::test]
+    async fn buffered_events_wait_for_drain_and_close_unblocks_a_large_frame() {
+        let inbox = NetInbox::default();
+        let reply = |id| NetEvent::Reply {
+            id,
+            result: Ok(Reply::Empty),
+        };
+        for id in 0..INBOX_MAX_EVENTS as u64 {
+            assert_eq!(inbox.push(reply(id), 1).await.0, id == 0);
+        }
+        let next_id = INBOX_MAX_EVENTS as u64;
+        let next = inbox.push(reply(next_id), 1);
+        tokio::pin!(next);
+        std::future::poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let events = inbox.take();
+        assert_eq!(events.len(), INBOX_MAX_EVENTS);
+        for (index, event) in events.iter().enumerate() {
+            assert!(matches!(event, NetEvent::Reply { id, .. } if *id == index as u64));
+        }
+        assert!(next.await.0);
+        assert!(matches!(inbox.take().as_slice(), [NetEvent::Reply { id, .. }] if *id == next_id));
+
+        assert!(inbox.push(reply(300), INBOX_MAX_BYTES + 1).await.0);
+        let next = inbox.push(reply(301), 1);
+        tokio::pin!(next);
+        std::future::poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        inbox.close();
+        assert!(!next.await.0);
+        assert!(matches!(
+            inbox.take().as_slice(),
+            [NetEvent::Reply { id: 300, .. }]
+        ));
+    }
+
+    #[test]
+    fn device_hints_preserve_the_direct_session_and_only_supported_values() {
+        for (platform, model, expected_model) in [
+            ("ios", Some("iPhone17,1"), Some("iPhone17,1")),
+            ("android", Some("  "), None),
+            ("windows", None, None),
+            ("linux", Some("other"), None),
+        ] {
+            let hello = client_hello(
+                "test".into(),
+                platform,
+                model.map(str::to_owned),
+                Some("session".into()),
+            );
+            let params = serde_json::to_value(hello).unwrap();
+            assert_eq!(params["session"], "session");
+            assert_eq!(
+                params.get("devicePlatform").and_then(Value::as_str),
+                (platform != "linux").then_some(platform)
+            );
+            assert_eq!(
+                params.get("deviceModel").and_then(Value::as_str),
+                expected_model
+            );
+        }
+    }
 
     fn hello(protocol_version: u32, remote_client: bool) -> Value {
         json!({
@@ -986,13 +1412,15 @@ mod tests {
                 let request = next_request(&mut host).await;
                 assert_eq!(request["method"], "app.hello");
                 assert!(request["params"].get("session").is_none(), "{request}");
+                assert_eq!(request["params"]["devicePlatform"], "android");
+                assert_eq!(request["params"]["deviceModel"], "Pixel 9");
                 let mut result = hello(PROTOCOL_VERSION, true);
                 result["relayActionsV1"] = json!(guarded);
                 host.send(&json!({"id": request["id"], "result": result}).to_string())
                     .await
                     .unwrap();
             };
-            let params = json!({"clientName": "test", "protocolVersion": PROTOCOL_VERSION});
+            let params = client_hello("test".into(), "android", Some("Pixel 9".into()), None);
             let (outcome, ()) = tokio::join!(say_hello(&mut wire, &params, true), answer);
             match outcome {
                 Ok((info, round_trip)) => {

@@ -19,6 +19,8 @@ path = "src/main.rs"
 
 [dependencies]
 arco-mobile-core = { path = "../core" }
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
+image-webp = "0.2.5"
 serde.workspace = true
 serde_json.workspace = true
 # Pinned to the Makepad revision Moly v0.2.4 (33b09e82) ships with on Android and iOS.

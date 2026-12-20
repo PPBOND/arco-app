@@ -1,15 +1,16 @@
 //! Textures for the images a conversation shows. Decoding a phone photo takes tens of
 //! milliseconds, so it happens on a background thread: a screen asks for an image by key, draws
 //! nothing (or its marker) until the image arrives, and is redrawn when it does. Each image is
-//! scaled down to the size it is shown at and kept until the screen moves on. Only JPEG and PNG
-//! are decoded, and only up to [`MAX_PIXELS`]; other images keep their marker.
+//! scaled down to the size it is shown at. GIF and WebP show their first frame.
 
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
+    io::Cursor,
+    num::NonZeroU64,
     sync::{
-        OnceLock,
-        mpsc::{SyncSender, TrySendError, sync_channel},
+        Arc, Mutex, OnceLock, Weak,
+        mpsc::{Sender, channel},
     },
 };
 
@@ -24,8 +25,15 @@ pub const FULL_SIDE: usize = 2048;
 pub const MAX_PIXELS: usize = 24_000_000;
 /// Nor are payloads of more than this many base64 characters.
 const MAX_PAYLOAD: usize = 40 * 1024 * 1024;
-/// Decoded images one cache keeps before it starts over.
+/// Encoded payloads held by the worker and its queue, across screens.
+const WORK_BYTES: usize = 64 * 1024 * 1024;
+const WORK_JOBS: usize = 8;
+static IN_FLIGHT: Mutex<WorkBudget> = Mutex::new(WorkBudget { jobs: 0, bytes: 0 });
+/// The first-frame decoders may hold both the frame and its canvas at once.
+const MAX_FRAME_PIXELS: usize = 10_000_000;
+/// Bound both metadata and texture pixels retained by one screen.
 const CACHE_LIMIT: usize = 48;
+const CACHE_PIXELS: usize = 6 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Decoded {
@@ -40,10 +48,44 @@ enum Entry {
     Failed,
 }
 
+struct Cached {
+    entry: Entry,
+    used: u64,
+}
+
+struct WorkBudget {
+    jobs: usize,
+    bytes: usize,
+}
+
+struct Payload(String);
+
+impl Payload {
+    fn reserve(data: &str) -> Option<Self> {
+        let mut budget = IN_FLIGHT.lock().unwrap();
+        if budget.jobs >= WORK_JOBS || data.len() > WORK_BYTES - budget.bytes {
+            return None;
+        }
+        budget.jobs += 1;
+        budget.bytes += data.len();
+        drop(budget);
+        Some(Self(data.to_owned()))
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        let mut budget = IN_FLIGHT.lock().unwrap();
+        budget.jobs -= 1;
+        budget.bytes -= self.0.len();
+    }
+}
+
 struct Job {
     key: String,
-    data: String,
+    payload: Payload,
     max_side: usize,
+    lifetime: Weak<()>,
     done: ToUISender<Done>,
 }
 
@@ -57,68 +99,105 @@ struct Done {
 /// retried every frame.
 #[derive(Default)]
 pub struct Cache {
-    entries: HashMap<String, Entry>,
+    entries: HashMap<String, Cached>,
+    pixels: usize,
+    clock: u64,
+    retry: bool,
+    lifetime: Arc<()>,
     arrived: ToUIReceiver<Done>,
 }
 
 impl Cache {
     /// The image under `key`, or `None` while it decodes or when it cannot be shown. On a miss
     /// `data` gives the base64 payload to decode in the background; [`Cache::poll`] collects it.
-    pub fn get(
+    pub fn get<'a>(
         &mut self,
         key: &str,
         max_side: usize,
-        data: impl FnOnce() -> Option<String>,
+        data: impl FnOnce() -> Option<&'a str>,
     ) -> Option<Decoded> {
-        match self.entries.get(key) {
-            Some(Entry::Ready(decoded)) => return Some(decoded.clone()),
-            Some(Entry::Pending | Entry::Failed) => return None,
-            None => {}
+        self.clock += 1;
+        if let Some(cached) = self.entries.get_mut(key) {
+            cached.used = self.clock;
+            return match &cached.entry {
+                Entry::Ready(decoded) => Some(decoded.clone()),
+                Entry::Pending | Entry::Failed => None,
+            };
         }
-        if self.entries.len() >= CACHE_LIMIT {
-            self.entries
-                .retain(|_, entry| matches!(entry, Entry::Pending));
+        if self.entries.len() >= CACHE_LIMIT && !self.evict() {
+            self.retry = true;
+            return None;
         }
         let entry = match data().filter(|data| data.len() <= MAX_PAYLOAD) {
             Some(data) => {
+                let Some(payload) = Payload::reserve(data) else {
+                    self.retry = true;
+                    return None;
+                };
                 let job = Job {
                     key: key.to_owned(),
-                    data,
-                    max_side,
+                    payload,
+                    max_side: max_side.clamp(1, FULL_SIDE),
+                    lifetime: Arc::downgrade(&self.lifetime),
                     done: self.arrived.sender(),
                 };
-                if let Err(error) = worker().try_send(job) {
-                    if matches!(error, TrySendError::Full(_)) {
-                        return None;
-                    }
-                    Entry::Failed
-                } else {
+                if worker().send(job).is_ok() {
                     Entry::Pending
+                } else {
+                    Entry::Failed
                 }
             }
             None => Entry::Failed,
         };
-        self.entries.insert(key.to_owned(), entry);
+        self.entries.insert(
+            key.to_owned(),
+            Cached {
+                entry,
+                used: self.clock,
+            },
+        );
         None
     }
 
     /// Whether `key` is still being decoded.
     pub fn pending(&self, key: &str) -> bool {
-        matches!(self.entries.get(key), Some(Entry::Pending))
+        self.entries
+            .get(key)
+            .map_or(self.retry, |cached| matches!(cached.entry, Entry::Pending))
     }
 
-    /// Takes the images the background thread finished and makes their textures. Returns
-    /// whether any arrived, so the screen redraws. Call it on [`Event::Signal`].
+    fn evict(&mut self) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(_, cached)| !matches!(cached.entry, Entry::Pending))
+            .min_by_key(|(_, cached)| cached.used)
+            .map(|(key, _)| key.clone());
+        let Some(key) = oldest else { return false };
+        if let Some(Cached {
+            entry: Entry::Ready(decoded),
+            ..
+        }) = self.entries.remove(&key)
+        {
+            self.pixels -= decoded.width * decoded.height;
+        }
+        true
+    }
+
+    /// Collects finished images and reports when a redraw can show or request a picture.
+    /// Call on [`Event::Signal`].
     pub fn poll(&mut self, cx: &mut Cx) -> bool {
-        let mut arrived = false;
+        let mut redraw = std::mem::take(&mut self.retry);
         while let Ok(done) = self.arrived.try_recv() {
-            // Dropped meanwhile: the screen moved on.
-            if !matches!(self.entries.get(&done.key), Some(Entry::Pending)) {
+            if !self.pending(&done.key) {
                 continue;
             }
             let entry = match done.image {
                 Some(buffer) => {
                     let (width, height) = (buffer.width, buffer.height);
+                    let pixels = width * height;
+                    while self.pixels + pixels > CACHE_PIXELS && self.evict() {}
+                    self.pixels += pixels;
                     Entry::Ready(Decoded {
                         texture: buffer.into_new_texture(cx),
                         width,
@@ -127,15 +206,15 @@ impl Cache {
                 }
                 None => Entry::Failed,
             };
-            self.entries.insert(done.key, entry);
-            arrived = true;
+            self.entries.get_mut(&done.key).unwrap().entry = entry;
+            redraw = true;
         }
-        arrived
+        redraw
     }
 
-    /// Drops every image and every decode under way, freeing their textures.
+    /// Drops the textures, skips queued decodes and discards results from this view.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        *self = Self::default();
     }
 }
 
@@ -148,19 +227,29 @@ pub fn content_key(scope: &str, data: &str) -> String {
 }
 
 /// The one background thread that decodes images for every cache.
-fn worker() -> &'static SyncSender<Job> {
-    static WORKER: OnceLock<SyncSender<Job>> = OnceLock::new();
+fn worker() -> &'static Sender<Job> {
+    static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
     WORKER.get_or_init(|| {
-        let (jobs, queue) = sync_channel::<Job>(8);
+        let (jobs, queue) = channel::<Job>();
         std::thread::Builder::new()
             .name("arco-images".into())
             .spawn(move || {
-                for job in queue {
-                    let image = decode(&job.data).map(|buffer| shrink(buffer, job.max_side));
-                    let _ = job.done.send(Done {
-                        key: job.key,
-                        image,
-                    });
+                for Job {
+                    key,
+                    payload,
+                    max_side,
+                    lifetime,
+                    done,
+                } in queue
+                {
+                    let image = if lifetime.strong_count() > 0 {
+                        decode(&payload.0).map(|buffer| shrink(buffer, max_side))
+                    } else {
+                        None
+                    };
+                    // Free queue capacity before waking any screens waiting for it.
+                    drop(payload);
+                    let _ = done.send(Done { key, image });
                 }
             })
             .expect("start the image thread");
@@ -191,11 +280,18 @@ fn static_png(bytes: &[u8]) -> bool {
 }
 
 fn decode(data: &str) -> Option<ImageBuffer> {
-    let bytes = media::decode(data)?;
-    let (width, height) = dimensions(&bytes)?;
-    if width == 0 || height == 0 || width.saturating_mul(height) > MAX_PIXELS {
+    if data.len() > MAX_PAYLOAD {
         return None;
     }
+    let bytes = media::decode(data)?;
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return decode_gif(&bytes);
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return decode_webp(&bytes);
+    }
+    let (width, height) = dimensions(&bytes)?;
+    pixel_count(width, height, MAX_PIXELS)?;
     // The bytes decide, not the declared type.
     let buffer = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         if !static_png(&bytes) {
@@ -206,7 +302,127 @@ fn decode(data: &str) -> Option<ImageBuffer> {
         ImageBuffer::from_jpg(&bytes).ok()?
     };
     // Bound the decoded output as well as the declared dimensions.
-    (buffer.data.len() <= MAX_PIXELS && buffer.width > 0 && buffer.height > 0).then_some(buffer)
+    (pixel_count(buffer.width, buffer.height, MAX_PIXELS)? == buffer.data.len()).then_some(buffer)
+}
+
+fn pixel_count(width: usize, height: usize, limit: usize) -> Option<usize> {
+    width
+        .checked_mul(height)
+        .filter(|&size| size > 0 && size <= limit)
+}
+
+fn decode_gif(bytes: &[u8]) -> Option<ImageBuffer> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    options.set_memory_limit(gif::MemoryLimit::Bytes(NonZeroU64::new(
+        MAX_FRAME_PIXELS as u64 * 4,
+    )?));
+    options.check_frame_consistency(true);
+    let mut decoder = options.read_info(bytes).ok()?;
+    let (width, height) = (usize::from(decoder.width()), usize::from(decoder.height()));
+    let pixels = pixel_count(width, height, MAX_FRAME_PIXELS)?;
+    let frame = decoder.read_next_frame().ok()??;
+    let (w, h) = (usize::from(frame.width), usize::from(frame.height));
+    let (left, top) = (usize::from(frame.left), usize::from(frame.top));
+    let frame_pixels = pixel_count(w, h, MAX_FRAME_PIXELS)?;
+    if left + w > width || top + h > height || frame.buffer.len() != frame_pixels * 4 {
+        return None;
+    }
+
+    // The first GIF frame can cover just part of its logical screen.
+    let mut data = vec![0; pixels];
+    for (y, row) in frame.buffer.chunks_exact(w * 4).enumerate() {
+        let start = (top + y) * width + left;
+        let (pixels, _) = row.as_chunks::<4>();
+        for (out, &[r, g, b, a]) in data[start..start + w].iter_mut().zip(pixels) {
+            *out = u32::from_be_bytes([a, r, g, b]);
+        }
+    }
+    Some(ImageBuffer {
+        width,
+        height,
+        data,
+        animation: None,
+    })
+}
+
+fn decode_webp(bytes: &[u8]) -> Option<ImageBuffer> {
+    let size = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    let bytes = bytes.get(..size.checked_add(8)?)?;
+    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    let (width, height) = (width as usize, height as usize);
+    let pixels = pixel_count(width, height, MAX_FRAME_PIXELS)?;
+    check_webp_frame(bytes.get(12..)?, (width, height), decoder.is_animated())?;
+    let channels = if decoder.has_alpha() { 4 } else { 3 };
+    let mut frame = vec![0; pixels * channels];
+    decoder.read_image(&mut frame).ok()?;
+    ImageBuffer::new(&frame, width, height).ok()
+}
+
+fn webp_chunk<'a>(bytes: &mut &'a [u8]) -> Option<(&'a [u8; 4], &'a [u8])> {
+    let kind = bytes.get(..4)?.try_into().ok()?;
+    let len = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    let payload = bytes.get(8..)?;
+    let chunk = payload.get(..len)?;
+    *bytes = payload.get(len.checked_add(len & 1)?..)?;
+    Some((kind, chunk))
+}
+
+// In extended WebP, the VP8 stream can declare different dimensions from the outer canvas or
+// animation frame. Check both before the decoder allocates memory for the inner stream.
+fn check_webp_frame(mut chunks: &[u8], canvas: (usize, usize), animated: bool) -> Option<()> {
+    let (kind, chunk) = webp_chunk(&mut chunks)?;
+    if kind != b"VP8X" {
+        return (webp_coded_dimensions(kind, chunk)? == canvas).then_some(());
+    }
+    while let Some((kind, chunk)) = webp_chunk(&mut chunks) {
+        if animated && kind == b"ANMF" {
+            let le24 = |at: usize| {
+                Some(u32::from_le_bytes([
+                    *chunk.get(at)?,
+                    *chunk.get(at + 1)?,
+                    *chunk.get(at + 2)?,
+                    0,
+                ]) as usize)
+            };
+            let frame_size = (le24(6)? + 1, le24(9)? + 1);
+            let mut chunks = chunk.get(16..)?;
+            let (mut kind, mut coded) = webp_chunk(&mut chunks)?;
+            if kind == b"ALPH" {
+                (kind, coded) = webp_chunk(&mut chunks)?;
+                if kind != b"VP8 " {
+                    return None;
+                }
+            }
+            return (frame_size.0 <= canvas.0
+                && frame_size.1 <= canvas.1
+                && webp_coded_dimensions(kind, coded)? == frame_size)
+                .then_some(());
+        }
+        if !animated && matches!(kind, b"VP8 " | b"VP8L") {
+            return (webp_coded_dimensions(kind, chunk)? == canvas).then_some(());
+        }
+    }
+    None
+}
+
+fn webp_coded_dimensions(kind: &[u8; 4], chunk: &[u8]) -> Option<(usize, usize)> {
+    match kind {
+        b"VP8 " if chunk.get(3..6)? == [0x9d, 0x01, 0x2a] => {
+            let width = u16::from_le_bytes(chunk.get(6..8)?.try_into().ok()?) & 0x3fff;
+            let height = u16::from_le_bytes(chunk.get(8..10)?.try_into().ok()?) & 0x3fff;
+            Some((usize::from(width), usize::from(height)))
+        }
+        b"VP8L" if chunk.first() == Some(&0x2f) => {
+            let header = u32::from_le_bytes(chunk.get(1..5)?.try_into().ok()?);
+            Some((
+                (header as usize & 0x3fff) + 1,
+                ((header as usize >> 14) & 0x3fff) + 1,
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// The width and height a PNG or JPEG declares, read before decoding it.
@@ -298,6 +514,53 @@ pub fn fit(width: usize, height: usize, max_width: f64, max_height: f64) -> (f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ANIMATED_GIF: &str = "R0lGODlhAgACAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAgACAAAIBgABCAQQEAAh+QQBCgABACwAAAAAAgACAIEAAP8AAAAAAAAAAAAIBgABCAQQEAA7";
+    const ANIMATED_WEBP: &str = "UklGRoQAAABXRUJQVlA4WAoAAAACAAAAAQAAAQAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAAEAAAEAAGQAAAJWUDhMDwAAAC8BQAAABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAEAAAEAAGQAAABWUDhMDwAAAC8BQAAABxDR//4HIqL/AQA=";
+    const ALPHA_WEBP: &str = "UklGRlgAAABXRUJQVlA4WAoAAAAQAAAAAQAAAQAAQUxQSAUAAAAAkJCQkABWUDggLAAAAJABAJ0BKgIAAgABQCYloAJ0ugADmAD+6tR+3Yu3Vb/8Cd/8Cd/8Cd/4AAAA";
+
+    #[test]
+    fn animated_images_show_the_first_frame() {
+        let still_webp = "UklGRhwAAABXRUJQVlA4TA8AAAAvAUAAAAcQ/Y/+ByKi/wEA";
+        for data in [ANIMATED_GIF, ANIMATED_WEBP, still_webp] {
+            let buffer = decode(data).unwrap();
+            assert_eq!((buffer.width, buffer.height), (2, 2));
+            assert_eq!(buffer.data, [0xFFFF0000; 4]);
+            assert!(buffer.animation.is_none());
+        }
+        let buffer = decode(ALPHA_WEBP).unwrap();
+        assert!(buffer.data.iter().all(|pixel| pixel >> 24 == 0x90));
+    }
+
+    #[test]
+    fn frame_decoders_check_canvas_and_coded_sizes() {
+        let mut gif = media::decode(ANIMATED_GIF).unwrap();
+        gif[6..10].copy_from_slice(&[0, 16, 0, 16]);
+        assert!(decode_gif(&gif).is_none());
+
+        let mut webp = media::decode(ANIMATED_WEBP).unwrap();
+        webp[24..30].copy_from_slice(&[255, 15, 0, 255, 15, 0]);
+        assert!(decode_webp(&webp).is_none());
+
+        let mut webp = media::decode(ALPHA_WEBP).unwrap();
+        let vp8 = webp.windows(4).position(|chunk| chunk == b"VP8 ").unwrap();
+        // An extended 2 × 2 canvas cannot contain the mismatched VP8 stream.
+        webp[vp8 + 14..vp8 + 18].copy_from_slice(&[255, 63, 255, 63]);
+        assert!(decode_webp(&webp).is_none());
+    }
+
+    #[test]
+    fn the_cache_keeps_recent_entries_and_deduplicates_requests() {
+        let mut cache = Cache::default();
+        for index in 0..CACHE_LIMIT {
+            cache.get(&index.to_string(), THUMB_SIDE, || None);
+        }
+        cache.get("0", THUMB_SIDE, || panic!("cached failure was retried"));
+        cache.get("new", THUMB_SIDE, || None);
+        assert!(cache.entries.contains_key("0"));
+        assert!(!cache.entries.contains_key("1"));
+        assert_eq!(cache.entries.len(), CACHE_LIMIT);
+    }
 
     fn image(width: usize, height: usize) -> ImageBuffer {
         ImageBuffer {

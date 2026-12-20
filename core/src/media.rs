@@ -1,8 +1,124 @@
-//! Images a conversation carries inline: in the user's messages, in tool results and as `data:`
-//! links in the agent's Markdown. The screens decode them for display; nothing is fetched.
+//! Inline and project images in user messages, tool results and agent Markdown.
 
-use arco_proto::{ContentBlock, Item, ItemKind, ToolContent};
+use arco_proto::{ContentBlock, Item, ItemKind, ToolCall, ToolContent, ToolStatus};
 use base64::{Engine, engine::general_purpose::STANDARD};
+
+/// Normalize host paths on the phone before passing them to workspace.readFile.
+pub fn image_path(cwd: &str, href: &str) -> Option<String> {
+    if href.len() > 4096 || cwd.is_empty() {
+        return None;
+    }
+    let raw = href.split(['?', '#']).next()?.trim();
+    let mut bytes = raw.bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    while let Some(b) = bytes.next() {
+        decoded.push(if b == b'%' {
+            let mut digit = || (bytes.next()? as char).to_digit(16).map(|n| n as u8);
+            digit()? * 16 + digit()?
+        } else {
+            b
+        });
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    if let Some(path) = decoded.strip_prefix("file://") {
+        project_image_path(cwd, path, true)
+    } else {
+        project_image_path(cwd, &decoded, false)
+    }
+}
+
+/// Whether an image tool reports a saved file in place of inline pixels.
+pub fn has_tool_image_reference(call: &ToolCall) -> bool {
+    matches!(call.name.as_deref(), Some("imageGeneration" | "imageView"))
+        && !call.locations.is_empty()
+        && !call
+            .content
+            .iter()
+            .any(|content| matches!(content, ToolContent::Image { .. }))
+}
+
+/// The saved image of a completed tool call, relative to the current project. A location stores
+/// a literal filename, including any percent, hash or question-mark characters it contains.
+pub fn tool_image_path(cwd: &str, call: &ToolCall) -> Option<String> {
+    if call.status != ToolStatus::Completed || !has_tool_image_reference(call) {
+        return None;
+    }
+    call.locations
+        .iter()
+        .find_map(|location| project_image_path(cwd, &location.path, false))
+}
+
+fn normalized_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if let Some(unc) = path.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else if let Some(drive_path) = path
+        .strip_prefix("//?/")
+        .filter(|path| path.as_bytes().get(1..3) == Some(b":/"))
+    {
+        drive_path.to_owned()
+    } else {
+        path
+    }
+}
+
+fn project_image_path(cwd: &str, path: &str, file_url: bool) -> Option<String> {
+    if path.len() > 4096 || cwd.is_empty() {
+        return None;
+    }
+    let root = normalized_path(cwd);
+    let root = root.trim_end_matches('/');
+    let windows = root.as_bytes().get(1) == Some(&b':') || root.starts_with("//");
+    let path = normalized_path(path);
+    let path = if windows && path.starts_with('/') && path.as_bytes().get(2) == Some(&b':') {
+        &path[1..]
+    } else {
+        path.as_str()
+    };
+    let prefix = format!("{root}/");
+    let inside = path.get(..prefix.len()).is_some_and(|p| {
+        if windows {
+            p.eq_ignore_ascii_case(&prefix)
+        } else {
+            p == prefix
+        }
+    });
+    let relative = if inside { &path[prefix.len()..] } else { path };
+    if file_url && !inside {
+        return None;
+    }
+    let relative = relative
+        .split('/')
+        .filter(|p| *p != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    relative_image(&relative).then_some(relative)
+}
+
+pub(crate) fn relative_image(path: &str) -> bool {
+    path.len() <= 4096
+        && !path.starts_with(['/', '~'])
+        && !path.contains([':', '\\'])
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|p| !matches!(p.trim(), "" | "." | ".."))
+        && image_mime(path).is_some()
+}
+
+/// The MIME type of a supported project picture, from its filename.
+pub fn image_mime(path: &str) -> Option<&'static str> {
+    let (_, ext) = path.rsplit_once('.')?;
+    [
+        ("png", "image/png"),
+        ("jpg", "image/jpeg"),
+        ("jpeg", "image/jpeg"),
+        ("webp", "image/webp"),
+        ("gif", "image/gif"),
+    ]
+    .into_iter()
+    .find_map(|(suffix, mime)| ext.eq_ignore_ascii_case(suffix).then_some(mime))
+}
 
 /// One inline image: its declared type and its base64 payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +300,94 @@ pub fn decode(data: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arco_proto::{ToolKind, ToolLocation};
+
+    #[test]
+    fn image_links_stay_inside_the_current_host_project() {
+        let cwd = r"C:\Users\me\project";
+        for link in [
+            "C:/Users/me/project/build/a%20b.png",
+            "file:///c:/USERS/me/project/build/a%20b.png",
+            "./build/a%20b.png#top",
+        ] {
+            assert_eq!(image_path(cwd, link).as_deref(), Some("build/a b.png"));
+        }
+        for link in [
+            "C:/Users/me/project2/a.png",
+            "%2e%2e/a.png",
+            r"..\a.png",
+            "//server/a.png",
+            "file://server/a.png",
+            "https://example.test/a.png",
+            "a.txt",
+            "a%00.png",
+        ] {
+            assert_eq!(image_path(cwd, link), None);
+        }
+        assert_eq!(image_path("/work", "/work/a.png").as_deref(), Some("a.png"));
+        assert_eq!(
+            image_path("/work", "images/play.webp?version=1").as_deref(),
+            Some("images/play.webp")
+        );
+        assert_eq!(
+            image_path("/work", "images/play.GIF#top").as_deref(),
+            Some("images/play.GIF")
+        );
+    }
+
+    #[test]
+    fn saved_tool_images_use_literal_names_and_stay_inside_the_project() {
+        let mut call = ToolCall {
+            call_id: "generated".into(),
+            kind: ToolKind::Other,
+            name: Some("imageGeneration".into()),
+            title: "Generated image".into(),
+            status: ToolStatus::Completed,
+            input: None,
+            output: None,
+            content: Vec::new(),
+            locations: vec![ToolLocation {
+                path: String::new(),
+                line: None,
+            }],
+            child_thread_ids: Vec::new(),
+        };
+        let cwd = r"C:\Work\Arco";
+        for (location, relative) in [
+            (
+                r"c:\work\ARCO\output\art #1%20.webp",
+                "output/art #1%20.webp",
+            ),
+            (r"\\?\C:\Work\Arco\output\start.GIF", "output/start.GIF"),
+            ("output/result#first.png", "output/result#first.png"),
+        ] {
+            call.locations[0].path = location.into();
+            assert_eq!(tool_image_path(cwd, &call).as_deref(), Some(relative));
+        }
+        for location in [
+            r"C:\Work\ArcoElsewhere\output.png",
+            r"C:\Work\Arco\..\output.png",
+            r"\\?\output.png",
+            "/work/output.png",
+            "~/output.png",
+            "file:///C:/Work/Arco/output.png",
+        ] {
+            call.locations[0].path = location.into();
+            assert_eq!(tool_image_path(cwd, &call), None);
+        }
+        call.locations[0].path = "inside.gif".into();
+        call.status = ToolStatus::InProgress;
+        assert_eq!(tool_image_path(cwd, &call), None);
+        call.status = ToolStatus::Completed;
+        call.name = Some("commandExecution".into());
+        assert_eq!(tool_image_path(cwd, &call), None);
+        call.name = Some("imageGeneration".into());
+        call.content.push(ToolContent::Image {
+            mime_type: "image/png".into(),
+            data: "AAAA".into(),
+        });
+        assert_eq!(tool_image_path(cwd, &call), None);
+    }
 
     #[test]
     fn markdown_images_take_only_data_links() {

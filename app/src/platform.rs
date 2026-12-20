@@ -53,6 +53,33 @@ fn deliver(picked: Picked) {
     SignalToUI::set_ui_signal();
 }
 
+/// The hardware family displayed to the paired host.
+pub fn device_model(_cx: &makepad_widgets::Cx) -> Option<String> {
+    #[cfg(target_os = "android")]
+    return android::device_model();
+    #[cfg(target_os = "ios")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::utsname>::uninit();
+        // SAFETY: successful uname initializes the NUL-terminated machine field.
+        unsafe {
+            if libc::uname(info.as_mut_ptr()) == 0 {
+                let info = info.assume_init();
+                if let Ok(model) = std::ffi::CStr::from_ptr(info.machine.as_ptr()).to_str()
+                    && (model.starts_with("iPhone") || model.starts_with("iPad"))
+                {
+                    return Some(model.to_owned());
+                }
+            }
+        }
+        if let makepad_widgets::OsType::Ios(params) = _cx.os_type() {
+            return Some(params.device_model.clone());
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    None
+}
+
 /// The phone has a system image picker and a camera bridge.
 pub fn is_phone() -> bool {
     cfg!(any(target_os = "android", target_os = "ios"))
@@ -194,6 +221,22 @@ mod android {
         if !started {
             deliver(Picked::Failed(picker_unavailable()));
         }
+    }
+
+    pub fn device_model() -> Option<String> {
+        let mut model = None;
+        with_activity(|env, _| {
+            let Ok(value) = env
+                .get_static_field("android/os/Build", "MODEL", "Ljava/lang/String;")
+                .and_then(|field| field.l())
+            else {
+                return;
+            };
+            if !value.is_null() {
+                model = env.get_string(&JString::from(value)).ok().map(String::from);
+            }
+        });
+        model.filter(|name| !name.trim().is_empty() && !name.eq_ignore_ascii_case("unknown"))
     }
 
     /// `Locale.getDefault().toLanguageTag()`, such as `zh-CN` or `en-US`.

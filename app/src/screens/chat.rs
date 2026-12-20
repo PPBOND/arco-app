@@ -1205,7 +1205,7 @@ impl ChatScreen {
         let task = composer_task(active, typed, session.can_steer());
         let enabled = ready
             && match task {
-                Task::Stop => !thread.interrupting,
+                Task::Stop => !thread.interrupting(),
                 // Content on its way back into the draft must arrive before it can be sent.
                 Task::Send | Task::Steer | Task::Queue => {
                     typed
@@ -1229,7 +1229,7 @@ impl ChatScreen {
         prompt.set_stop(
             cx,
             active && task != Task::Stop,
-            ready && !thread.interrupting,
+            ready && !thread.interrupting(),
         );
         let hint = if held {
             Refusal::DraftsUnread.to_string()

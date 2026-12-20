@@ -46,7 +46,7 @@ live_design! {
         }
         <View> {
             width: Fill, height: Fit
-            flow: Down, spacing: 4
+            flow: Down, spacing: 2
             label = <Label> {
                 width: Fill, padding: 0, flow: Right
                 draw_text: {color: #FFFFFF, text_style: <ConversationStrong> {font_size: 12.5}}
@@ -55,7 +55,11 @@ live_design! {
                 width: Fill, height: Fit, spacing: 6
                 align: {y: 0.5}
                 dot = <Dot> {width: 6, height: 6}
-                status = <Label> {width: Fill, padding: 0, flow: Right, draw_text: {color: #B9CAE5, text_style: <ConversationBody> {font_size: 9.25}}}
+                status = <Label> {width: Fill, padding: 0, flow: Right, draw_text: {color: #DEE9FA, text_style: <ConversationBody> {font_size: 9.25}}}
+            }
+            route = <Label> {
+                width: Fill, padding: 0, flow: Right
+                draw_text: {color: #B9CAE5, text_style: <ConversationBody> {font_size: 9.25}}
             }
         }
         remove = <GlassButton> {
@@ -295,8 +299,9 @@ impl Widget for HostsScreen {
                         ),
                     );
                     let (status, color) = host_state(state, host);
-                    let detail = format!("{status} · {}", route_text(host));
-                    set_label(cx, &row.label(ids!(status)), &crate::text::one_line(&detail, cols));
+                    set_label(cx, &row.label(ids!(status)), &crate::text::one_line(&status, cols));
+                    let route = crate::text::one_line(&route_text(host), cols);
+                    set_label(cx, &row.label(ids!(route)), &route);
                     row.view(ids!(dot))
                         .apply_over(cx, live! {draw_bg:{color:(color)}});
                     row

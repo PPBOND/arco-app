@@ -23,7 +23,7 @@ use arco_mobile_core::{
 use makepad_widgets::*;
 
 use crate::{
-    kit::messages::MessagesWidgetRefExt,
+    kit::{messages::MessagesWidgetRefExt, prompt_input::PromptInputWidgetRefExt},
     platform::{self, CameraAccess, Lifecycle, Picked},
     scan::Scanner,
     screens::{
@@ -2430,6 +2430,14 @@ impl App {
             (Screen::Changes, ids!(screens.changes)),
             (Screen::Overview, ids!(screens.overview)),
         ];
+        for (editor_screen, path) in [
+            (Screen::Chat, ids!(screens.chat.prompt)),
+            (Screen::NewThread, ids!(screens.new_thread.prompt)),
+        ] {
+            if editor_screen != screen {
+                self.ui.prompt_input(path).release_editor_focus(cx);
+            }
+        }
         for (candidate, id) in screens {
             self.ui.widget(id).set_visible(cx, candidate == screen);
         }

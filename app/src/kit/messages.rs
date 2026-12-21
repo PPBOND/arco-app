@@ -52,6 +52,10 @@ const PICTURE_SIDE: f64 = 200.0;
 /// Pictures side by side are smaller.
 const PICTURE_SIDE_MANY: f64 = 104.0;
 
+fn loaded_older_items(previous: Option<u64>, current: Option<u64>) -> bool {
+    previous.zip(current).is_some_and(|(before, after)| after < before)
+}
+
 /// Keep the first visible row at the top even after several input events were
 /// coalesced. Unknown heights are resolved by PortalList on this draw.
 fn normalize_scroll(
@@ -102,6 +106,7 @@ struct DrawnRow {
     choices: Vec<AppAction>,
     /// Pictures the row shows.
     pictures: usize,
+    picture_start: usize,
     project_path: Option<String>,
 }
 
@@ -118,6 +123,8 @@ struct ItemView {
     pictures: Rc<Vec<String>>,
     /// Local Markdown links by the part immediately preceding their preview.
     links: Rc<Vec<(usize, String)>>,
+    /// Inline pictures stored in the source at this part, by original image number.
+    inline_pictures: Rc<Vec<(usize, usize)>>,
 }
 
 /// Bound each window's requests within the rasterizer's CPU cache capacity.
@@ -659,6 +666,8 @@ pub struct Messages {
     /// The host and thread the last draw showed.
     #[rust]
     drawn_for: Option<(String, String)>,
+    #[rust]
+    loaded_head: Option<u64>,
 
     /// Thumbnails of the open thread's pictures.
     #[rust]
@@ -691,21 +700,27 @@ impl Widget for Messages {
             }
             _ => None,
         };
-        let tracking = pointer.map(|(state, time, abs)| {
+        if let Some((TouchState::Start, time, abs)) = pointer {
+            // Brake before giving the event to the list or any of its row controls.
+            self.stop_motion();
             let list = self.portal_list(ids!(list));
-            let before = list.scroll_position();
-            (state, time, abs, list, before)
+            if list.area().rect(cx).contains(abs) {
+                self.motion.begin(time);
+            }
+        }
+        let moving = matches!(pointer, Some((TouchState::Move, ..))) && self.motion.active();
+        let before = moving.then(|| {
+            let list = self.portal_list(ids!(list));
+            (list.scroll_position(), list)
         });
         self.deref.handle_event(cx, event, scope);
-        if let Some((state, time, abs, list, before)) = tracking {
+        if let Some((state, time, _)) = pointer {
             match state {
-                TouchState::Start => {
-                    self.stop_motion();
-                    if list.area().rect(cx).contains(abs) {
-                        self.motion.begin(time);
+                TouchState::Move => {
+                    if let Some((offset, list)) = before {
+                        self.motion.moved(time, list.scroll_position() - offset);
                     }
                 }
-                TouchState::Move => self.motion.moved(time, list.scroll_position() - before),
                 TouchState::Stop if self.motion.active() => {
                     if self.motion.release(time, Instant::now()) {
                         self.coast_frame = cx.new_next_frame();
@@ -713,20 +728,33 @@ impl Widget for Messages {
                         self.sync_jump = cx.new_next_frame();
                     }
                 }
-                TouchState::Stop | TouchState::Stable => {}
+                _ => {}
             }
         }
         if self.coast_frame.is_event(event).is_some() {
+            self.coast_frame = NextFrame::default();
             let list = self.portal_list(ids!(list));
             let first = list.first_id();
             let offset = list.scroll_position();
-            if let Some(dy) = self.motion.step(Instant::now())
-                && !(dy < 0. && self.at_end || dy > 0. && first == 0 && offset >= 0.)
+            let current_head = scope
+                .data
+                .get::<AppState>()
+                .and_then(AppState::session)
+                .and_then(|session| session.thread.as_ref())
+                .and_then(|thread| thread.timeline.as_ref())
+                .and_then(|timeline| timeline.items().front())
+                .map(|item| item.ordinal);
+            // A network event can prepend history just before a queued coast tick.
+            // Let the draw remap the old anchor before any more scroll is applied.
+            if loaded_older_items(self.loaded_head, current_head)
+                || self.motion.blocked_at_edge(first == 0 && offset >= -0.5, self.at_end)
             {
-                list.set_first_id_and_scroll(first, offset + dy);
-                self.coast_frame = cx.new_next_frame();
-            } else {
                 self.stop_motion();
+            } else if let Some(dy) = self.motion.step(Instant::now()) {
+                list.set_first_id_and_scroll(first, offset + dy);
+                if self.motion.coasting() {
+                    self.coast_frame = cx.new_next_frame();
+                }
             }
             list.area().redraw(cx);
         }
@@ -843,6 +871,13 @@ impl Widget for Messages {
                 list.position_of_item(cx, end),
                 list.area().rect(cx).size.y,
             );
+            if self.motion.blocked_at_edge(
+                list.first_id() == 0 && list.scroll_position() >= -0.5,
+                at_end,
+            ) {
+                self.stop_motion();
+                self.sync_jump = cx.new_next_frame();
+            }
             if self.at_end != at_end {
                 self.at_end = at_end;
                 self.button(ids!(jump_to_bottom)).set_visible(cx, !at_end);
@@ -892,6 +927,7 @@ impl Messages {
                 self.reset_warming(cx);
             }
             self.drawn.clear();
+            self.loaded_head = None;
             return;
         };
         let same_thread = self
@@ -909,6 +945,16 @@ impl Messages {
             self.thumbs.clear();
         }
         let items = timeline.items();
+        let loaded_head = items.front().map(|item| item.ordinal);
+        if same_thread && loaded_older_items(self.loaded_head, loaded_head) && self.motion.coasting() {
+            // Older history can arrive during a fling. Resolve the existing anchor
+            // against the new rows without carrying the old release velocity past it.
+            self.stop_motion();
+        }
+        self.loaded_head = loaded_head;
+        if state.confirm.is_some() || state.viewer.is_some() {
+            self.stop_motion();
+        }
         let first = list_ref.first_id();
         let scroll = list_ref.scroll_position();
         let working = state.is_ready()
@@ -941,7 +987,8 @@ impl Messages {
         let jump_requested = self.jump_item.is_some();
         // A decoded image or the keyboard can change row height even
         // when no timeline event arrived. Keep the end pinned until the user moves.
-        let pinned = self.at_end && self.last_position == Some((first, scroll));
+        let pinned = self.at_end && !self.motion.active()
+            && self.last_position == Some((first, scroll));
         list_ref.set_tail_range(false);
         if let Some(at) = self.jump_item.take().and_then(|id| self.rows.target(timeline, &id)) {
             list_ref.set_first_id_and_scroll(at, 0.0);
@@ -1163,15 +1210,16 @@ impl Messages {
                 row.label(ids!(files)).set_text(cx, &view.files);
                 if part == 0 {
                     drawn.pictures =
-                        fill_pictures(cx, &row, item, &view.pictures, 4, &mut self.thumbs);
+                        fill_pictures(cx, &row, item, &view.pictures, 0, 4, &mut self.thumbs);
                 }
                 row
             }
             ItemKind::AgentMessage { streaming, .. } => {
                 let view = &self.rows.views[&item.id];
                 let row = list.item(cx, index, live_id!(AgentLine));
-                row.widget(ids!(markdown))
-                    .set_text(cx, view.parts.get(part).map_or("", String::as_str));
+                let body = view.parts.get(part).map_or("", String::as_str);
+                row.view(ids!(markdown_box)).set_visible(cx, !body.trim().is_empty());
+                row.widget(ids!(markdown)).set_text(cx, body);
                 let last = part + 1 >= view.parts.len();
                 // A virtual row boundary within one list must not add a paragraph gap.
                 let (top, bottom) = reply_padding(&view.parts, part);
@@ -1190,9 +1238,10 @@ impl Messages {
                     self.measured_width - 36.0,
                     &mut self.thumbs,
                 );
-                if last {
-                    drawn.pictures =
-                        fill_pictures(cx, &row, item, &view.pictures, 4, &mut self.thumbs);
+                if let Some(&(_, picture)) = view.inline_pictures.iter().find(|(at, _)| *at == part) {
+                    drawn.picture_start = picture;
+                    let keys = view.pictures.get(picture..picture + 1).unwrap_or_default();
+                    drawn.pictures = fill_pictures(cx, &row, item, keys, picture, 4, &mut self.thumbs);
                 } else {
                     hide_pictures(cx, &row, 4);
                 }
@@ -1377,7 +1426,7 @@ impl Messages {
             row.label(ids!(code.text)).set_text(cx, text);
         }
         if last && !reasoning {
-            fill_pictures(cx, row, item, &view.pictures, 2, &mut self.thumbs)
+            fill_pictures(cx, row, item, &view.pictures, 0, 2, &mut self.thumbs)
         } else {
             hide_pictures(cx, row, 2);
             0
@@ -1555,7 +1604,7 @@ impl Messages {
             ChatLineAction::Image(position) if position < drawn.pictures => {
                 Some(AppAction::ViewImage(ImageKey::Item {
                     item_id: item.id.clone(),
-                    index: position,
+                    index: drawn.picture_start + position,
                 }))
             }
             ChatLineAction::Answer => match &item.kind {
@@ -1841,6 +1890,7 @@ fn hide_pictures(cx: &mut Cx, row: &WidgetRef, slots: usize) {
         release_picture(cx, &row.view(slot).image(ids!(image)));
     }
     row.view(ids!(images)).set_visible(cx, false);
+    row.view(ids!(picture_status)).set_visible(cx, false);
 }
 
 /// Lets go of a picture's texture: the image's own and the one its last draw handed to the
@@ -1860,6 +1910,7 @@ fn fill_pictures(
     row: &WidgetRef,
     item: &Item,
     keys: &[String],
+    start: usize,
     slots: usize,
     thumbs: &mut ImageCache,
 ) -> usize {
@@ -1875,7 +1926,7 @@ fn fill_pictures(
         let decoded = keys.get(position).and_then(|key| {
             thumbs.get(key, images::THUMB_SIDE, || {
                 media::item_images(item)
-                    .get(position)
+                    .get(start + position)
                     .map(|image| image.data)
             })
         });
@@ -1898,12 +1949,26 @@ fn fill_pictures(
         }
     }
     row.view(ids!(images)).set_visible(cx, visible > 0);
+    let hint = row.view(ids!(picture_status));
+    hint.set_visible(cx, shown > 0 && visible == 0);
+    if shown > 0 && visible == 0 {
+        let text = if keys.iter().take(slots).any(|key| thumbs.pending(key)) {
+            tr!("正在加载图片…", "Loading picture…")
+        } else {
+            tr!("图片无法预览", "Picture unavailable")
+        };
+        crate::style::set_label(cx, &hint.label(ids!(picture_label)), text);
+    }
     shown
 }
 
 /// Split after a project image, before the following paragraph or table. Parsing the original
 /// source keeps examples inside code out of the file reader.
-fn reply_parts(body: &str, links: &mut Vec<(usize, String)>) -> Vec<String> {
+fn reply_parts(
+    body: &str,
+    links: &mut Vec<(usize, String)>,
+    inline_pictures: &mut Vec<(usize, usize)>,
+) -> Vec<String> {
     use pulldown_cmark::{Event, Parser, Tag};
     // Strip the host's hidden citation trailer before it can occupy rows of its own.
     let body = if body.trim_end().ends_with("</oai-mem-citation>") {
@@ -1920,14 +1985,25 @@ fn reply_parts(body: &str, links: &mut Vec<(usize, String)>) -> Vec<String> {
     };
     let mut parts = Vec::new();
     let mut from = 0;
+    enum Picture {
+        Inline(usize),
+        Project { href: String, caption: String },
+    }
+    let mut previews: Vec<_> = media::markdown_image_spans(body)
+        .into_iter()
+        .filter(|span| media::data_uri(span.target).is_some())
+        .enumerate()
+        .map(|(i, span)| (span.start..span.end, Picture::Inline(i)))
+        .collect();
     if body.contains("](") {
         for (event, span) in Parser::new(body).into_offset_iter() {
-            let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event
-            else {
-                continue;
+            let Event::Start(tag) = event else { continue };
+            let (dest_url, image) = match tag {
+                Tag::Link { dest_url, .. } => (dest_url, false),
+                Tag::Image { dest_url, .. } => (dest_url, true),
+                _ => continue,
             };
-            if span.start < from
-                || dest_url.len() > 4096
+            if dest_url.len() > 4096
                 || dest_url.starts_with("data:")
                 || dest_url.contains("://") && !dest_url.starts_with("file://")
             {
@@ -1937,20 +2013,39 @@ fn reply_parts(body: &str, links: &mut Vec<(usize, String)>) -> Vec<String> {
             if media::image_mime(name).is_none() {
                 continue;
             }
-            let Some((label, _)) = body[span.clone()].split_once("](") else {
+            let Some((caption, _)) = body[span.clone()].split_once("](") else {
                 continue;
             };
-            let label = label.trim_start_matches('!').trim_start_matches('[').trim();
-            let label = if label.is_empty() {
-                tr!("图片", "Picture")
+            let caption = if image {
+                String::new()
             } else {
-                label
+                caption.trim_start_matches('[').trim().to_owned()
             };
-            let section = format!("{}{label}", &body[from..span.start]);
-            parts.extend(text::markdown_parts(&render::agent_markdown(&section)));
-            links.push((parts.len() - 1, dest_url.into_string()));
-            from = span.end;
+            previews.push((span, Picture::Project { href: dest_url.into_string(), caption }));
         }
+    }
+    previews.sort_unstable_by_key(|(span, _)| span.start);
+    for (span, picture) in previews {
+        if span.start < from {
+            continue;
+        }
+        let previous = &body[from..span.start];
+        match picture {
+            Picture::Inline(i) => {
+                if !previous.trim().is_empty() {
+                    parts.extend(text::markdown_parts(&render::agent_markdown(previous)));
+                }
+                inline_pictures.push((parts.len(), i));
+                parts.push(String::new());
+            }
+            Picture::Project { href, caption } => {
+                let section = format!("{previous}{caption}");
+                let shaped = render::agent_markdown(section.trim_end());
+                parts.extend(text::markdown_parts(&shaped));
+                links.push((parts.len() - 1, href));
+            }
+        }
+        from = span.end;
     }
     if from == 0 || !body[from..].trim().is_empty() {
         parts.extend(text::markdown_parts(&render::agent_markdown(&body[from..])));
@@ -2047,10 +2142,11 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
         })
         .collect();
     let mut links = Vec::new();
+    let mut inline_pictures = Vec::new();
     let mut stream = None;
     let (parts, files) = match &item.kind {
         ItemKind::UserMessage { content } => {
-            let (body, files) = render::user_content(content);
+            let (body, files) = render::user_content_for_transcript(content);
             // Blank lines at the ends would show as empty space inside the bubble.
             let body = body.trim_start_matches(['\n', '\r']).trim_end();
             let parts = if body.is_empty() {
@@ -2084,13 +2180,13 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
             stream = Some(appender);
             (parts, String::new())
         }
-        ItemKind::AgentMessage { text, .. } => (reply_parts(text, &mut links), String::new()),
+        ItemKind::AgentMessage { text, .. } => (reply_parts(text, &mut links, &mut inline_pictures), String::new()),
         ItemKind::Reasoning { text, .. } if open => (
             text::markdown_parts(&render::agent_markdown(text)),
             String::new(),
         ),
         ItemKind::ToolCall(call) if open => (
-            text::plain_parts(&render::tool_details(call)),
+            text::plain_parts(&render::tool_details_for_transcript(call)),
             String::new(),
         ),
         _ => (Vec::new(), String::new()),
@@ -2102,6 +2198,7 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
         files: files.into(),
         pictures: Rc::new(pictures),
         links: Rc::new(links),
+        inline_pictures: Rc::new(inline_pictures),
     }
 }
 
@@ -2288,7 +2385,7 @@ mod tests {
                 fresh.sync(&timeline, &open, true, "h/t");
                 assert_eq!(rows.lines, fresh.lines);
                 assert_eq!(rows.anchors, fresh.anchors);
-                assert_eq!(*rows.views["i"].parts, reply_parts(text, &mut Vec::new()));
+                assert_eq!(*rows.views["i"].parts, reply_parts(text, &mut Vec::new(), &mut Vec::new()));
                 assert!(rows.views["i"].stream.is_some());
                 assert!(max_tail <= 8, "{name} batch={batch}: {max_tail} rows changed");
                 assert!(rows.views["i"].parts.len() > max_tail * 5);
@@ -2329,7 +2426,7 @@ mod tests {
                     panic!("missing streaming reply");
                 };
                 let mut links = Vec::new();
-                let expected = reply_parts(text, &mut links);
+                let expected = reply_parts(text, &mut links, &mut Vec::new());
                 assert_eq!(*rows.views["i"].parts, expected, "append {delta:?}");
                 assert_eq!(*rows.views["i"].links, links);
                 assert_eq!(
@@ -2477,6 +2574,14 @@ mod tests {
     }
 
     #[test]
+    fn older_page_is_distinct_from_a_streaming_tail() {
+        assert!(loaded_older_items(Some(8), Some(2)));
+        assert!(!loaded_older_items(Some(8), Some(8)));
+        assert!(!loaded_older_items(Some(8), Some(11)));
+        assert!(!loaded_older_items(None, Some(1)));
+    }
+
+    #[test]
     fn follow_requires_the_full_tail_after_alignment() {
         assert!(!tail_visible(None, 400.));
         assert!(!tail_visible(Some(399.), 400.));
@@ -2579,11 +2684,11 @@ mod tests {
             "x".repeat(900)
         );
         let mut links = Vec::new();
-        let parts = reply_parts(&body, &mut links);
+        let parts = reply_parts(&body, &mut links, &mut Vec::new());
         assert!(parts.len() > 3);
-        assert_eq!(reply_parts(&format!("{body}{trailer}"), &mut links), parts);
+        assert_eq!(reply_parts(&format!("{body}{trailer}"), &mut links, &mut Vec::new()), parts);
         let code = "```html\n<oai-mem-citation>\nexample\n</oai-mem-citation>";
-        assert!(reply_parts(code, &mut links).concat().contains("example"));
+        assert!(reply_parts(code, &mut links, &mut Vec::new()).concat().contains("example"));
         let items = VecDeque::from([item(ItemKind::AgentMessage {
             text: body,
             streaming: false,
@@ -2628,7 +2733,22 @@ mod tests {
     }
 
     #[test]
-    fn image_only_rows_always_have_a_text_marker() {
+    fn inline_pictures_stay_between_their_paragraphs() {
+        let reply = item(ItemKind::AgentMessage {
+            text: "Before\n\n![first](data:image/png;base64,AAAA)\n\nMiddle\n\n![second](data:image/png;base64,BBBB)\n\nAfter".into(),
+            streaming: false,
+        });
+        let view = derive(&reply, false, "h/t");
+        assert_eq!(view.inline_pictures.as_slice(), [(1, 0), (3, 1)]);
+        assert_eq!(view.parts[0].trim(), "Before");
+        assert!(view.parts[1].is_empty());
+        assert_eq!(view.parts[2].trim(), "Middle");
+        assert!(view.parts[3].is_empty());
+        assert_eq!(view.parts[4].trim(), "After");
+    }
+
+    #[test]
+    fn image_only_rows_keep_a_preview_without_a_duplicate_marker() {
         for (mime, data) in [("image/gif", "R0lGODlh"), ("image/webp", "UklGRg=="), ("image/png", "AAAA")] {
             let user = item(ItemKind::UserMessage {
                 content: vec![ContentBlock::Image {
@@ -2641,7 +2761,7 @@ mod tests {
             for row in [user, agent] {
                 let view = derive(&row, false, "h/t");
                 assert_eq!(view.pictures.len(), 1);
-                assert!(view.parts[0].contains("图片"));
+                assert!(view.parts.iter().all(String::is_empty));
             }
         }
     }

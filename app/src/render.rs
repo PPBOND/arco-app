@@ -22,6 +22,14 @@ pub const DETAIL_LIMIT: usize = 16 * 1024;
 /// What a user message shows: its text, then the files it mentioned. Images it carries show as
 /// pictures; one the host only names by address is marked in the text.
 pub fn user_content(content: &[ContentBlock]) -> (String, String) {
+    user_content_parts(content, true)
+}
+
+pub fn user_content_for_transcript(content: &[ContentBlock]) -> (String, String) {
+    user_content_parts(content, false)
+}
+
+fn user_content_parts(content: &[ContentBlock], mark_inline_images: bool) -> (String, String) {
     let mut text = Vec::new();
     let mut files = Vec::new();
     for block in content {
@@ -30,7 +38,11 @@ pub fn user_content(content: &[ContentBlock]) -> (String, String) {
                 text.push(body.as_str())
             }
             ContentBlock::Text { .. } => {}
-            ContentBlock::Image { .. } => text.push(tr!("［图片］", "[image]")),
+            ContentBlock::Image { data, .. } => {
+                if mark_inline_images || data.is_none() {
+                    text.push(tr!("［图片］", "[image]"));
+                }
+            }
             ContentBlock::File { path, name } => {
                 files.push(name.clone().unwrap_or_else(|| path.clone()));
             }
@@ -747,8 +759,21 @@ fn cells(line: &str) -> Option<Vec<String>> {
 /// only up to [`DETAIL_LIMIT`], so a long output costs the same on every draw however much the
 /// tool printed.
 pub fn tool_details(call: &ToolCall) -> String {
+    tool_details_with_images(call, true)
+}
+
+pub fn tool_details_for_transcript(call: &ToolCall) -> String {
+    tool_details_with_images(call, false)
+}
+
+fn tool_details_with_images(call: &ToolCall, mark_images: bool) -> String {
     let mut out = Capped::default();
+    let mut has_image = false;
     for content in &call.content {
+        if !mark_images && matches!(content, ToolContent::Image { .. }) {
+            has_image = true;
+            continue;
+        }
         if out.full() {
             out.cut = true;
             break;
@@ -819,7 +844,7 @@ pub fn tool_details(call: &ToolCall) -> String {
             None => out.push(&location.path),
         }
     }
-    if out.text.is_empty() {
+    if out.text.is_empty() && !has_image {
         out.push(tr!("没有输出。", "No output."));
     }
     out.finish()
@@ -1070,6 +1095,16 @@ mod tests {
         }]);
         assert_eq!(tool_details(&diff), "--- a.rs\n+++ a.rs\n-old\n+new\n");
         assert_eq!(tool_details(&call(Vec::new())), "没有输出。");
+    }
+
+    #[test]
+    fn expanded_image_tool_uses_the_preview_instead_of_a_marker() {
+        let call = call(vec![ToolContent::Image {
+            mime_type: "image/png".into(),
+            data: "AAAA".into(),
+        }]);
+        assert_eq!(tool_details_for_transcript(&call), "");
+        assert_eq!(tool_details(&call), "［图片］");
     }
 
     #[test]

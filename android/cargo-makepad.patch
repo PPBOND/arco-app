@@ -321,6 +321,18 @@ index 7ffa57f..92f47b8 100644
 +        return out.toByteArray();
 +    }
 +
+@@ -815,6 +957,9 @@ public class MakepadActivity
++                if (view == null) return;
+                 if (show) {
+                     InputMethodManager imm = (InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE);
+-                    imm.showSoftInput(view, 0);
++                    if (imm == null) return;
++                    if (!view.hasFocus() && !view.requestFocus()) return;
++                    imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT);
+                 } else {
+                     InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+-                    imm.hideSoftInputFromWindow(view.getWindowToken(),0);
++                    if (imm != null) imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
 diff --git a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java
 index 13356a2..498db3b 100644
 --- a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java

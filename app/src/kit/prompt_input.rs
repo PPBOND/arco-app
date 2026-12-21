@@ -32,37 +32,59 @@ live_design! {
     use link::shaders::*;
     use crate::style::*;
 
-    // Kettu's round send button: a 34-unit face inside a 40-unit hit area. `base` and `ink` are
-    // set per face; `busy` replaces the glyph with three dots while a message is on its way.
+    // Paint the control and its glyph from the same center. Empty Button labels
+    // and SVG intrinsic bounds otherwise move the glyph off the visible axis.
     SendFace = <Button> {
-        width: 40, height: 40
-        padding: 0, margin: 0
-        align: {x: 0.5, y: 0.5}
+        width: 44, height: 44
+        padding: 0, margin: 0, spacing: 0
         text: ""
-        icon_walk: { width: 15, height: 18, margin: 0 }
-        draw_icon: {
-            color: (ARCO_PRIMARY_INK)
-            color_hover: (ARCO_PRIMARY_INK)
-            color_down: (ARCO_PRIMARY_INK)
-            color_focus: (ARCO_PRIMARY_INK)
-            color_disabled: (ARCO_DISABLED)
-        }
+        icon_walk: {width: 0, height: 0, margin: 0}
         draw_bg: {
             instance enabled: 1.0
             instance busy: 0.0
+            instance symbol: 0.0
             uniform base: (ARCO_PRIMARY_SOFT)
             uniform ink: (ARCO_PRIMARY_INK)
             uniform idle: (ARCO_PRESS)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 let c = self.rect_size * 0.5;
-                sdf.circle(c.x, c.y, 17.0);
+                sdf.circle(c.x, c.y, 16.0);
                 let pressed = vec4(self.base.xyz * 0.92, self.base.w);
                 sdf.fill(mix(self.idle, mix(self.base, pressed, self.down), self.enabled));
                 if self.busy > 0.5 {
-                    sdf.circle(c.x - 6.0, c.y, 1.9);
-                    sdf.circle(c.x, c.y, 1.9);
-                    sdf.circle(c.x + 6.0, c.y, 1.9);
+                    sdf.circle(c.x - 5.0, c.y, 1.55);
+                    sdf.circle(c.x, c.y, 1.55);
+                    sdf.circle(c.x + 5.0, c.y, 1.55);
+                    sdf.fill(self.ink);
+                } else if self.symbol < 0.5 {
+                    sdf.move_to(c.x - 5.1, c.y - 0.1);
+                    sdf.line_to(c.x, c.y - 5.2);
+                    sdf.line_to(c.x + 5.1, c.y - 0.1);
+                    sdf.stroke(self.ink, 1.65);
+                    sdf.move_to(c.x, c.y - 5.2);
+                    sdf.line_to(c.x, c.y + 6.1);
+                    sdf.stroke(self.ink, 1.65);
+                } else if self.symbol < 1.5 {
+                    sdf.box(c.x - 4.8, c.y - 4.8, 9.6, 9.6, 1.2);
+                    sdf.fill(self.ink);
+                } else if self.symbol < 2.5 {
+                    // The path fill supports convex shapes. Two mirrored halves
+                    // keep the bolt visible and centered without SVG padding.
+                    sdf.move_to(c.x + 1.6, c.y - 7.0);
+                    sdf.line_to(c.x + 0.6, c.y + 1.5);
+                    sdf.line_to(c.x - 5.8, c.y + 1.5);
+                    sdf.close_path();
+                    sdf.fill(self.ink);
+                    sdf.move_to(c.x - 1.6, c.y + 7.0);
+                    sdf.line_to(c.x - 0.6, c.y - 1.5);
+                    sdf.line_to(c.x + 5.8, c.y - 1.5);
+                    sdf.close_path();
+                    sdf.fill(self.ink);
+                } else {
+                    sdf.box(c.x - 5.6, c.y - 4.9, 11.2, 1.65, 0.45);
+                    sdf.box(c.x - 5.6, c.y - 0.825, 11.2, 1.65, 0.45);
+                    sdf.box(c.x - 4.1, c.y + 3.25, 8.2, 1.65, 0.45);
                     sdf.fill(self.ink);
                 }
                 return sdf.result;
@@ -70,27 +92,24 @@ live_design! {
         }
     }
 
-    // Kettu's bare "+": no circle at rest, a soft rounded fill while pressed.
     ComposerIcon = <Button> {
-        width: 34, height: 40
-        padding: 0, margin: 0
+        width: 40, height: 44
+        padding: 0, margin: 0, spacing: 0
         text: ""
-        align: {x: 0.5, y: 0.5}
-        icon_walk: { width: 20, height: 20, margin: 0 }
-        draw_icon: {
-            color: (ARCO_MUTED)
-            color_hover: (ARCO_MUTED)
-            color_down: (ARCO_TEXT)
-            color_focus: (ARCO_MUTED)
-            color_disabled: (ARCO_FAINT)
-        }
+        icon_walk: {width: 0, height: 0, margin: 0}
         draw_bg: {
             uniform press: (ARCO_HOVER)
+            uniform glyph: (ARCO_TEXT2)
+            uniform pressed_glyph: (ARCO_TEXT)
             uniform radius: (ARCO_RADIUS_CONTROL)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(0.0, 3.0, self.rect_size.x, self.rect_size.y - 6.0, self.radius);
                 sdf.fill(mix(#00000000, self.press, self.down));
+                let c = self.rect_size * 0.5;
+                sdf.box(c.x - 6.7, c.y - 0.9, 13.4, 1.8, 0.55);
+                sdf.box(c.x - 0.9, c.y - 6.7, 1.8, 13.4, 0.55);
+                sdf.fill(mix(self.glyph, self.pressed_glyph, self.down));
                 return sdf.result;
             }
         }
@@ -100,7 +119,7 @@ live_design! {
     // at rest (the access mode tints it red when it relaxes safeguards), softly filled while
     // pressed, like Kettu's composer controls.
     ComposerPill = <View> {
-        width: Fit, height: 34
+        width: Fit, height: 36
         padding: {left: 6, right: 6}
         spacing: 4
         align: {y: 0.5}
@@ -137,7 +156,7 @@ live_design! {
     // shield alone.
     ModePill = <ComposerPill> {
         icon = <Icon> {
-            icon_walk: { width: 13, height: 16 }
+            icon_walk: { width: 13, height: 13 }
             draw_icon: { svg_file: dep("crate://self/resources/icons/shield.svg"), color: (ARCO_TEXT2) }
         }
         label_box = <View> {
@@ -151,7 +170,9 @@ live_design! {
 
     // The model, muted after it the reasoning effort, and a chevron.
     ModelPill = <ComposerPill> {
+        padding: {left: 5, right: 5}
         spacing: 4
+        draw_bg: {color: #F0F3F7, radius: 6.0}
         <View> {
             width: Fit, height: Fit
             spacing: 5
@@ -168,9 +189,21 @@ live_design! {
                 }
             }
         }
-        <Icon> {
-            icon_walk: { width: 12, height: 7 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/down.svg"), color: (ARCO_FAINT) }
+        <View> {
+            width: 9, height: 14
+            show_bg: true
+            draw_bg: {
+                color: (ARCO_MUTED)
+                fn pixel(self) -> vec4 {
+                    let c = self.rect_size * 0.5;
+                    let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                    sdf.move_to(c.x - 2.8, c.y - 1.4);
+                    sdf.line_to(c.x, c.y + 1.4);
+                    sdf.line_to(c.x + 2.8, c.y - 1.4);
+                    sdf.stroke(self.color, 1.15);
+                    return sdf.result;
+                }
+            }
         }
     }
 
@@ -285,10 +318,6 @@ live_design! {
     // last 1.5 units of its own rectangle. Pictures, then file chips, then the text, then one
     // row of controls.
     pub PromptInput = {{PromptInput}} {
-        send_icon: dep("crate://self/resources/icons/up.svg"),
-        stop_icon: dep("crate://self/resources/icons/stop_round.svg"),
-        steer_icon: dep("crate://self/resources/icons/bolt.svg"),
-        queue_icon: dep("crate://self/resources/icons/queue.svg"),
         width: Fill, height: Fit
         flow: Down, spacing: 4
         padding: {top: 7, bottom: 5, left: 8, right: 8}
@@ -339,67 +368,59 @@ live_design! {
                 }
             }
         }
-        text_input = <TextInput> {
-            width: Fill
-            height: Fit { min: 30, max: 148 }
-            padding: {top: 4, bottom: 4, left: 6, right: 6}
-            is_multiline: true
-            autocapitalize: Sentences
-            draw_bg: {
-                fn pixel(self) -> vec4 {
-                    return vec4(0.);
+        editor = {{ComposerEditor}} <View> {
+            width: Fill, height: Fit
+            flow: Down
+            text_input = <TextInput> {
+                width: Fill
+                height: Fit { min: 38, max: 148 }
+                padding: {top: 4, bottom: 4, left: 6, right: 6}
+                is_multiline: true
+                autocapitalize: Sentences
+                draw_bg: {
+                    fn pixel(self) -> vec4 {
+                        return vec4(0.);
+                    }
                 }
-            }
-            draw_text: {
-                color: (ARCO_TEXT)
-                color_hover: (ARCO_TEXT)
-                color_focus: (ARCO_TEXT)
-                color_empty: (ARCO_FAINT)
-                color_empty_focus: (ARCO_FAINT)
-                text_style: <ConversationBody> {}
-            }
-            draw_selection: {
-                color: #CCE0FA
-                color_hover: #CCE0FA
-                color_focus: #CCE0FA
-            }
-            draw_cursor: {
-                color: (ARCO_PRIMARY)
+                draw_text: {
+                    color: (ARCO_TEXT)
+                    color_hover: (ARCO_TEXT)
+                    color_focus: (ARCO_TEXT)
+                    color_empty: (ARCO_FAINT)
+                    color_empty_focus: (ARCO_FAINT)
+                    text_style: <ConversationBody> {}
+                }
+                draw_selection: {
+                    color: #CCE0FA
+                    color_hover: #CCE0FA
+                    color_focus: #CCE0FA
+                }
+                draw_cursor: {
+                    color: (ARCO_PRIMARY)
+                }
             }
         }
         // Kettu's one control row: "+", the access mode, the model against the right end,
         // then a separate Stop and the send button, always the last on the right.
         controls = <View> {
-            width: Fill, height: 40
+            width: Fill, height: 44
             flow: Right
             align: {y: 0.5}
             bar = <View> {
-                width: Fill, height: 40
+                width: Fill, height: 44
                 flow: Right, spacing: 4
                 align: {y: 0.5}
-                plus = <ComposerIcon> {
-                    draw_icon: { svg_file: dep("crate://self/resources/icons/add.svg") }
-                }
+                plus = <ComposerIcon> {}
                 mode = <ModePill> { visible: false }
                 <View> { width: Fill, height: 1 }
                 model = <ModelPill> { visible: false }
             }
             stop = <SendFace> {
                 visible: false
-                margin: {left: 8}
-                icon_walk: { width: 11, height: 11 }
-                draw_icon: {
-                    svg_file: dep("crate://self/resources/icons/stop_round.svg")
-                    color: #FFFFFF
-                    color_hover: #FFFFFF
-                    color_down: #FFFFFF
-                    color_focus: #FFFFFF
-                    color_disabled: #FFFFFF
-                }
-                draw_bg: { base: (ARCO_INK) }
+                draw_bg: {symbol: 1.0, base: #E9EDF2, ink: #34465C}
             }
             submit = <SendFace> {
-                margin: {left: 4}
+                margin: 0
                 enable_long_press: true
             }
         }
@@ -453,9 +474,9 @@ live_design! {
                         flow: Overlay
                         <View> {
                             width: Fill, height: Fill
-                            align: {x: 0.0, y: 1.0}
+                            align: {x: 0.5, y: 0.5}
                             <Icon> {
-                                icon_walk: { width: 14, height: 12 }
+                                icon_walk: { width: 14, height: 14 }
                                 draw_icon: { svg_file: dep("crate://self/resources/icons/computer.svg"), color: (ARCO_ICON) }
                             }
                         }
@@ -467,7 +488,7 @@ live_design! {
                     }
                     host = <Label> {
                         padding: 0
-                        draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                        draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: (ARCO_SIZE_META), line_spacing: 1.2 } }
                     }
                     // Through a relay: the round trip to the computer.
                     latency_box = <View> {
@@ -475,7 +496,7 @@ live_design! {
                         width: Fit, height: Fit
                         latency = <Label> {
                             padding: 0
-                            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                            draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: (ARCO_SIZE_META), line_spacing: 1.2 } }
                         }
                     }
                 }
@@ -484,12 +505,12 @@ live_design! {
                     spacing: 5
                     align: {y: 0.5}
                     <Icon> {
-                        icon_walk: { width: 15, height: 12 }
+                        icon_walk: { width: 14, height: 14 }
                         draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: (ARCO_ICON) }
                     }
                     project = <Label> {
                         padding: 0
-                        draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                        draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: (ARCO_SIZE_META), line_spacing: 1.2 } }
                     }
                 }
                 <View> { width: Fill, height: 1 }
@@ -533,11 +554,11 @@ live_design! {
                             align: {y: 0.5}
                             limit_window = <Label> {
                                 padding: 0
-                                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                                draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: (ARCO_SIZE_META), line_spacing: 1.2 } }
                             }
                             limit_percent = <Label> {
                                 padding: 0
-                                draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                                draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: (ARCO_SIZE_META), line_spacing: 1.2 } }
                             }
                         }
                     }
@@ -549,7 +570,7 @@ live_design! {
                         context_pie = <ContextPie> {}
                         context_percent = <Label> {
                             padding: 0
-                            draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                            draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: (ARCO_SIZE_META), line_spacing: 1.2 } }
                         }
                     }
                 }
@@ -600,6 +621,59 @@ impl Face {
     }
 }
 
+/// Keep the draft editor focused through transcript gestures and composer actions.
+#[derive(Live, Widget, LiveHook)]
+struct ComposerEditor {
+    #[deref]
+    view: View,
+}
+
+impl Widget for ComposerEditor {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.view.draw_walk(cx, scope, walk)
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let input = self.text_input(ids!(text_input));
+        let area = input.area();
+        let bounds = area.rect(cx);
+        let outside_release = match event {
+            Event::MouseUp(up) => !bounds.contains(up.abs),
+            Event::TouchUpdate(update) => {
+                use makepad_widgets::makepad_platform::event::TouchState;
+                !update.touches.is_empty()
+                    && update.touches.iter().all(|touch| {
+                        matches!(touch.state, TouchState::Stop) && !bounds.contains(touch.abs)
+                    })
+            }
+            _ => false,
+        };
+        // Let the editor finish gestures it owns, even if a selection drag ends outside.
+        if outside_release && cx.has_key_focus(area) && !cx.fingers.is_area_captured(area) {
+            return;
+        }
+        self.view.handle_event(cx, event, scope);
+
+        #[cfg(target_os = "android")]
+        if let Event::TouchUpdate(update) = event
+            && !input.is_read_only()
+            && cx.fingers.is_area_captured(area)
+            && let Some(touch) = update.touches.iter().find(|touch| {
+                matches!(
+                    touch.state,
+                    makepad_widgets::makepad_platform::event::TouchState::Start
+                ) && bounds.contains(touch.abs)
+            })
+            && let Some(editor) = input.borrow()
+        {
+            // A system Back can dismiss the IME while the editor still owns key focus.
+            // A new tap is an explicit request to show it again.
+            cx.clear_keyboard_text_ime_dismissed();
+            cx.show_text_ime_with_config(area, touch.abs, editor.get_ime_config());
+        }
+    }
+}
+
 /// Attachment slots the composer shows before it counts the rest.
 const IMAGE_SLOTS: usize = 4;
 const FILE_SLOTS: usize = 3;
@@ -608,11 +682,11 @@ const FILE_SLOTS: usize = 3;
 /// padding, "+", the send button and the separate Stop with their gaps, and what the two
 /// capsules draw besides their text (padding, icons, inner gaps and the gap before them).
 const CARD_PADDING: f64 = 16.0;
-const PLUS_WIDTH: f64 = 38.0;
+const PLUS_WIDTH: f64 = 44.0;
 const SEND_WIDTH: f64 = 44.0;
-const STOP_WIDTH: f64 = 48.0;
+const STOP_WIDTH: f64 = 44.0;
 const MODE_CHROME: f64 = 29.0;
-const MODEL_CHROME: f64 = 33.0;
+const MODEL_CHROME: f64 = 29.0;
 /// Columns the access mode and the effort take at most, the fewest the access mode's label
 /// and the effort keep before they go, the fewest the model's name keeps, and the columns of
 /// its name the model asks for before the access mode gives up any.
@@ -639,15 +713,6 @@ pub struct PromptInput {
     #[deref]
     deref: View,
 
-    #[live]
-    pub send_icon: LiveValue,
-    #[live]
-    pub stop_icon: LiveValue,
-    #[live]
-    pub steer_icon: LiveValue,
-    #[live]
-    pub queue_icon: LiveValue,
-
     #[rust]
     task: Task,
     #[rust]
@@ -657,7 +722,7 @@ pub struct PromptInput {
     busy: bool,
     /// The face last applied to the send button.
     #[rust]
-    face: Option<Face>,
+    face: Option<(Face, Task)>,
     /// Whether the text was last drawn locked, in muted ink.
     #[rust]
     locked: Option<bool>,
@@ -761,64 +826,27 @@ impl Widget for PromptInput {
 impl PromptInput {
     fn apply_face(&mut self, cx: &mut Cx) {
         let face = Face::of(self.task, self.enabled, self.busy);
-        if self.face == Some(face) {
+        if self.face == Some((face, self.task)) {
             return;
         }
-        self.face = Some(face);
+        self.face = Some((face, self.task));
         let button = self.button(ids!(submit));
-        let (icon, base, ink) = match face {
-            Face::Idle => (
-                self.glyph(),
-                rgba(0x000000, 0.06),
-                rgb(style::ARCO_DISABLED),
-            ),
-            Face::Send | Face::Busy => (
-                self.send_icon.clone(),
-                rgb(0x007AFF),
-                rgb(0xFFFFFF),
-            ),
-            Face::Steer => (
-                self.steer_icon.clone(),
-                rgb(style::ARCO_PRIMARY_SOFT),
-                rgb(style::ARCO_PRIMARY_INK),
-            ),
-            Face::Queue => (
-                self.queue_icon.clone(),
-                rgb(style::ARCO_PRIMARY_SOFT),
-                rgb(style::ARCO_PRIMARY_INK),
-            ),
-            Face::Stop => (self.stop_icon.clone(), rgb(style::ARCO_INK), rgb(0xFFFFFF)),
-            Face::StopIdle => (
-                self.stop_icon.clone(),
-                rgba(style::ARCO_INK, 0.45),
-                rgb(0xFFFFFF),
-            ),
+        let (base, ink) = match face {
+            Face::Idle => (rgba(0x000000, 0.06), rgb(style::ARCO_DISABLED)),
+            Face::Send | Face::Busy | Face::Steer | Face::Queue => {
+                (rgb(0x1769D1), rgb(0xFFFFFF))
+            }
+            Face::Stop => (rgb(0xE9EDF2), rgb(0x34465C)),
+            Face::StopIdle => (rgb(0xF1F3F6), rgb(0x8F99A6)),
         };
-        // Kettu's glyphs: an 18-unit arrow, 16-unit bolt and queue, an 11-unit stop square.
-        // Each size keeps its icon's own proportions, so the glyph sits in the middle.
-        let (width, height) = match face {
-            Face::Stop | Face::StopIdle => (11.0, 11.0),
-            Face::Steer => (13.0, 16.0),
-            Face::Queue => (16.0, 12.0),
-            Face::Idle => match self.task {
-                Task::Steer => (13.0, 16.0),
-                Task::Queue => (16.0, 12.0),
-                _ => (15.2, 18.0),
-            },
-            Face::Send | Face::Busy => (15.2, 18.0),
+        let symbol = match self.task {
+            Task::Send => 0.0,
+            Task::Stop => 1.0,
+            Task::Steer => 2.0,
+            Task::Queue => 3.0,
         };
-        // The dots replace the glyph while busy; the stopping face keeps its glyph visible.
-        let glyph = if face == Face::Busy {
-            vec4(0.0, 0.0, 0.0, 0.0)
-        } else {
-            ink
-        };
-        let enabled = if matches!(face, Face::Idle | Face::StopIdle) {
-            0.0
-        } else {
-            1.0
-        };
-        let busy = if face == Face::Busy { 1.0 } else { 0.0 };
+        let enabled = f64::from(!matches!(face, Face::Idle | Face::StopIdle));
+        let busy = f64::from(face == Face::Busy);
         let idle = if face == Face::StopIdle {
             base
         } else {
@@ -827,26 +855,12 @@ impl PromptInput {
         button.apply_over(
             cx,
             live! {
-                icon_walk: { width: (width), height: (height) }
-                draw_icon: { svg_file: (icon), color: (glyph), color_hover: (glyph), color_down: (glyph), color_focus: (glyph), color_disabled: (glyph) }
-                draw_bg: { base: (base), ink: (ink), idle: (idle), enabled: (enabled), busy: (busy) }
+                draw_bg: { symbol: (symbol), base: (base), ink: (ink), idle: (idle), enabled: (enabled), busy: (busy) }
             },
         );
         button.set_enabled(cx, self.enabled && !self.busy);
     }
 
-    /// The glyph an idle button keeps: the one it shows once something can be sent.
-    fn glyph(&self) -> LiveValue {
-        match self.task {
-            Task::Steer => self.steer_icon.clone(),
-            Task::Queue => self.queue_icon.clone(),
-            Task::Send | Task::Stop => self.send_icon.clone(),
-        }
-    }
-
-    /// Fits the capsules' text to the room the control row leaves them, once per width and
-    /// content: the access mode keeps up to [`MODE_COLUMNS`], the effort up to
-    /// [`EFFORT_COLUMNS`] and the model's name the rest. Nothing is set while both are unchanged.
     fn fit_capsules(&mut self, cx: &mut Cx, width: f64) {
         let width = if width > 1.0 { width } else { FALLBACK_WIDTH };
         let key = width.round() as i64;
@@ -948,7 +962,13 @@ impl PromptInput {
 
     /// The text the user typed, when it changed.
     pub fn changed(&self, actions: &Actions) -> Option<String> {
-        self.text_input(ids!(text_input)).changed(actions)
+        use makepad_widgets::text_input::TextInputAction;
+
+        let input = self.text_input(ids!(text_input));
+        let changed = actions
+            .filter_widget_actions(input.widget_uid())
+            .any(|action| matches!(action.cast_ref::<TextInputAction>(), TextInputAction::Changed(_)));
+        changed.then(|| input.text())
     }
 
     /// The caret's byte index in the text.
@@ -1007,8 +1027,9 @@ impl PromptInput {
         stop.set_visible(cx, visible);
         stop.set_enabled(cx, enabled);
         let amount = if enabled { 1.0 } else { 0.0 };
-        let base = rgba(style::ARCO_INK, if enabled { 1.0 } else { 0.45 });
-        stop.apply_over(cx, live! { draw_bg: { enabled: (amount), idle: (base) } });
+        let idle = rgb(0xF1F3F6);
+        let ink = rgb(if enabled { 0x34465C } else { 0x8F99A6 });
+        stop.apply_over(cx, live! { draw_bg: { enabled: (amount), idle: (idle), ink: (ink) } });
         self.capsules.stop = visible;
     }
 
@@ -1212,13 +1233,17 @@ fn fit_columns(width: f64, capsules: &Capsules) -> Fit {
         mode -= 1;
     }
     if mode > 0 && (model_columns(mode) < NAME_MIN_COLUMNS
-        || (mode <= MODE_MIN_COLUMNS && model_columns(mode) < needed && model_columns(0) >= needed)
+        || (mode <= MODE_MIN_COLUMNS && model_columns(mode) < needed)
         || capsules.mode.as_ref().is_some_and(|(label,_)| !label.is_ascii() && columns_of(label)>mode)) {
         mode = 0;
     }
     let total = model_columns(mode);
     let effort = wanted_effort.min(total.saturating_sub(NAME_MIN_COLUMNS + 1));
-    let effort = if effort < wanted_effort { 0 } else { effort };
+    let effort = if effort < wanted_effort || (capsules.stop && total < needed) {
+        0
+    } else {
+        effort
+    };
     let name = total
         .saturating_sub(if effort > 0 { effort + 1 } else { 0 })
         .max(MODE_MIN_COLUMNS);
@@ -1378,6 +1403,14 @@ impl PromptInputRef {
     }
 
     /// See [`PromptInput::set_text_at`].
+    pub fn release_editor_focus(&self, cx: &mut Cx) {
+        let area = self.text_input(ids!(text_input)).area();
+        if !area.is_empty() && cx.has_key_focus(area) {
+            cx.set_key_focus(Area::Empty);
+            cx.hide_text_ime();
+        }
+    }
+
     pub fn set_text_at(&self, cx: &mut Cx, text: &str, caret: usize) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.set_text_at(cx, text, caret);

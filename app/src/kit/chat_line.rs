@@ -80,6 +80,12 @@ live_design! {
         }
     }
 
+    PictureStatus = <View> {
+        visible: false
+        width: Fill, height: Fit
+        picture_label = <MutedText> {width: Fill}
+    }
+
     pub ChatLine = {{ChatLine}} <View> {
         flow: Down,
         width: Fill, height: Fit,
@@ -102,6 +108,7 @@ live_design! {
             img2 = <ThumbSlot> {}
             img3 = <ThumbSlot> {}
         }
+        picture_status = <PictureStatus> {}
         bubble_box = <UserBubble> {}
         files_box = <View> {
             visible: false
@@ -153,7 +160,10 @@ live_design! {
         width: Fill, height: Fit,
         flow: Down, spacing: 8
         padding: {left: 18, right: 18, top: 9, bottom: 7},
-        markdown = <MessageMarkdown> {}
+        markdown_box = <View> {
+            width: Fill, height: Fit
+            markdown = <MessageMarkdown> {}
+        }
         project_picture = <ProjectPicture> {}
         images = <View> {
             visible: false
@@ -164,6 +174,7 @@ live_design! {
             img2 = <ThumbSlot> {}
             img3 = <ThumbSlot> {}
         }
+        picture_status = <PictureStatus> {}
         meta_box = <View> {
             visible: false
             width: Fill, height: Fit
@@ -257,6 +268,7 @@ live_design! {
                 text = <MutedMarkdown> {}
             }
             project_picture = <ProjectPicture> {}
+            picture_status = <PictureStatus> {}
             images = <View> {
                 visible: false
                 width: Fill, height: Fit
@@ -289,6 +301,7 @@ live_design! {
             width: Fill, height: Fit
             text = <MutedMarkdown> {}
         }
+        picture_status = <PictureStatus> {}
         images = <View> {
             visible: false
             width: Fill, height: Fit

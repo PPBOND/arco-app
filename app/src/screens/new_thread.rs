@@ -828,12 +828,13 @@ impl NewThreadScreen {
             tr!("描述你要智能体做的事", "Tell the agent what to do").to_owned()
         };
         prompt.set_placeholder(cx, &hint);
-        if prompt.text() != draft.text {
-            prompt.set_text(cx, &draft.text);
+        if let Some(key) = session.new_thread_draft_key() {
+            if super::bind_composer(&mut self.composer, &key, form_draft(state)) {
+                prompt.set_text(cx, &draft.text);
+            }
+        } else if self.composer.take().is_some() {
+            prompt.set_text(cx, "");
         }
-        self.composer = session
-            .new_thread_draft_key()
-            .map(|key| super::Shown::of(&key, form_draft(state)));
         prompt.set_attachments(cx, &draft.files, &draft.images);
         prompt.set_plus_visible(cx, form.cwd.is_some() && !draft.is_locked());
         let fallback = chosen.map(|agent| agent.name.as_str());

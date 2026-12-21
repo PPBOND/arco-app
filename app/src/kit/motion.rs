@@ -1,17 +1,24 @@
 //! Track only movement actually accepted by the list. The platform reports input
 //! times in seconds; animation uses its own monotonic clock after release.
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const DRAG_WINDOW: f64 = 0.080;
-const MIN_SPEED: f64 = 35.;
-const MAX_SPEED: f64 = 5200.;
-const DECAY: f64 = 3.6;
+const MIN_SPEED: f64 = 55.;
+const MAX_SPEED: f64 = 3000.;
+const DECAY: f64 = 5.8;
+const MAX_COAST: Duration = Duration::from_millis(620);
+const MAX_RELEASE_PAUSE: f64 = 0.055;
 
 #[derive(Default)]
 pub(super) struct Motion {
     drag: Option<Drag>,
+    coast: Option<Coast>,
+}
+
+struct Coast {
     speed: f64,
-    last: Option<Instant>,
+    last: Instant,
+    end: Instant,
 }
 
 struct Drag {
@@ -70,37 +77,52 @@ impl Motion {
             return false;
         };
         let pause = time - d.time;
-        if !(0.0..DRAG_WINDOW).contains(&pause) || d.distance.abs() < 8. {
+        if !(0.0..MAX_RELEASE_PAUSE).contains(&pause) || d.distance.abs() < 8. {
             return false;
         }
-        self.speed = d.speed * (1. - ((pause - 0.016).max(0.) / (DRAG_WINDOW - 0.016)));
-        if self.speed.abs() < MIN_SPEED {
+        let scale = 1. - ((pause - 0.016).max(0.) / (MAX_RELEASE_PAUSE - 0.016));
+        let speed = d.speed * scale;
+        if speed.abs() <= MIN_SPEED {
             return false;
         }
-        self.last = Some(now);
+        self.coast = Some(Coast { speed, last: now, end: now + MAX_COAST });
         true
     }
 
     pub fn active(&self) -> bool {
-        self.drag.is_some() || self.last.is_some()
+        self.drag.is_some() || self.coast.is_some()
+    }
+
+    pub fn coasting(&self) -> bool {
+        self.coast.is_some()
+    }
+
+    pub fn blocked_at_edge(&self, at_head: bool, at_tail: bool) -> bool {
+        self.coast.as_ref().is_some_and(|coast| {
+            (at_head && coast.speed > 0.) || (at_tail && coast.speed < 0.)
+        })
     }
 
     pub fn step(&mut self, now: Instant) -> Option<f64> {
-        let dt = now.saturating_duration_since(self.last?).as_secs_f64();
-        if dt > 0.120 || self.speed.abs() <= MIN_SPEED {
-            self.last = None;
+        let mut coast = self.coast.take()?;
+        if now.saturating_duration_since(coast.last) > Duration::from_millis(120) {
             return None;
         }
-        // Integrate v(t) exactly so a long frame covers the same distance as two
-        // shorter ones. End precisely at the cutoff, even between display ticks.
-        let next = (self.speed.abs() * (-DECAY * dt).exp())
+        // Integrate only to the deadline, even if a display tick arrives after it.
+        let to = now.min(coast.end);
+        let dt = to.saturating_duration_since(coast.last).as_secs_f64();
+        let next = (coast.speed.abs() * (-DECAY * dt).exp())
             .max(MIN_SPEED)
-            .copysign(self.speed);
-        let distance = (self.speed - next) / DECAY;
-        self.speed = next;
-        self.last = Some(now);
+            .copysign(coast.speed);
+        let distance = (coast.speed - next) / DECAY;
+        if to < coast.end && next.abs() > MIN_SPEED {
+            coast.speed = next;
+            coast.last = to;
+            self.coast = Some(coast);
+        }
         Some(distance)
     }
+
 }
 
 #[cfg(test)]
@@ -144,6 +166,7 @@ mod tests {
     fn a_hold_tap_or_paused_app_does_not_coast() {
         let now = Instant::now();
         assert!(!fling().release(0.15, now));
+        assert!(!fling().release(0.08, now));
         let mut m = Motion::default();
         m.begin(0.);
         m.moved(0.01, 2.);
@@ -151,6 +174,44 @@ mod tests {
         let mut m = fling();
         assert!(m.release(0.02, now));
         assert_eq!(m.step(now + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn fast_flick_has_a_bounded_tail_at_both_refresh_rates() {
+        for sign in [-1., 1.] {
+            for dt in [8_333, 16_667] {
+                let start = Instant::now();
+                let mut motion = Motion::default();
+                motion.begin(0.);
+                motion.moved(0.01, sign * 80.);
+                assert!(motion.release(0.01, start));
+                let mut distance = 0.;
+                let mut frames = 0;
+                while motion.coasting() {
+                    frames += 1;
+                    let time = start + Duration::from_micros(frames * dt);
+                    distance += motion.step(time).unwrap();
+                    assert!(frames * dt <= 620_000 + dt);
+                }
+                assert!(distance.abs() < 520., "{distance}");
+                assert_eq!(motion.step(start + Duration::from_secs(1)), None);
+            }
+        }
+    }
+
+    #[test]
+    fn an_edge_only_blocks_movement_towards_it() {
+        let now = Instant::now();
+        let mut older = fling();
+        assert!(older.release(0.02, now));
+        assert!(older.blocked_at_edge(true, false));
+        assert!(!older.blocked_at_edge(false, true));
+        let mut newer = Motion::default();
+        newer.begin(0.);
+        newer.moved(0.01, -20.);
+        assert!(newer.release(0.01, now));
+        assert!(newer.blocked_at_edge(false, true));
+        assert!(!newer.blocked_at_edge(true, false));
     }
 
     #[test]

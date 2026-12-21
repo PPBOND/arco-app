@@ -1237,10 +1237,9 @@ impl ChatScreen {
             placeholder(session, thread, state.is_ready(), resumable).to_string()
         };
         prompt.set_placeholder(cx, &hint);
-        if prompt.text() != draft.text {
+        if super::bind_composer(&mut self.composer, &thread.id, Some(draft)) {
             prompt.set_text(cx, &draft.text);
         }
-        self.composer = Some(super::Shown::of(&thread.id, Some(draft)));
         prompt.set_attachments(cx, &draft.files, &draft.images);
         let cwd_known = summary.and_then(|summary| summary.cwd.as_ref()).is_some();
         let images = state.phone && summary.is_some_and(|s| session.accepts_images(&s.agent_id));

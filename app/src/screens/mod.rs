@@ -94,13 +94,31 @@ impl Shown {
 
     /// The draft `key` is still what was shown.
     pub fn shows(&self, key: &str, draft: Option<&Draft>) -> bool {
-        *self == Self::of(key, draft)
+        self.key == key && match draft {
+            Some(draft) => self.text == draft.text
+                && self.files == draft.files
+                && self.images.iter().map(String::as_str)
+                    .eq(draft.images.iter().map(|image| image.id.as_str())),
+            None => self.text.is_empty() && self.files.is_empty() && self.images.is_empty(),
+        }
     }
 
     /// What the composer shows after the user typed `text` into it.
     pub fn typed(self, text: String) -> Self {
         Self { text, ..self }
     }
+}
+
+/// Returns true when the editor needs an authoritative replacement.
+pub fn bind_composer(shown: &mut Option<Shown>, key: &str, draft: Option<&Draft>) -> bool {
+    if shown.as_ref().is_some_and(|shown| shown.shows(key, draft)) {
+        return false;
+    }
+    let replace_text = shown.as_ref().is_none_or(|shown| {
+        shown.key != key || shown.text != draft.map_or("", |draft| draft.text.as_str())
+    });
+    *shown = Some(Shown::of(key, draft));
+    replace_text
 }
 
 /// Makes the composer's edit, from what it showed of the draft `key` to `text`, with `edit`
@@ -169,7 +187,22 @@ pub fn ago(ms: i64) -> String {
 mod composer_tests {
     use arco_mobile_core::session::Session;
 
-    use super::{Shown, composer_edit};
+    use super::{Shown, bind_composer, composer_edit};
+
+    #[test]
+    fn refreshing_the_same_draft_does_not_replace_the_editor() {
+        let mut session = Session::new("device");
+        session.set_draft_text("t", "中文 and English");
+        let mut shown = None;
+        assert!(bind_composer(&mut shown, "t", session.draft("t")));
+        assert!(!bind_composer(&mut shown, "t", session.draft("t")));
+
+        // The user can still be composing while the transcript redraws.
+        session.set_draft_text("t", "已恢复的文字\n\n中文 and English");
+        assert!(bind_composer(&mut shown, "t", session.draft("t")));
+        assert!(!bind_composer(&mut shown, "t", session.draft("t")));
+        assert!(bind_composer(&mut shown, "other", None));
+    }
 
     /// A message came back ahead of "a" while the composer still showed "a". Two late edits in
     /// a row must not reach it: the first has no single place, and the second comes before the

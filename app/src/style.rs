@@ -35,8 +35,6 @@ live_design! {
     pub ARCO_SUBTLE = #EDF3FC
     // A hairline between rows.
     pub ARCO_LINE = #EFEFEF
-    // The filled stop button.
-    pub ARCO_INK = #x1B1C1F
     // "Waiting": the conversation needs the user.
     pub ARCO_ATT = #AF5500
     pub ARCO_ATT_DOT = #FA5615
@@ -742,7 +740,6 @@ pub const ARCO_ONLINE: u32 = 0x2FB26A;
 pub const ARCO_SUCCESS_INK: u32 = 0x2E7550;
 pub const ARCO_SUCCESS_TINT: u32 = 0xEAF1ED;
 pub const ARCO_SUBTLE: u32 = 0xEDF3FC;
-pub const ARCO_INK: u32 = 0x1B1C1F;
 pub const ARCO_DISABLED: u32 = 0xB0B0B0;
 pub const ARCO_DESK: u32 = 0xF2F2F7;
 pub const ARCO_BG: u32 = 0xFFFFFF;

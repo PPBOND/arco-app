@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 
 const DRAG_WINDOW: f64 = 0.080;
 const MIN_SPEED: f64 = 55.;
-const MAX_SPEED: f64 = 3000.;
-const DECAY: f64 = 5.8;
+const MAX_SPEED: f64 = 5000.;
 const MAX_COAST: Duration = Duration::from_millis(620);
 const MAX_RELEASE_PAUSE: f64 = 0.055;
 
@@ -16,7 +15,9 @@ pub(super) struct Motion {
 }
 
 struct Coast {
-    speed: f64,
+    distance: f64,
+    remaining: f64,
+    duration: Duration,
     last: Instant,
     end: Instant,
 }
@@ -85,7 +86,20 @@ impl Motion {
         if speed.abs() <= MIN_SPEED {
             return false;
         }
-        self.coast = Some(Coast { speed, last: now, end: now + MAX_COAST });
+        // A quadratic velocity curve starts at finger speed and reaches zero
+        // smoothly. Shorten gentle flicks so distance vanishes at MIN_SPEED.
+        let duration = MAX_COAST.mul_f64(1. - MIN_SPEED / speed.abs());
+        if duration.is_zero() {
+            return false;
+        }
+        let distance = speed * duration.as_secs_f64() / 3.;
+        self.coast = Some(Coast {
+            distance,
+            remaining: distance,
+            duration,
+            last: now,
+            end: now + duration,
+        });
         true
     }
 
@@ -99,7 +113,7 @@ impl Motion {
 
     pub fn blocked_at_edge(&self, at_head: bool, at_tail: bool) -> bool {
         self.coast.as_ref().is_some_and(|coast| {
-            (at_head && coast.speed > 0.) || (at_tail && coast.speed < 0.)
+            (at_head && coast.distance > 0.) || (at_tail && coast.distance < 0.)
         })
     }
 
@@ -108,21 +122,21 @@ impl Motion {
         if now.saturating_duration_since(coast.last) > Duration::from_millis(120) {
             return None;
         }
-        // Integrate only to the deadline, even if a display tick arrives after it.
-        let to = now.min(coast.end);
-        let dt = to.saturating_duration_since(coast.last).as_secs_f64();
-        let next = (coast.speed.abs() * (-DECAY * dt).exp())
-            .max(MIN_SPEED)
-            .copysign(coast.speed);
-        let distance = (coast.speed - next) / DECAY;
-        if to < coast.end && next.abs() > MIN_SPEED {
-            coast.speed = next;
-            coast.last = to;
+        // Integrate by elapsed time, independent of the display refresh rate.
+        let now = now.max(coast.last);
+        let fraction = coast
+            .end
+            .saturating_duration_since(now)
+            .div_duration_f64(coast.duration);
+        let remaining = coast.distance * fraction.powi(3);
+        let distance = coast.remaining - remaining;
+        if now < coast.end {
+            coast.remaining = remaining;
+            coast.last = now;
             self.coast = Some(coast);
         }
         Some(distance)
     }
-
 }
 
 #[cfg(test)]
@@ -177,24 +191,37 @@ mod tests {
     }
 
     #[test]
-    fn fast_flick_has_a_bounded_tail_at_both_refresh_rates() {
+    fn faster_flicks_travel_farther_without_a_longer_tail() {
         for sign in [-1., 1.] {
-            for dt in [8_333, 16_667] {
-                let start = Instant::now();
-                let mut motion = Motion::default();
-                motion.begin(0.);
-                motion.moved(0.01, sign * 80.);
-                assert!(motion.release(0.01, start));
-                let mut distance = 0.;
-                let mut frames = 0;
-                while motion.coasting() {
-                    frames += 1;
-                    let time = start + Duration::from_micros(frames * dt);
-                    distance += motion.step(time).unwrap();
-                    assert!(frames * dt <= 620_000 + dt);
+            for dt in [8_333, 11_111, 16_667] {
+                for (dy, range) in [
+                    (3., 35.0..55.0),
+                    (16., 300.0..340.0),
+                    (30., 590.0..650.0),
+                    (45., 875.0..950.0),
+                    (80., 980.0..1050.0),
+                ] {
+                    let start = Instant::now();
+                    let mut motion = Motion::default();
+                    motion.begin(0.);
+                    for sample in 1..=4 {
+                        motion.moved(sample as f64 * 0.01, sign * dy);
+                    }
+                    assert!(motion.release(0.04, start));
+                    let mut distance = 0.;
+                    let mut frames = 0;
+                    while motion.coasting() {
+                        frames += 1;
+                        let time = start + Duration::from_micros(frames * dt);
+                        distance += motion.step(time).unwrap();
+                        assert!(frames * dt <= 620_000 + dt);
+                    }
+                    assert!(
+                        range.contains(&(sign * distance)),
+                        "dy={dy}, dt={dt}, distance={distance}"
+                    );
+                    assert_eq!(motion.step(start + Duration::from_secs(1)), None);
                 }
-                assert!(distance.abs() < 520., "{distance}");
-                assert_eq!(motion.step(start + Duration::from_secs(1)), None);
             }
         }
     }

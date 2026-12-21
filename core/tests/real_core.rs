@@ -5,8 +5,7 @@
 //! readers, with an in-process fake agent that streams, asks for approval and stops on request.
 //! No agent CLI runs and no quota is spent.
 //!
-//! Build the fixture in a checkout of the Arco repository (https://github.com/PPBOND/arco) at the revision in
-//! Cargo.toml, and point the test at it:
+//! Build the fixture at the Arco revision pinned in Cargo.toml.
 //!
 //! ```text
 //! cargo test --locked -p arco-core --test websocket --no-run
@@ -101,12 +100,16 @@ impl Drop for Fixture {
         self.stdin.take();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                if !std::thread::panicking() {
+                    assert!(status.success(), "core fixture failed: {status}");
+                }
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -232,12 +235,8 @@ impl Phone {
 
     fn flush(&mut self) {
         for outgoing in self.session.take_outbox() {
-            self.sent
-                .push(serde_json::from_str(&outgoing.text).unwrap());
-            assert!(
-                self.connection
-                    .request(outgoing.id, outgoing.kind, outgoing.text)
-            );
+            self.sent.push(serde_json::to_value(&outgoing).unwrap());
+            assert!(self.connection.request(outgoing));
         }
     }
 
@@ -985,7 +984,8 @@ fn project_picture_round_trips_over_the_phone_connection() {
         .cwd
         .clone()
         .unwrap();
-    let file = PathBuf::from(&cwd).join("build/share/chart.png");
+    let assets = tempfile::Builder::new().prefix("build-").tempdir_in(&cwd).unwrap();
+    let file = assets.path().join("share/chart.png");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     let bytes = media::decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=").unwrap();
     std::fs::write(&file, &bytes).unwrap();
@@ -1571,11 +1571,8 @@ fn conversation_operations_reach_a_real_core() {
     phone.session.set_draft_text(&thread, "");
 
     // The fixture links its external child through the tool output of this conversation.
-    std::fs::write(
-        fixture._root.path().join(".claude/fake-child"),
-        "Child line one\n",
-    )
-    .unwrap();
+    let child_file = fixture._root.path().join(".claude/fake-child");
+    std::fs::write(&child_file, "Child line one\n").unwrap();
     desk.call("agents.refresh", json!({})).unwrap();
     phone.until("the linked child", |session| {
         session
@@ -1632,4 +1629,5 @@ fn conversation_operations_reach_a_real_core() {
     assert!(phone.sent_params("threads.fork").is_empty());
     assert!(phone.sent_params("threads.rewindFiles").is_empty());
     phone.connection.shutdown();
+    std::fs::remove_file(child_file).unwrap();
 }

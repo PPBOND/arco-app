@@ -1,4 +1,4 @@
-//! JSON frames of the `/api/ws` protocol and the typed replies the session expects.
+//! Direct WebSocket frames and binary relay packets share the same typed replies.
 //!
 //! Frames are decoded on the connection thread. The session registers a [`ReplyKind`] with each
 //! request, so a large `threads.open` page arrives on the UI thread already parsed.
@@ -18,6 +18,7 @@ use arco_proto::{
         ThreadsListResult, WorkspaceFileResult,
     },
 };
+use arco_relay_client::packet::{self, Kind};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
@@ -210,10 +211,26 @@ struct ItemsPage {
 
 /// Parses a successful result into the type `kind` names.
 pub fn decode(kind: ReplyKind, raw: Option<&RawValue>) -> Result<Reply, Failure> {
-    fn parse<T: DeserializeOwned>(raw: Option<&RawValue>) -> Result<T, Failure> {
-        let text = raw.map_or("{}", RawValue::get);
-        serde_json::from_str(text).map_err(|error| Failure::Malformed(error.to_string()))
+    decode_body(kind, Source::Json(raw))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    Json(Option<&'a RawValue>),
+    Binary(&'a [u8]),
+}
+
+pub(crate) fn parse<T: DeserializeOwned>(raw: Source<'_>) -> Result<T, Failure> {
+    match raw {
+        Source::Json(text) => serde_json::from_str(text.map_or("{}", RawValue::get))
+            .map_err(|e| Failure::Malformed(e.to_string())),
+        Source::Binary(bytes) => {
+            packet::decode(bytes).map_err(|e| Failure::Malformed(e.to_string()))
+        }
     }
+}
+
+fn decode_body(kind: ReplyKind, raw: Source<'_>) -> Result<Reply, Failure> {
     Ok(match kind {
         ReplyKind::Empty => Reply::Empty,
         ReplyKind::Hello => Reply::Hello(parse(raw)?),
@@ -221,6 +238,17 @@ pub fn decode(kind: ReplyKind, raw: Option<&RawValue>) -> Result<Reply, Failure>
         ReplyKind::AgentOptions => Reply::AgentOptions(parse(raw)?),
         ReplyKind::Projects => Reply::Projects(parse(raw)?),
         ReplyKind::ThreadsList => Reply::ThreadsList(parse(raw)?),
+        ReplyKind::ThreadOpen if matches!(raw, Source::Binary(_)) => Reply::ThreadOpen(parse(raw)?),
+        ReplyKind::RelayOpen if matches!(raw, Source::Binary(_)) => {
+            let page: arco_proto::rpc::RelayThreadOpenResult = parse(raw)?;
+            Reply::RelayOpen(Box::new(page.snapshot), Box::new(page.actions))
+        }
+        ReplyKind::RelayActions if matches!(raw, Source::Binary(_)) => {
+            Reply::RelayActions(parse(raw)?)
+        }
+        ReplyKind::ThreadItems if matches!(raw, Source::Binary(_)) => {
+            Reply::ThreadItems(parse(raw)?)
+        }
         ReplyKind::ThreadOpen => {
             let (snapshot, _) = parse::<OpenPage>(raw)?.split();
             Reply::ThreadOpen(Box::new(snapshot))
@@ -251,7 +279,7 @@ pub fn decode(kind: ReplyKind, raw: Option<&RawValue>) -> Result<Reply, Failure>
         ReplyKind::GitStatus => Reply::GitStatus(parse(raw)?),
         ReplyKind::GitDiff => Reply::GitDiff(Box::new(parse(raw)?)),
         ReplyKind::Remote => Reply::Remote(parse(raw)?),
-        ReplyKind::Work(kind) => Reply::Work(Box::new(crate::workbench::decode(kind, raw)?)),
+        ReplyKind::Work(kind) => Reply::Work(Box::new(crate::workbench::decode_body(kind, raw)?)),
         ReplyKind::RewindFiles => Reply::RewindFiles(parse(raw)?),
         ReplyKind::SideAnswer => Reply::SideAnswer(parse(raw)?),
         ReplyKind::Find => Reply::Find(parse(raw)?),
@@ -293,12 +321,35 @@ pub fn decode_item(raw: &RawValue) -> Item {
     }
 }
 
-/// One text frame from the host.
+#[derive(Debug)]
+pub enum Body {
+    Direct(Option<Box<RawValue>>),
+    Relay(Kind, Vec<u8>),
+}
+
+impl Body {
+    pub fn decode(self, kind: ReplyKind) -> Result<Reply, Failure> {
+        match self {
+            Self::Direct(raw) => decode(kind, raw.as_deref()),
+            Self::Relay(tag, bytes) => {
+                // threads.active and threads.list share a result type. Only list uses Catalog.
+                if tag != Kind::Reply && !(tag == Kind::Catalog && kind == ReplyKind::ThreadsList) {
+                    return Err(Failure::Malformed(
+                        tr!("响应类型错误。", "Unexpected response type.").to_owned(),
+                    ));
+                }
+                decode_body(kind, Source::Binary(&bytes))
+            }
+        }
+    }
+}
+
+/// One complete RPC frame from the host.
 #[derive(Debug)]
 pub enum Frame {
     Reply {
         id: u64,
-        result: Result<Option<Box<RawValue>>, RpcError>,
+        result: Result<Body, RpcError>,
     },
     Event(Box<ServerEvent>),
     /// A thread event this build cannot read. Its `seq` still counts.
@@ -346,7 +397,7 @@ pub fn parse_frame(text: &str) -> Result<Frame, serde_json::Error> {
             id,
             result: match envelope.error {
                 Some(error) => Err(error),
-                None => Ok(envelope.result),
+                None => Ok(Body::Direct(envelope.result)),
             },
         });
     }
@@ -408,9 +459,7 @@ mod tests {
             panic!("reply expected");
         };
         assert_eq!(id, 7);
-        let Reply::Projects(projects) =
-            decode(ReplyKind::Projects, result.unwrap().as_deref()).unwrap()
-        else {
+        let Reply::Projects(projects) = result.unwrap().decode(ReplyKind::Projects).unwrap() else {
             panic!("projects expected");
         };
         assert!(projects.projects.is_empty());

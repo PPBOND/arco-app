@@ -178,14 +178,7 @@ fn sent(session: &mut Session) -> Vec<(u64, String, Value)> {
     session
         .take_outbox()
         .into_iter()
-        .map(|outgoing| {
-            let frame: Value = serde_json::from_str(&outgoing.text).unwrap();
-            (
-                outgoing.id,
-                frame["method"].as_str().unwrap().to_owned(),
-                frame["params"].clone(),
-            )
-        })
+        .map(|outgoing| (outgoing.id, outgoing.method, outgoing.params))
         .collect()
 }
 
@@ -1368,6 +1361,7 @@ fn sub_conversations_are_listed_by_their_parent() {
         thread_id: THREAD.into(),
         call_id: None,
         confidence: arco_proto::LinkConfidence::Exact,
+        delegated: false,
     });
     reply(
         &mut session,
@@ -1389,6 +1383,7 @@ fn child(index: usize) -> ThreadSummary {
         thread_id: THREAD.into(),
         call_id: None,
         confidence: arco_proto::LinkConfidence::Exact,
+        delegated: false,
     });
     child
 }

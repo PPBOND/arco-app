@@ -808,8 +808,10 @@ mod tests {
         assert!(state.work.menu.is_none());
         let session = state.session_mut().unwrap();
         assert!(session.workbench.workflows.project.is_none());
-        let requests: Vec<Value> = session.take_outbox().iter()
-            .map(|request| serde_json::from_str(&request.text).unwrap())
+        let requests: Vec<Value> = session
+            .take_outbox()
+            .iter()
+            .map(|request| serde_json::to_value(request).unwrap())
             .collect();
         assert!(requests.iter().any(|request| {
             request["method"] == "threads.open" && request["params"]["threadId"] == "linked"
@@ -853,7 +855,7 @@ mod tests {
         let outbox = state.session_mut().unwrap().take_outbox();
         outbox
             .into_iter()
-            .map(|outgoing| serde_json::from_str::<Value>(&outgoing.text).unwrap())
+            .map(|outgoing| serde_json::to_value(outgoing).unwrap())
             .filter(|frame| frame["method"] == "search.threads")
             .map(|frame| frame["params"]["query"].as_str().unwrap().to_owned())
             .filter(|query| !query.is_empty())

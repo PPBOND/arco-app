@@ -6,7 +6,7 @@
 //! sends `app.ping` heartbeats like the web client, reports how long the hello and each
 //! heartbeat took to be answered, and decodes replies with the [`ReplyKind`] the session
 //! registered. A [`Route`] reaches the host directly with a session from pairing, or
-//! through an Arco relay with this phone's key; both carry the same RPC frames.
+//! through an Arco relay with this phone's key and binary RPC packets.
 
 use std::{
     collections::HashMap,
@@ -23,7 +23,7 @@ use arco_proto::{
     PROTOCOL_VERSION, ThreadEvent,
     rpc::{AppInfo, AuthSession, ErrorCode, HelloParams, ServerEvent},
 };
-use arco_relay_client::{Target, Untrusted};
+use arco_relay_client::{Target, Untrusted, packet};
 use futures_util::{SinkExt, StreamExt};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
@@ -36,7 +36,7 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{
-        self, Message, Utf8Bytes,
+        self, Message,
         client::IntoClientRequest,
         protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
     },
@@ -48,6 +48,7 @@ use crate::{
     pairing::{self, HostOrigin, PairFailure, PairRequest},
     relay,
     rpc::{self, Failure, Frame, Reply, ReplyKind},
+    session::Outgoing,
     tr, trf,
 };
 
@@ -531,11 +532,7 @@ impl<F: Fn()> EventSink for BufferedSink<F> {
 }
 
 enum Command {
-    Request {
-        id: u64,
-        kind: ReplyKind,
-        text: String,
-    },
+    Request(Outgoing),
     /// Skip the remaining backoff, or confirm an open socket with a heartbeat.
     Reconnect,
     Shutdown,
@@ -609,10 +606,8 @@ impl Connection {
 
     /// Queues one request. Returns `false` once the thread has stopped; the caller then treats
     /// the request as not sent.
-    pub fn request(&self, id: u64, kind: ReplyKind, text: String) -> bool {
-        self.commands
-            .send(Command::Request { id, kind, text })
-            .is_ok()
+    pub fn request(&self, request: Outgoing) -> bool {
+        self.commands.send(Command::Request(request)).is_ok()
     }
 
     /// Retries immediately, for example when the app returns to the foreground.
@@ -681,7 +676,7 @@ async fn run(
                 sink.send(NetEvent::CredentialRejected).await;
                 while let Some(command) = commands.recv().await {
                     match command {
-                        Command::Request { id, .. } => {
+                        Command::Request(Outgoing { id, .. }) => {
                             sink.send(NetEvent::Reply {
                                 id,
                                 result: Err(Failure::NotSent),
@@ -712,7 +707,7 @@ async fn run(
                         _ = &mut wake => break,
                         command = commands.recv() => match command {
                             None | Some(Command::Shutdown) => return,
-                            Some(Command::Request { id, .. }) => sink.send(NetEvent::Reply { id, result: Err(Failure::NotSent) }).await,
+                            Some(Command::Request(Outgoing { id, .. })) => sink.send(NetEvent::Reply { id, result: Err(Failure::NotSent) }).await,
                             Some(Command::Reconnect) => {
                                 attempt = 0;
                                 break;
@@ -737,58 +732,74 @@ fn backoff(attempt: u32) -> Duration {
 
 type Socket = WebSocketStream<Stream>;
 
-/// The open link of either route. Both carry whole JSON text frames.
+/// The connection thread owns both the encoding choice and in-progress reads.
 enum Wire {
     Direct(Box<Socket>),
     Relay(Box<arco_relay_client::Connection>),
 }
 
-/// One text frame from the host.
-enum Text {
-    Direct(Utf8Bytes),
-    Relay(String),
-}
-
-impl Text {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Direct(text) => text.as_str(),
-            Self::Relay(text) => text,
-        }
-    }
-}
-
 impl Wire {
-    async fn send(&mut self, text: String) -> Result<(), String> {
+    async fn send(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<(), String> {
         match self {
             Self::Direct(socket) => socket
-                .send(Message::Text(text.into()))
+                .send(Message::Text(rpc::request_text(id, method, params).into()))
                 .await
                 .map_err(|error| error.to_string()),
-            Self::Relay(connection) => connection
-                .send(&text)
-                .await
-                .map_err(|error| relay::describe(&error)),
+            Self::Relay(connection) => {
+                let bytes =
+                    packet::request(id, method, params).map_err(|error| relay::describe(&error))?;
+                connection
+                    .send_bytes(&bytes)
+                    .await
+                    .map_err(|error| relay::describe(&error))
+            }
         }
     }
 
-    /// The next text frame, or why the link closed. Cancel-safe: both links keep partial frames
-    /// in their own state.
-    async fn recv(&mut self) -> Result<Text, String> {
+    /// Both links retain partial frames across select cancellation.
+    async fn recv(&mut self) -> Result<(Frame, usize), String> {
         match self {
             Self::Direct(socket) => loop {
                 match socket.next().await {
-                    Some(Ok(Message::Text(text))) => return Ok(Text::Direct(text)),
+                    Some(Ok(Message::Text(text))) => {
+                        return Ok((
+                            rpc::parse_frame(&text).unwrap_or(Frame::Ignored),
+                            text.len(),
+                        ));
+                    }
                     Some(Ok(Message::Close(_))) | None => return Err(host_closed()),
                     Some(Ok(_)) => {}
                     Some(Err(error)) => return Err(error.to_string()),
                 }
             },
-            Self::Relay(connection) => connection
-                .recv()
-                .await
-                .map(Text::Relay)
-                .map_err(|error| relay::describe(&error)),
+            Self::Relay(connection) => {
+                let (kind, id, body) = connection
+                    .recv_packet()
+                    .await
+                    .map_err(|error| relay::describe(&error))?;
+                let size = body.len() + 9;
+                let frame = match kind {
+                    packet::Kind::Delta | packet::Kind::Event => {
+                        let event = packet::event(kind, id, &body)
+                            .map_err(|error| relay::describe(&error))?;
+                        Frame::Event(Box::new(event))
+                    }
+                    packet::Kind::Error => Frame::Reply {
+                        id,
+                        result: Err(packet::decode(&body).map_err(|error| relay::describe(&error))?),
+                    },
+                    _ => Frame::Reply {
+                        id,
+                        result: Ok(rpc::Body::Relay(kind, body)),
+                    },
+                };
+                Ok((frame, size))
+            }
         }
     }
 
@@ -838,7 +849,7 @@ async fn serve(
             },
             command = commands.recv() => match command {
                 None | Some(Command::Shutdown) => return Outcome::Shutdown,
-                Some(Command::Request { id, .. }) => sink.send(NetEvent::Reply { id, result: Err(Failure::NotSent) }).await,
+                Some(Command::Request(Outgoing { id, .. })) => sink.send(NetEvent::Reply { id, result: Err(Failure::NotSent) }).await,
                 Some(Command::Reconnect) => {}
             },
         }
@@ -877,9 +888,9 @@ async fn pump(
                     fail_requests(&mut pending, sink).await;
                     return Outcome::Shutdown;
                 }
-                Some(Command::Request { id, kind, text }) => {
+                Some(Command::Request(Outgoing { id, kind, method,params })) => {
                     pending.insert(id, kind);
-                    if let Err(error) = wire.send(text).await {
+                    if let Err(error) = wire.send(id,&method,&params).await {
                         fail_requests(&mut pending, sink).await;
                         return lost(&error, true);
                     }
@@ -891,19 +902,16 @@ async fn pump(
                 }
             },
             message = wire.recv() => match message {
-                Ok(text) => {
-                    let bytes = text.as_str().len();
-                    let frame = rpc::parse_frame(text.as_str());
-                    drop(text);
+                Ok((frame,bytes)) => {
                     let event = match frame {
-                        Ok(Frame::Reply { id, result }) => {
+                        Frame::Reply { id, result } => {
                             if Some(id) == ping {
                                 ping = None;
                                 deadline = Instant::now() + HEARTBEAT_INTERVAL;
                                 Some(NetEvent::Latency { round_trip: ping_sent.elapsed() })
                             } else if let Some(kind) = pending.remove(&id) {
                                 let result = match result {
-                                    Ok(raw) => rpc::decode(kind, raw.as_deref()),
+                                    Ok(body) => body.decode(kind),
                                     Err(error) => Err(Failure::from(error)),
                                 };
                                 Some(NetEvent::Reply { id, result })
@@ -911,11 +919,11 @@ async fn pump(
                                 None
                             }
                         }
-                        Ok(Frame::Event(event)) => Some(NetEvent::Event(event)),
-                        Ok(Frame::SkippedThreadEvent { thread_id, seq }) => {
+                        Frame::Event(event) => Some(NetEvent::Event(event)),
+                        Frame::SkippedThreadEvent { thread_id, seq } => {
                             Some(NetEvent::SkippedThreadEvent { thread_id, seq })
                         }
-                        Ok(Frame::Ignored) | Err(_) => None,
+                        Frame::Ignored => None,
                     };
                     if let Some(event) = event {
                         let waited = sink.send_frame(event, bytes).await;
@@ -947,8 +955,7 @@ async fn pump(
                 ping = Some(id);
                 ping_sent = Instant::now();
                 deadline = ping_sent + HEARTBEAT_TIMEOUT;
-                let text = rpc::request_text(id, "app.ping", &serde_json::json!({}));
-                if let Err(error) = wire.send(text).await {
+                if let Err(error) = wire.send(id,"app.ping",&serde_json::json!({})).await {
                     fail_requests(&mut pending, sink).await;
                     return lost(&error, true);
                 }
@@ -990,23 +997,20 @@ async fn handshake(
             Ok((wire, info, None, round_trip))
         }
         Route::Relay(relay) => {
-            let connection = arco_relay_client::connect(
-                &relay.target,
-                &relay.key,
-                relay.device_id.as_deref(),
-            )
-            .await
-            .map_err(|error| {
-                if error.is::<Untrusted>() {
-                    HandshakeError::Rejected
-                } else {
-                    HandshakeError::Failed(trf!(
-                        "无法经中继连接：{}",
-                        "Could not connect through the relay: {}",
-                        relay::describe(&error)
-                    ))
-                }
-            })?;
+            let connection =
+                arco_relay_client::connect(&relay.target, &relay.key, relay.device_id.as_deref())
+                    .await
+                    .map_err(|error| {
+                        if error.is::<Untrusted>() {
+                            HandshakeError::Rejected
+                        } else {
+                            HandshakeError::Failed(trf!(
+                                "无法经中继连接：{}",
+                                "Could not connect through the relay: {}",
+                                relay::describe(&error)
+                            ))
+                        }
+                    })?;
             let device_id = connection.device_id().to_owned();
             let mut wire = Wire::Relay(Box::new(connection));
             let (info, round_trip) = say_hello(&mut wire, hello, true).await?;
@@ -1051,28 +1055,25 @@ async fn say_hello(
     relay: bool,
 ) -> Result<(AppInfo, Duration), HandshakeError> {
     let failed = |reason: String| HandshakeError::Failed(reason);
-    let text = if relay {
-        // The circuit authenticates the device. Older hosts expect the empty session
-        // field to be omitted, while the shared type serializes it as null.
+    let mut params = serde_json::to_value(hello).expect("the hello parameters serialize");
+    if relay {
+        // The circuit authenticates the device. A local session is forbidden.
         assert!(
             hello.session.is_none(),
             "relay hello cannot carry a direct session"
         );
-        let serde_json::Value::Object(mut fields) =
-            serde_json::to_value(hello).expect("the hello parameters serialize")
-        else {
-            unreachable!("hello parameters are an object");
-        };
-        fields.retain(|_, value| !value.is_null());
-        rpc::request_text(INTERNAL_ID_BASE, "app.hello", &fields)
-    } else {
-        rpc::request_text(INTERNAL_ID_BASE, "app.hello", hello)
-    };
+        params
+            .as_object_mut()
+            .expect("hello is an object")
+            .remove("session");
+    }
     let sent = Instant::now();
-    wire.send(text).await.map_err(failed)?;
+    wire.send(INTERNAL_ID_BASE, "app.hello", &params)
+        .await
+        .map_err(failed)?;
     let (reply, round_trip) = timeout(HELLO_TIMEOUT, async {
         loop {
-            let text = wire.recv().await.map_err(|_| {
+            let (frame, _) = wire.recv().await.map_err(|_| {
                 failed(
                     tr!(
                         "登录过程中主机关闭了连接。",
@@ -1081,7 +1082,7 @@ async fn say_hello(
                     .into(),
                 )
             })?;
-            if let Ok(Frame::Reply { id, result }) = rpc::parse_frame(text.as_str())
+            if let Frame::Reply { id, result } = frame
                 && id == INTERNAL_ID_BASE
             {
                 return Ok((result, sent.elapsed()));
@@ -1099,7 +1100,7 @@ async fn say_hello(
         )
     })??;
     match reply {
-        Ok(raw) => match rpc::decode(ReplyKind::Hello, raw.as_deref()) {
+        Ok(body) => match body.decode(ReplyKind::Hello) {
             Ok(Reply::Hello(info)) => check_hello(info, relay)
                 .map(|info| (info, round_trip))
                 .map_err(failed),
@@ -1344,7 +1345,7 @@ mod tests {
             route: URL_SAFE_NO_PAD.encode([1u8; 24]),
             host_key: public,
         };
-        let id = URL_SAFE_NO_PAD.encode([2u8; 16]);
+        let id = [2; 16];
         let phone_key = generate_keypair().unwrap().0;
         let mut initiator = Handshake::initiator(&target, &phone_key, &id, None).unwrap();
         let first = initiator.write(None).unwrap();
@@ -1355,11 +1356,9 @@ mod tests {
         let (phone_link, host_link) = Link::test_pair().await.unwrap();
         let mut phone = initiator.split().unwrap();
         let mut host = responder.split().unwrap();
-        host.verify(&phone.auth(&Auth::Confirm {}).unwrap()).unwrap();
-        let accepted = Auth::Accepted {
-            device_id: "relay:phone".into(),
-            parent_id: id,
-        };
+        host.verify(&phone.auth(&Auth::Confirm {}).unwrap())
+            .unwrap();
+        let accepted = Auth::Accepted([3; 16]);
         phone.verify(&host.auth(&accepted).unwrap()).unwrap();
         (
             Wire::Relay(Box::new(arco_relay_client::Connection::new(
@@ -1372,11 +1371,18 @@ mod tests {
     }
 
     async fn next_request(host: &mut arco_relay_client::Connection) -> Value {
-        let text = timeout(Duration::from_secs(5), host.recv())
+        let bytes = timeout(Duration::from_secs(5), host.recv_bytes())
             .await
             .unwrap()
             .unwrap();
-        serde_json::from_str(&text).unwrap()
+        serde_json::to_value(packet::parse_request(&bytes).unwrap()).unwrap()
+    }
+
+    async fn answer(host: &mut arco_relay_client::Connection, id: u64, result: Value) {
+        let mut data = Vec::new();
+        packet::write(&mut data, &result).unwrap();
+        packet::finish(&mut data, packet::Kind::Reply, id).unwrap();
+        host.send_bytes(&data).await.unwrap();
     }
 
     #[test]
@@ -1416,9 +1422,7 @@ mod tests {
                 assert_eq!(request["params"]["deviceModel"], "Pixel 9");
                 let mut result = hello(PROTOCOL_VERSION, true);
                 result["relayActionsV1"] = json!(guarded);
-                host.send(&json!({"id": request["id"], "result": result}).to_string())
-                    .await
-                    .unwrap();
+                answer(&mut host, request["id"].as_u64().unwrap(), result).await;
             };
             let params = client_hello("test".into(), "android", Some("Pixel 9".into()), None);
             let (outcome, ()) = tokio::join!(say_hello(&mut wire, &params, true), answer);
@@ -1443,46 +1447,88 @@ mod tests {
         let sink = move |event: NetEvent| {
             let _ = sender.send(event);
         };
-        let text = rpc::request_text(7, "threads.list", &json!({}));
         commands
-            .send(Command::Request {
-                id: 7,
-                kind: ReplyKind::Empty,
-                text,
-            })
+            .send(Command::Request(Outgoing {
+                id: 6,
+                kind: ReplyKind::ThreadsList,
+                method: "threads.active".into(),
+                params: json!({}),
+            }))
             .unwrap();
         commands
-            .send(Command::Request {
+            .send(Command::Request(Outgoing {
+                id: 7,
+                kind: ReplyKind::ThreadsList,
+                method: "threads.list".into(),
+                params: json!({}),
+            }))
+            .unwrap();
+        commands
+            .send(Command::Request(Outgoing {
                 id: 8,
                 kind: ReplyKind::Empty,
-                text: rpc::request_text(8, "app.presence", &json!({"visible": true})),
-            })
+                method: "app.presence".into(),
+                params: json!({"visible": true}),
+            }))
             .unwrap();
         let host_side = async {
+            let active = next_request(&mut host).await;
+            assert_eq!(active["method"], "threads.active");
+            answer(
+                &mut host,
+                6,
+                json!({"threads":[{
+                "id":"test:1","nativeId":"1","agentId":"test","title":"Ready","updatedAt":10,
+                "source":"desktop","status":"awaiting_input","live":true,"resumable":true,
+                "childCount":0,"archived":false
+            }],"nextCursor":null}),
+            )
+            .await;
             let first = next_request(&mut host).await;
             assert_eq!(first["id"], 7);
-            host.send(&json!({"event": "app.resync", "data": {}}).to_string())
-                .await
-                .unwrap();
-            host.send(&json!({"id": 7, "result": {}}).to_string())
-                .await
-                .unwrap();
+            let mut data = Vec::new();
+            packet::write_event(&mut data, &ServerEvent::AppResync {}).unwrap();
+            host.send_bytes(&data).await.unwrap();
+            data.clear();
+            packet::write_catalog(
+                &mut data,
+                &arco_proto::rpc::ThreadsListResult {
+                    threads: vec![],
+                    next_cursor: Some("next".into()),
+                },
+                7,
+            )
+            .unwrap();
+            host.send_bytes(&data).await.unwrap();
             let second = next_request(&mut host).await;
             assert_eq!(second["method"], "app.presence");
             // The circuit drops before request 8 is answered.
             drop(host);
         };
         let (outcome, ()) = tokio::join!(pump(wire, &mut receiver, &sink), host_side);
-        assert!(matches!(outcome, Outcome::Lost { was_ready: true, .. }));
-        let events: Vec<NetEvent> = events.try_iter().collect();
         assert!(matches!(
-            events.as_slice(),
-            [
-                NetEvent::Event(event),
-                NetEvent::Reply { id: 7, result: Ok(Reply::Empty) },
-                NetEvent::Reply { id: 8, result: Err(Failure::Disconnected) },
-            ] if matches!(**event, ServerEvent::AppResync {})
-        ), "{events:?}");
+            outcome,
+            Outcome::Lost {
+                was_ready: true,
+                ..
+            }
+        ));
+        let events: Vec<NetEvent> = events.try_iter().collect();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    NetEvent::Reply { id: 6, result: Ok(Reply::ThreadsList(active)) },
+                    NetEvent::Event(event),
+                    NetEvent::Reply { id: 7, result: Ok(Reply::ThreadsList(page)) },
+                    NetEvent::Reply { id: 8, result: Err(Failure::Disconnected) },
+                ] if active.threads.len() == 1
+                    && active.threads[0].status == arco_proto::ThreadStatus::AwaitingInput
+                    && matches!(**event, ServerEvent::AppResync {})
+                    && page.next_cursor.as_deref()==Some("next")
+            ),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]
@@ -1499,9 +1545,7 @@ mod tests {
             let ping = next_request(&mut host).await;
             assert_eq!(ping["method"], "app.ping");
             assert!(ping["id"].as_u64().unwrap() > INTERNAL_ID_BASE, "{ping}");
-            host.send(&json!({"id": ping["id"], "result": {}}).to_string())
-                .await
-                .unwrap();
+            answer(&mut host, ping["id"].as_u64().unwrap(), json!({})).await;
             drop(host);
         };
         let (outcome, ()) = tokio::join!(pump(wire, &mut receiver, &sink), host_side);

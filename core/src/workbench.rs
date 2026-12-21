@@ -13,10 +13,9 @@ use arco_proto::{
         RemoteDevice, SearchHit, SearchResult, WorktreesResult,
     },
 };
-use serde::de::DeserializeOwned;
 use serde_json::{Value, value::RawValue};
 
-use crate::rpc::{Failure, Reply};
+use crate::rpc::{Failure, Reply, Source, parse};
 
 /// Hits a search of every project asks for.
 pub const SEARCH_LIMIT: u32 = 50;
@@ -70,10 +69,10 @@ pub enum WorkReply {
 
 /// Parses a successful result into the type `kind` names.
 pub fn decode(kind: WorkKind, raw: Option<&RawValue>) -> Result<WorkReply, Failure> {
-    fn parse<T: DeserializeOwned>(raw: Option<&RawValue>) -> Result<T, Failure> {
-        let text = raw.map_or("{}", RawValue::get);
-        serde_json::from_str(text).map_err(|error| Failure::Malformed(error.to_string()))
-    }
+    decode_body(kind, Source::Json(raw))
+}
+
+pub(crate) fn decode_body(kind: WorkKind, raw: Source<'_>) -> Result<WorkReply, Failure> {
     Ok(match kind {
         WorkKind::Search => WorkReply::Search(parse::<SearchResult>(raw)?.hits),
         WorkKind::Project => WorkReply::Project(Box::new(parse(raw)?)),

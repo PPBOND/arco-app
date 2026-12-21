@@ -2114,11 +2114,13 @@ impl App {
         let outgoing = active.session.take_outbox();
         let mut unsent = Vec::new();
         for request in outgoing {
-            let sent = runtime.connection.as_ref().is_some_and(|connection| {
-                connection.request(request.id, request.kind, request.text)
-            });
+            let id = request.id;
+            let sent = runtime
+                .connection
+                .as_ref()
+                .is_some_and(|connection| connection.request(request));
             if !sent {
-                unsent.push(request.id);
+                unsent.push(id);
             }
         }
         for id in unsent {

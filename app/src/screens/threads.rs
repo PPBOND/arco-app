@@ -646,7 +646,10 @@ pub(crate) fn local_offset_ms(now: i64) -> i64 {
         if libc::localtime_r(&seconds, local.as_mut_ptr()).is_null() {
             return 0;
         }
-        i64::from(local.assume_init().tm_gmtoff) * 1000
+        let offset = local.assume_init().tm_gmtoff;
+        #[cfg(target_pointer_width = "32")]
+        let offset = i64::from(offset);
+        offset * 1000
     }
 }
 #[cfg(not(unix))]

@@ -147,15 +147,7 @@ fn sent(session: &mut Session) -> Vec<(u64, String, Value)> {
     session
         .take_outbox()
         .into_iter()
-        .map(|outgoing| {
-            let frame: Value = serde_json::from_str(&outgoing.text).unwrap();
-            assert_eq!(frame["id"].as_u64(), Some(outgoing.id));
-            (
-                outgoing.id,
-                frame["method"].as_str().unwrap().to_owned(),
-                frame["params"].clone(),
-            )
-        })
+        .map(|outgoing| (outgoing.id, outgoing.method, outgoing.params))
         .collect()
 }
 
@@ -1384,6 +1376,7 @@ fn active_conversations_of_every_project_follow_list_events() {
         thread_id: "fake:run".into(),
         call_id: None,
         confidence: arco_proto::LinkConfidence::Exact,
+        delegated: false,
     });
     let mut old = summary("fake:run", "/one", ThreadStatus::Running);
     old.updated_at = 5;
@@ -1435,6 +1428,7 @@ fn the_home_tree_keeps_every_projects_newest_conversations() {
         thread_id: "fake:a".into(),
         call_id: None,
         confidence: arco_proto::LinkConfidence::Exact,
+        delegated: false,
     });
     let mut older = summary("fake:a", "/one", ThreadStatus::Idle);
     older.updated_at = 2;
@@ -1866,6 +1860,30 @@ fn clearing_attachments_takes_out_inserted_mentions() {
 }
 
 // --- relay ---------------------------------------------------------------------------------
+
+#[test]
+fn binary_open_keeps_the_snapshot_and_approval_guards() {
+    use arco_relay_client::packet;
+    let page = arco_proto::rpc::RelayThreadOpenResult {
+        snapshot: snapshot("fake:a", vec![], 97, true),
+        actions: arco_proto::rpc::RelayActions {
+            incarnation: Some("session-2".into()),
+            turn_id: Some("turn-8".into()),
+            pending_actions: vec![],
+        },
+    };
+    let mut bytes = Vec::new();
+    packet::write(&mut bytes, &page).unwrap();
+    let Reply::RelayOpen(snapshot, actions) = crate::rpc::Body::Relay(packet::Kind::Reply, bytes)
+        .decode(crate::rpc::ReplyKind::RelayOpen).unwrap() else {
+        panic!("missing relay page");
+    };
+    assert_eq!(snapshot.thread.id, "fake:a");
+    assert_eq!(snapshot.seq, 97);
+    assert!(snapshot.has_more);
+    assert_eq!(actions.incarnation.as_deref(), Some("session-2"));
+    assert_eq!(actions.turn_id.as_deref(), Some("turn-8"));
+}
 
 fn relay_ready() -> Session {
     let mut session = Session::new("");

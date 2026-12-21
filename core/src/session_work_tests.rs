@@ -41,14 +41,7 @@ fn sent(session: &mut Session) -> Vec<(u64, String, Value)> {
     session
         .take_outbox()
         .into_iter()
-        .map(|outgoing| {
-            let frame: Value = serde_json::from_str(&outgoing.text).unwrap();
-            (
-                outgoing.id,
-                frame["method"].as_str().unwrap().to_owned(),
-                frame["params"].clone(),
-            )
-        })
+        .map(|outgoing| (outgoing.id, outgoing.method, outgoing.params))
         .collect()
 }
 

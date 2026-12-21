@@ -1253,10 +1253,7 @@ mod tests {
     fn methods(outbox: &[Outgoing]) -> Vec<String> {
         outbox
             .iter()
-            .map(|outgoing| {
-                let frame: serde_json::Value = serde_json::from_str(&outgoing.text).unwrap();
-                frame["method"].as_str().unwrap().to_owned()
-            })
+            .map(|outgoing| outgoing.method.clone())
             .collect()
     }
 
@@ -1311,7 +1308,7 @@ mod tests {
         let open = session
             .take_outbox()
             .into_iter()
-            .find(|outgoing| outgoing.text.contains("threads.open"))
+            .find(|outgoing| outgoing.method == "threads.open")
             .unwrap();
         let snapshot = ThreadOpenResult {
             thread,
@@ -1421,8 +1418,7 @@ mod tests {
         confirmed(&mut state, ChatConfirm::Edit(edit));
         let outbox = session_in(&mut state).take_outbox();
         assert_eq!(methods(&outbox), ["threads.rollback"]);
-        let frame: serde_json::Value = serde_json::from_str(&outbox[0].text).unwrap();
-        assert_eq!(frame["params"]["lastSeenUserMessageId"], "u2");
+        assert_eq!(outbox[0].params["lastSeenUserMessageId"], "u2");
     }
 
     #[test]
@@ -1592,6 +1588,7 @@ mod tests {
                 thread_id: "fake:parent".into(),
                 call_id: None,
                 confidence: arco_mobile_core::proto::LinkConfidence::Exact,
+                delegated: false,
             }),
             child_count: 2,
             model: None,

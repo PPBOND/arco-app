@@ -1515,7 +1515,6 @@ mod tests {
         },
         rpc::Reply,
     };
-    use serde_json::Value;
 
     use super::*;
     use crate::state::Active;
@@ -1584,10 +1583,7 @@ mod tests {
         if let Some(agents) = agents {
             let id = outbox
                 .iter()
-                .find(|outgoing| {
-                    serde_json::from_str::<Value>(&outgoing.text).unwrap()["method"]
-                        == "agents.list"
-                })
+                .find(|outgoing| outgoing.method == "agents.list")
                 .unwrap()
                 .id;
             session.on_net(NetEvent::Reply {

@@ -125,6 +125,7 @@ fn the_archived_list_keeps_archived_roots_of_its_project_newest_first() {
         thread_id: "a".into(),
         call_id: None,
         confidence: arco_proto::LinkConfidence::Exact,
+        delegated: false,
     });
     archived.add_page(vec![
         summary("a", "/work", 5, true),

@@ -3,8 +3,8 @@
 Arco Mobile shows the conversations of a paired Arco host on Android and iOS. One Rust code base
 serves both platforms: the protocol and state live in [`core`](core), and the Makepad interface
 lives in [`app`](app). The desktop app, the core and the relay live in the
-[Arco repository](https://github.com/PPBOND/arco); this repository takes the RPC types and the
-relay transport from it at the revision named in [`Cargo.toml`](Cargo.toml).
+[Arco repository](https://github.com/PPBOND/arco). The RPC types and relay transport come from
+the same Arco revision pinned in [Cargo.toml](Cargo.toml). Use a v3 relay and a v3 host.
 
 The phone is a thin client of the real Arco core. It reaches a computer in one of two ways:
 
@@ -21,7 +21,7 @@ The phone is a thin client of the real Arco core. It reaches a computer in one o
 - **Directly** to a computer that serves paired devices itself (Tailscale Serve, a reverse proxy
   or the local network): `POST /api/auth/pair`, then `/api/ws` with the session.
 
-Both carry the same RPC frames: `app.hello`, then the paired-device subset of the
+The relay uses binary control, authentication and RPC packets. Direct connections use JSON. Both use the paired-device subset of the
 [protocol](https://github.com/PPBOND/arco/blob/main/docs/API.md). Agents, tools, files and
 approvals stay on the host. The phone never starts a model request, runs a tool, injects text or
 calls a desktop-only method.
@@ -42,7 +42,7 @@ flowchart LR
         Agents["Installed agents"]
         Core --> Agents
     end
-    Net -- "Noise over the relay (WSS /v2/connect)<br/>or HTTPS pair + WSS /api/ws" --> Core
+    Net -- "Noise over the relay (WSS /v3/connect)<br/>or HTTPS pair + WSS /api/ws" --> Core
 ```
 
 ## Layout
@@ -319,7 +319,7 @@ test binary of `arco-core`, which serves the real HTTP and WebSocket endpoints w
 No agent CLI runs and no quota is used.
 
 ```text
-# in a checkout of https://github.com/PPBOND/arco at the revision in Cargo.toml
+# in an Arco checkout at the revision in Cargo.toml
 # (prepare the CPUI SDK first: node apps/windows-cpui/prepare-sdk.mjs)
 cargo test --locked -p arco-core --test websocket --no-run
 # here, with the printed path of the websocket test binary

@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     net::{NetEvent, TextDeltas},
     random,
-    rpc::{self, Failure, Reply, ReplyKind},
+    rpc::{Failure, Reply, ReplyKind},
     timeline::{Applied, Timeline},
     tr, trf,
 };
@@ -67,11 +67,13 @@ pub fn new_thread_key(cwd: &str) -> String {
 }
 
 /// One request ready for the connection thread.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Outgoing {
     pub id: u64,
+    #[serde(skip)]
     pub kind: ReplyKind,
-    pub text: String,
+    pub method: String,
+    pub params: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1028,7 +1030,8 @@ impl Session {
         self.outbox.push(Outgoing {
             id,
             kind,
-            text: rpc::request_text(id, method, params),
+            method: method.into(),
+            params: serde_json::to_value(params).expect("request parameters always serialize"),
         });
         self.pending.insert(id, pending);
     }
@@ -2679,6 +2682,7 @@ impl Session {
                 options,
             } => {
                 let params = ThreadStartParams {
+                    parent_id: None,
                     agent_id: agent_id.clone(),
                     cwd: cwd.clone(),
                     content: attempt.content.clone(),
@@ -3671,12 +3675,12 @@ impl Session {
     }
 }
 
+#[path = "session_work.rs"]
+mod work;
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
 
-#[path = "session_work.rs"]
-mod work;
 #[path = "thread_ops.rs"]
 mod thread_ops;
 pub use thread_ops::{

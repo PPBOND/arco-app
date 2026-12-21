@@ -114,7 +114,7 @@ font states. Then check:
 - `zipalign -c -p 4 test.apk` and `apksigner verify --verbose --print-certs test.apk`.
 - The fonts under `assets/makepad/makepad_fonts_*` are the subsets: LXGW WenKai about 5 MB per
   weight and Noto Color Emoji under 1 MB.
-- `aapt dump badging test.apk`: `dev.arco.mobile`, version `0.1.0`, `sdkVersion:'30'`,
+- `aapt dump badging test.apk`: `dev.arco.mobile`, version `0.1.1`, `sdkVersion:'30'`,
   `targetSdkVersion:'33'`, `native-code: 'arm64-v8a'`, the launcher icon,
   `android.permission.INTERNET` and `android.permission.CAMERA` as the only permissions, and the
   camera as an optional feature.

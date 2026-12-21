@@ -8,7 +8,7 @@ members = ["core", "app"]
 exclude = ["third_party/makepad-draw", "third_party/makepad-code-editor"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/PPBOND/arco-app"

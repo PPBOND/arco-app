@@ -1,402 +1,281 @@
 # Arco Mobile
 
-Arco Mobile shows the conversations of a paired Arco host on Android and iOS. One Rust code base
-serves both platforms: the protocol and state live in [`core`](core), and the Makepad interface
-lives in [`app`](app). The desktop app, the core and the relay live in the
-[Arco repository](https://github.com/PPBOND/arco). The RPC types and relay transport come from
-the same Arco revision pinned in [Cargo.toml](Cargo.toml). Use a v3 relay and a v3 host.
+在手机上继续电脑里的 [Arco](https://github.com/PPBOND/arco) 会话。你可以查看实时回复、补充指令、审批工具调用、停止当前回合，也可以切换模型和推理强度。智能体在电脑上运行，项目文件也留在电脑上。
 
-The phone is a thin client of the real Arco core. It reaches a computer in one of two ways:
+[下载 Android 测试版](https://github.com/PPBOND/arco-app/releases/tag/v0.1.1) · [所有版本](https://github.com/PPBOND/arco-app/releases) · [Android 构建指南](android/README.md) · [iOS 构建指南](ios/README.md)
 
-- **Through an Arco relay** (recommended, the path of the Kotlin and Swift controllers in
-  [`apps/mobile`](https://github.com/PPBOND/arco/blob/main/apps/mobile/README.md)). The phone
-  scans or pastes the temporary `ARCO1.` invitation the computer shows under Settings → Remote
-  access → Add device, pairs with a fresh device key
-  through a Noise handshake while both screens show the same five code groups, and afterwards
-  authenticates every connection with that key, pinned to the computer's public key. The relay
-  forwards encrypted records only. Transport, invitations and Noise come from
-  [`arco-relay-client`](https://github.com/PPBOND/arco/tree/main/crates/arco-relay-client),
-  shared with the desktop and the other controllers; see
-  [the relay design](https://github.com/PPBOND/arco/blob/main/docs/design/relay/native_clients.md).
-- **Directly** to a computer that serves paired devices itself (Tailscale Serve, a reverse proxy
-  or the local network): `POST /api/auth/pair`, then `/api/ws` with the session.
+## 安装与连接
 
-The relay uses binary control, authentication and RPC packets. Direct connections use JSON. Both use the paired-device subset of the
-[protocol](https://github.com/PPBOND/arco/blob/main/docs/API.md). Agents, tools, files and
-approvals stay on the host. The phone never starts a model request, runs a tool, injects text or
-calls a desktop-only method.
+| 平台 | 要求 | 安装方式 |
+| --- | --- | --- |
+| Android | Android 11 及以上，ARM64（`arm64-v8a`） | 从发布页的 **Assets** 下载以 `.apk` 结尾的文件，可用 `SHA256SUMS.txt` 校验 |
+| iOS | iOS 17.5 及以上，iPhone 竖屏 | 在 macOS 上用 Xcode 构建，先在模拟器验证 |
+
+> **升级提醒**　GitHub 上的 Android 测试版 v0.1.0 和 v0.1.1 使用不同的签名，无法直接覆盖安装。卸载会清除本机草稿和配对信息。请先保存未发送的内容，并确认能在电脑上重新配对。
+
+当前 `main` 分支已调整消息列表的惯性滚动。上方的 v0.1.1 安装包尚未包含这项调整。
+
+### 通过中继连接（推荐）
+
+**电脑端和中继服务都需要支持 V3。** 手机使用 `/v3/connect` 连接，无法接入 V2 中继。
+
+1. 在电脑上打开 Arco，进入「设置 → 远程访问 → 添加设备」。
+2. 在手机上点「添加电脑」，扫描二维码，或粘贴以 `ARCO1.` 开头的临时邀请。也可以粘贴包含邀请的完整链接。
+3. 核对手机显示的中继地址。确认两端显示的 **5 组校验码** 一致，再在电脑上批准配对。
+4. 点电脑名称查看会话，或在首页直接打开最近的会话。下次启动时，手机会尝试重连上次使用的电脑。
+
+多台电脑可以共用一个中继。手机通过电脑公钥区分它们，中继只转发加密数据。
+
+### 直接连接电脑
+
+如果电脑已通过局域网、Tailscale Serve 或反向代理提供配对服务，可以扫描直连二维码或粘贴配对链接。检查目标地址、配对码和设备名称后再确认。
+
+优先使用 HTTPS。只有私有或回环 IPv4 地址可以使用 HTTP，且每个地址都需要单独确认「我信任这个网络」。HTTP 传输的会话内容未加密。真机上请填写手机能访问的电脑地址，`127.0.0.1` 指向手机自身。
+
+### 连接遇到问题时
+
+| 现象 | 处理方法 |
+| --- | --- |
+| 电脑显示中继在线，手机仍连不上 | 检查手机、电脑和中继服务的协议版本。V3 要求电脑支持 `relayActionsV1`，握手不兼容时连接会停止 |
+| 已在电脑上同意，手机仍显示等待 | 先重试连接。电脑已批准但回复丢失时，下次连接可以完成配对 |
+| 电脑拒绝设备密钥 | 手机会停止自动重连并保留密钥。先手动重试，确认设备已被撤销后再移除电脑并重新配对 |
+| 消息发出后断线，状态不确定 | 等重连后查看发送结果。手机会查询回执，只有手动选择「作为新消息发送」才会再次提交 |
+| 某台电脑的输入框暂时不可用 | 检查是否有草稿或图片读取错误。为保护原有内容，客户端会暂停该电脑的编辑、发送和撤回，直到成功读回数据 |
+
+## 在手机上使用
+
+首页显示已配对的电脑和最多 3 条最近会话。进入电脑后，底部有四个入口。
+
+| 入口 | 常用操作 |
+| --- | --- |
+| **会话** | 查看等你处理、运行中和最近的会话。点顶部搜索按钮查找标题或消息 |
+| **项目** | 按最近活动或名称排序。展开项目查看会话，长按项目查看文件、Git 历史、工作流进度或已归档会话 |
+| **归档** | 按时间从新到旧浏览已归档会话，也可在项目内单独查看和恢复 |
+| **用量** | 查看各智能体的套餐、登录状态、已用额度和重置时间。会话菜单里的「用量」显示当前会话的详细数据 |
+
+顶部可以切换电脑、打开设置或新建会话。返回时先回到会话列表，再回到电脑列表。设置里可以切换「跟随系统」「简体中文」和「English」，选择立即生效并保存在 `prefs.json`。智能体的回复、选项名称和文件名保留原文。
+
+### 发送、补充和停止
+
+| 当前状态 | 操作 |
+| --- | --- |
+| 空闲 | 输入消息，点箭头发送 |
+| 正在运行，输入框为空 | 点黑色圆形按钮中的白色方块，停止当前回合 |
+| 正在运行，已输入内容 | 闪电表示立即补充到当前回合，队列图标表示下一回合再发。旁边仍可单独停止 |
+| 希望自己选发送方式 | 在手机上长按发送按钮，选择立即发送或排队 |
+| 有消息在排队 | 点输入框上方的队列条，可逐条立即送入、撤回或取回编辑 |
+
+电脑会根据智能体能力和当前状态决定能否立即接收补充。等待审批时，消息可能进入队列。若立即送入被拒绝，原消息会保留在队列。停止普通会话通常会清空队列，因此有排队消息时会先询问。回合或队列变化后需要重新确认。
+
+### 模型、推理强度与权限
+
+- 点输入框下方的模型名称，切换模型和推理强度。面板先列出最多 4 个模型，始终保留当前选择，其他模型可从「更多模型」进入。修改推理强度后面板保持打开。
+- 点盾牌查看访问模式。较窄的屏幕会收起权限文字。放宽权限的选项用红色标记，选择后需要确认。
+- 可用选项由智能体提供。更改等待确认时保留原值，运行中修改可能从下一回合生效。新建会话时，额度使用达到 90% 或耗尽的智能体会有提示。
+- 输入栏下方显示电脑、项目、中继往返延迟、额度使用和上下文占用。弹出软键盘后，这一行会收起。
+
+### 阅读和管理消息
+
+- **翻阅历史**　会话先加载最新 100 项，向上翻阅时按页补齐。长消息分段排版，加载更早的历史时尽量保持当前阅读位置。滑动中再次按住可停止，点向下箭头回到最新消息。
+- **查看执行过程**　连续的思考和工具调用折叠成一行摘要，展开后可逐步查看输出。代码和工具输出使用等宽字体。Markdown 表格按行转成列表，三级及更低标题按二级标题显示，任务框用 ✓ 和 ○ 表示。
+- **长按消息**　可复制内容。回合结束后，支持相应操作的智能体还可以从该处创建分支、从这里编辑或回退文件。编辑会移除该条消息及其后的回合，确认前请仔细核对。文件回退支持预览时会先列出受影响的文件，关闭弹窗不会中止正在执行的回退。
+- **点会话标题**　可以搜索尚未加载的历史、使用当前上下文单独提问、创建整段会话的分支，或打开父会话和子会话。单独提问不会打断当前回合。
+- **引用文件和命令**　输入 `@` 查找智能体提供的条目和项目文件。点「＋」选择斜杠命令会把 `/name` 填入草稿开头，已有命令会被替换。检查后再发送。
+
+### 图片与附件
+
+支持图片输入的智能体可以从系统相册选择图片。每条消息最多 4 张，图片长边缩放到不超过 1568 像素，以 JPEG 随消息发送。发送前图片保留在草稿中。
+
+会话可在正文中显示消息附图、工具返回的图片、Markdown 内嵌图片和电脑允许读取的项目图片。点缩略图可全屏查看。后台解码支持 JPEG、静态 PNG、GIF 和 WebP，动图只显示首帧。手机不会自动下载外部网址指向的图片。
+
+附加电脑上的项目文件时，输入框会插入 `@路径` 引用，智能体在电脑端读取文件。移除附件只清理自动插入的引用，保留手动输入的内容。
+
+### 项目、搜索和工作流
+
+- **项目列表**　根据跨项目最近 100 条会话生成。展开一个项目可看最多 5 条，优先显示需要处理和运行中的会话。进入项目可按置顶、今天、昨天、本周和月份查看。日期按手机当前时区划分，周一为一周的开始。
+- **新建会话**　可从最近的会话继续，或选择项目、文件夹和智能体。项目卡片显示目录、Git 分支和未提交文件数。智能体列表优先显示前 4 个和当前选择，其余可从「全部」进入。草稿按所选目录保存。
+- **文件夹**　可浏览项目子目录、工作树和其他已知项目。项目以外的工作树需要先在电脑上添加为项目。电脑负责检查所选目录是否允许访问。
+- **工作流**　长按项目，打开「工作流进度」。点开运行记录查看各步骤的状态。步骤关联了会话时，可以进入会话查看消息和工具执行记录。
+- **搜索**　停止输入约 250 毫秒后，电脑会搜索标题和正文，结果包含匹配的上下文。新查询取代旧查询，离开时取消搜索。从项目内搜索会先筛选本项目，也可以扩大范围。
+- **管理会话**　长按会话可置顶、重命名、标记失败已读、归档、恢复或确认删除。变更由电脑确认后显示，同一会话的操作依次执行。只有未查看的失败才会显示失败标记。删除使用 `threads.setDeleted`，不会调用 `purge`。
+- **管理项目**　长按项目可改名、置顶、隐藏或批量归档空闲会话。隐藏的项目可以在设置中恢复。
+- **Git 历史**　通过项目菜单或文件页查看 HEAD、各分支与标签的提交记录、提交详情和单文件差异。文本预览可查看前 2,000 行各自最后一次修改的提交。Git 视图只读，快照变化时会重新分页。
+
+### 额度和用量
+
+用量页按智能体显示额度窗口，使用达到 70% 时标为橙色，达到 90% 时标为红色，同时显示重置时间、数据来源和读取时间。数据可以来自智能体、网关中的本地账户或电脑的外部数据源。离线时保留上次读数。点刷新会让电脑重新检测智能体。
+
+在会话标题菜单中打开「用量」，还可查看上下文占用、累计和上一回合的词元数、输出速度及当前智能体的额度。
+
+## 当前限制
+
+- 手机端只有浅色主题，暂不支持单独设置字号。相机用于扫码，消息图片需要从相册选择。
+- 为控制安装包大小，手机字体覆盖常用中文、假名、标点、符号和约 330 个常用表情。部分生僻字和表情可能缺字。桌面开发版使用相同的中文子集和完整的表情字体。
+- 等待电脑批准的中继配对需要在电脑上撤销。已配对的手机只能查看和撤销自己的配对，无法修改电脑的远程访问设置。
+- 支持单独提问，暂不支持桌面专用的侧边聊天。从分支或子会话返回时会回到列表。
+- 添加或移除项目、创建工作树和提交代码需要在电脑上操作。手机可查看额度，但无法获取桌面专用的费用账本、历史花费和会话预算。
+- 桌面开发版只使用默认发送方式，在手机上才能长按选择立即发送或排队。
+
+## 架构与协议
+
+Android 和 iOS 共用 Rust 代码。[`core`](core) 管理协议和会话状态，[`app`](app) 用 Makepad 绘制界面并调用平台功能。电脑端的 [Arco Core](https://github.com/PPBOND/arco) 管理智能体、文件、历史和审批。手机只调用[配对设备可用的接口](https://github.com/PPBOND/arco/blob/6ee872a5d510bbfa28164c77229ca8034b8f4389/docs/API.md)。
 
 ```mermaid
 flowchart LR
-    subgraph Phone["Phone (Android or iOS)"]
-        UI["app: Makepad screens<br/>+ Moly Kit chat widgets"]
-        Session["core::session<br/>state machine (sans-IO)"]
-        Net["core::net<br/>TLS + WebSocket thread"]
+    subgraph Phone["手机（Android / iOS）"]
+        UI["Makepad 界面与聊天组件"]
+        Session["core::session<br/>会话状态机"]
+        Net["core::net<br/>网络线程"]
         Store["app::secrets<br/>Keystore / Keychain"]
         UI <--> Session
         Session <--> Net
         UI --> Store
     end
-    subgraph Host["Arco host"]
-        Core["arco-core server<br/>auth, RPC, history"]
-        Agents["Installed agents"]
-        Core --> Agents
+    subgraph Host["电脑"]
+        Core["arco-core<br/>配对、RPC 和会话历史"]
+        Agents["已安装的智能体"]
+        Core <--> Agents
     end
-    Net -- "Noise over the relay (WSS /v3/connect)<br/>or HTTPS pair + WSS /api/ws" --> Core
+    Net <-->|"Noise 加密 · WSS /v3/connect"| Relay["V3 中继"]
+    Relay <--> Core
+    Net <-->|"直连 · /api/auth/pair 和 /api/ws"| Core
 ```
 
-## Layout
+### 配对和凭据
 
-| Path | Contents |
+| 连接方式 | 配对和重连 |
 | --- | --- |
-| `core/src/pairing.rs` | Direct pairing links, origin checks, code and device-name rules, pair responses |
-| `core/src/relay.rs` | Relay invitations, the stored device key and route, relay pairing |
-| `core/src/net.rs` | Routes (relay or direct), TLS (rustls + ring + Mozilla roots), `/api/auth/*`, the connection thread, heartbeats with their round trips, and backoff |
-| `core/src/i18n.rs` | The interface language and the `tr!` / `trf!` translations |
-| `core/src/rpc.rs` | Frames, typed replies, tolerant decoding of unknown timeline items |
-| `core/src/session.rs` | Lists, running and waiting conversations, the open thread, drafts and delivery receipts, send modes, the queue, approvals, options, workspace previews |
-| `core/src/thread_ops.rs` | Operations on the open conversation: fork, edit from a message, file rewind, side questions, find, taking a queued message back, `@` suggestions, sub-conversations, failure acknowledgement |
-| `core/src/options.rs` | Which option is the model, the reasoning effort and the access mode; effort levels as segments |
-| `core/src/media.rs` | Inline images of messages, tool results and Markdown `data:` links |
-| `core/src/timeline.rs` | Ordered items, `seq` checks, streaming deltas in place, older pages |
-| `core/src/drafts.rs` | Drafts, send receipts and messages on their way back on disk, written before a submit, an edit or a take-back leaves |
-| `core/src/hosts.rs` | Paired hosts on disk and the secret-store interface |
-| `core/src/workbench.rs` | Search hits, the archived list, folders, Git history and this phone's pairing as the host lists it; their replies |
-| `core/src/session_work.rs` | The session's requests for search, conversation and project changes, folders, Git history and the device view |
-| `core/tests/real_core.rs` | End-to-end checks against a real Arco core |
-| `app/src/app.rs` | Shell, navigation, pairing, connection lifecycle, persistence |
-| `app/src/screens/` | Hosts, pairing, projects, threads, chat with its menus and panels (`chat_actions.rs`), new conversation, files and preview, the option sheets, the picture viewer, search, archived conversations, settings, Git history, the folder picker, the long-press menus, usage (`usage.rs`), the frame of a computer's tabs (`chrome.rs`), the changes tab and the overview |
-| `app/src/workbench.rs` | What the search, management, Git and settings screens ask for, and the saved interface language |
-| `app/src/kit/` | Chat widgets adapted from Moly Kit (Apache-2.0, see [NOTICE](NOTICE)) |
-| `app/src/render.rs` | Timeline grouping, step and work summaries, Markdown reshaped for the Markdown view |
-| `app/src/images.rs` | JPEG and PNG pictures decoded into textures, scaled down for thumbnails |
-| `app/src/secrets.rs` | Credential storage per platform |
-| `app/src/platform.rs` | Image picker, camera permission, Back, preferred language, iOS safe area and lifecycle bridges |
-| `app/src/scan.rs` | Finding the relay invitation or pairing link in camera frames |
-| `app/src/style.rs` | Colors, type sizes, corner radii and shared controls (group cards, the limit ring, the context pie) in the light style of Kettu's phone app |
-| `app/examples/dev_seed.rs` | Pairs a desktop development build with a local core |
-| `notices.py` | Writes THIRD_PARTY_NOTICES.txt for a build target from `cargo metadata` |
-| `fonts.py` | Replaces Makepad's Chinese and emoji fonts in a phone package with subsets |
-| `third_party/makepad-draw` | Makepad's draw crate with one smaller glyph size for every text, built in place of the git copy (see its README) |
-| `third_party/makepad-code-editor` | Makepad's code editor crate, whose grid gives CJK characters and emoji two cells, built in place of the git copy (see its README) |
+| 中继 | [arco-relay-client](https://github.com/PPBOND/arco/tree/6ee872a5d510bbfa28164c77229ca8034b8f4389/crates/arco-relay-client) 处理邀请、Noise 握手和设备认证。控制、认证和 RPC 都使用二进制帧。详见[原生客户端中继设计](https://github.com/PPBOND/arco/blob/6ee872a5d510bbfa28164c77229ca8034b8f4389/docs/design/relay/native_clients.md) |
+| 直连 | 调用 `POST /api/auth/pair` 配对，随后携带会话凭据连接 `/api/ws`，使用 JSON。每次连接都会检查 `app.hello` 返回的客户端类型和协议版本 |
 
-## Behavior worth knowing
+中继邀请可以直接粘贴，也可以从链接的片段中提取。手机不会打开该链接或保存临时邀请。发送配对消息前，先生成新的设备密钥并连同路由写入安全存储。完全无法到达中继时，会移除尚未送达的等待记录。重连时校验已保存的电脑公钥，并用 `app.hello` 和 `app.ping` 的往返时间计算延迟。
 
-- **Relay pairing.** An invitation is accepted raw (`ARCO1.…`) or as the fragment of a browser
-  link; the link is never opened. The phone shows the relay address first, then generates a
-  device key and stores it, with the route, in the secret store before any pairing message
-  leaves. The invitation leaves the form at once and is never stored. While the computer waits
-  for approval both screens show the same code groups. If the answer is lost, the computer stays
-  listed as waiting and the next connection it accepts completes the pairing; if the relay could
-  not be reached at all, nothing reached the computer and the waiting entry is removed again. A
-  computer is identified by its key on its relay, so several computers can share one relay.
-- **Relay connections.** `app.hello` carries no session; its answer must name a remote client of
-  this protocol and `relayActionsV1`, or the connection stops. A thread opens with its approval
-  guards (`incarnation`, `turnId`, one `actionId` per pending request) and refreshes them with
-  `threads.relayActions` after events that change them. An answer names the incarnation and the
-  action ID it was shown with, a stop names the turn, so neither can reach a replaced session or a
-  later turn. A request the host does not list can only be handled on the computer. A refused key
-  stops reconnecting but keeps the key: retry, or remove the computer and pair again.
-- **Direct pairing.** The phone accepts `https://` hosts, and `http://` only for a private or loopback
-  IPv4 address, which is Arco's local network listener. That case needs an explicit "I trust this
-  network". The code goes only to the origin shown on screen. A session proposal is reused while
-  origin, code and name stay the same, so a retry after a lost answer recovers the device without
-  another code. One pairing per origin; removing a host revokes the device on the host first when
-  connected. On a phone the pairing screen can also scan the QR code the desktop shows: the
-  camera only fills in the link, and the user still checks the address and pairs. Each `app.hello` answer, on every reconnect, must name a remote client of this
-  protocol version, or the connection stops before any request. A link that carries no code clears
-  a code an earlier link filled in, and plain HTTP trust covers one address only. A pairing that
-  completes after the user left the form is kept and listed but does not switch hosts.
-- **Credentials.** Each host has its own credential, a session or a relay device key: an Android
-  Keystore AES-GCM key wraps it on Android, the Keychain (`AfterFirstUnlockThisDeviceOnly`, not
-  synchronized) keeps it on iOS, and DPAPI protects it in Windows development builds.
-  `hosts.json` holds no secret; for a relay computer it keeps the computer's public key. A `401`
-  from `/api/auth/session` after a refused `app.hello` deletes a direct session.
-- **Language.** The interface is Simplified Chinese, or English when the phone's preferred
-  language is another one, like the Kotlin and Swift apps. Desktop builds read `ARCO_MOBILE_LANG`
-  (for example `en`). Agent output, file names and the agent's own option labels are shown as the
-  host sends them.
-- **History.** A thread opens on its newest 100 items. Older pages load as the reader scrolls up,
-  with `snapshotSeq` from the open, and the first visible line stays in place. Events apply only
-  in `seq` order; a gap, `app.resync` or `history_changed` reopens the thread. Streaming text is
-  appended to the item in place. A change to an item older than the loaded pages waits for its
-  page, so paging never skips history. More than 2048 queued thread events, for example after the
-  app sat in the background, reload the thread from one snapshot instead of replaying each.
-- **Sending.** Every message gets a new `clientMessageId`. Its receipt (ID, target, content) is
-  saved to storage before the request leaves; if that write fails the message is not sent and the
-  text stays. If the answer is lost, the phone asks again with `recoverOnly: true` once the host is
-  reachable and never resubmits on its own. When the host cannot confirm, only an explicit "Send as
-  a new message" sends the same content again, to the conversation or project, agent and options it
-  was meant for. Typing is saved in batches up to 250 ms apart, with an immediate flush on
-  background, disconnect and submit. The new-conversation draft belongs to its
-  project. A confirmed start opens the new conversation only if the user is still on its form.
-- **A running turn.** Like Kettu's composer, the send button stops the turn while nothing is
-  typed. Once something is typed it steers the turn (`threads.send` with `mode: steer`) for agents
-  that take input mid-turn (`midTurnInput`), or queues it (`mode: queue`) for the others, with a
-  separate Stop beside it; holding the button offers both. The host still decides: a turn that
-  cannot take input, for example while it waits for an approval, queues the message. Only the
-  first submit names a mode; a `recoverOnly` check never does. As in Kettu, the round button's
-  face says which: an arrow, a bolt or the queue mark on blue, a white square on black, three dots
-  while a message is on its way, and grey with nothing to send.
-- **Stop and the queue.** Stop stays available while the user types. Messages waiting for the
-  current turn can be sent into it now (`threads.steerQueued`), taken back one by one
-  (`threads.cancelQueued`) or moved back into the composer for editing (`threads.editQueued`);
-  the host decides who may, and a refused steer keeps the message queued. Stopping with messages
-  queued asks first, since ordinary conversations clear the queue
-  on Stop. A new turn or a changed queue invalidates the previous confirmation. A successful
-  queue operation stays locked until the updated queue arrives. Like Kettu's, the queue strip
-  above the composer shows the first waiting message and the count, and unfolds to every message
-  with its actions.
-- **Conversation operations.** A long press on a line opens what it offers, like Kettu's message
-  menu: copy; fork from here (`threads.fork` at the turn, once the turn ended), which opens the new
-  conversation; edit from here (`threads.rollback`), which asks first and takes the message and every
-  later turn out of the conversation, while `lastSeenUserMessageId` names the newest message seen
-  when asking, so the host refuses if a newer one arrived before the confirmation; and rewind files
-  to the message (`threads.rewindFiles`), which lists what would change first when the agent can
-  check (`dryRun`). Closing the dialog does not stop a rewind under way, and sending waits until it
-  ends. Only what the agent reports (`fork`,
-  `historyEdit`) is offered, and only while no turn runs. A message taken back from the queue or edited
-  from goes into the draft ahead of what the user typed, and sending waits until it is there; when
-  the answer is lost the text stays in the draft and the user is told to check. Tapping the title
-  opens the conversation menu: find (`threads.find`, history not loaded yet included; a match on an
-  older page loads the pages up to it before the list jumps there), side questions
-  (`threads.sideQuestion`, answered beside the conversation without interrupting a turn), forking the
-  whole conversation, the parent conversation and the sub-conversations (`threads.list` with
-  `parentId`, a page at a time). Typing `@` in the composer offers the agent's own entries
-  (`agents.mentions`) and project files (`fs.find`, one search at a time); a file goes along as a
-  `file` block. The "+" menu also lists the agent's slash commands (`commands`); picking one puts
-  `/name` at the start of the draft, in place of a command already typed there, and sends nothing.
-  A failed turn is acknowledged (`threads.acknowledgeFailure`) once the chat screen
-  shows it in the foreground, not while another screen or a picture covers the conversation.
-  Disconnecting settles edits still waiting for an answer as unknown: their text goes back into
-  the draft, and nothing is resent. Like a receipt, the message an edit or a take-back returns is
-  saved to storage before the request leaves (`returning` in the drafts file); if that write fails
-  the request is not sent and the message stays where it is. After a restart that lost the answer,
-  the saved message goes back into its draft once, with a note to check the conversation. A
-  drafts file or picture that exists but cannot be read is never taken for an empty set: nothing
-  on disk is written over or cleaned up, and the host's composers take no input and send or take
-  back nothing until a later save reads it in full. A file that is not JSON is kept aside with its
-  pictures under a name of its own. A send or a start takes the draft as the composer showed it: a
-  draft that changed meanwhile, for example when a message came back into it, is shown first.
-- **Model, effort and other options.** The composer shows the model with its reasoning effort,
-  and the access mode, found by the category the agent reports (`model`, `thought_level`, `mode`),
-  on one row with "+" and the send button; on a narrow row the access mode's label gives way
-  first, down to its shield. The model sheet lists the first four models (the chosen one always
-  among them) with "More models", the effort levels as one row of segments with the agent's
-  default first, other short options (up to four choices, none relaxing safeguards) as segments
-  too, and every other option as a row that opens its values; a last line says what the chosen
-  model is, that a change during a turn may apply from the next one, or that the computer is
-  offline. An option's values list the choices that relax safeguards last, in red. Changing the
-  effort keeps the sheet open. Labels are the agent's own; an ID-like level (`low`) only gains a
-  capital. The agents of a new conversation say when their tightest plan limit is at 90% or
-  used up.
-- **Composer tray.** Under the composer, like Kettu's, the tray shows the computer with its
-  connection and, through a relay, the round trip to it (how long `app.hello` and then each
-  `app.ping` heartbeat took to be answered; no request is added for it), the project, the agent's tightest plan limit (`rateLimits`, as a ring) and how full
-  the context is (`usage`, as a pie); while the computer is not reachable it says so instead. The
-  row folds away while the soft keyboard is up.
-- **Approvals and options.** Only a request still pending in the open thread can be answered, and
-  only with its own option or question IDs. Each button carries the request and option it showed
-  when drawn, and answers wait while the thread reloads. A choice the agent marks as relaxing
-  safeguards needs a confirmation and reads red. The composer keeps the last confirmed value
-  while a change is pending. Host updates take precedence over older replies. Every option, choice and agent stays reachable: past the buttons' room a sheet
-  lists them all.
-- **Conversation layout.** Consecutive reasoning and tool steps fold into one line that says what
-  they did ("Thought · read 3 files · ran 2 commands") or what runs now, and expands into one line
-  per step; each step expands into its output. The phone's Markdown view draws no tables and no
-  images, so agent Markdown is reshaped first: a table becomes a list with one item per row, an
-  image becomes a marker, headings below `##` read as `##`, and task boxes become ✓ and ○. Code and
-  tool output use a monospace font with the Chinese fallback. Long messages are split into
-  separate rows so only visible parts need layout. When earlier history arrives, the list
-  anchors the viewport to the item and part that were visible.
-- **Pictures.** Images carried inline (user messages, tool results, Markdown `data:` links) show
-  as thumbnails and open full screen on tap. A worker decodes JPEG and PNG locally and fetches
-  nothing; an image the host only names by address shows a marker.
-- **Start screen.** The app reconnects to the most recently used computer. A static night sky
-  frames the computer list, pairing controls and up to three recent conversations. A tap on a
-  conversation opens it directly. A tap on the computer opens active and recent conversations
-  across projects, with a link to the complete list.
-- **Navigation.** The bottom bar switches between Chats, Projects, Archive and Usage. The top
-  bar switches computers, opens Settings, searches or starts a conversation in the last active
-  project. The new conversation form can change the folder. Back returns to Chats first and
-  then to the computers. Git details stay in project tools.
-- **Project pages.** The Projects tab shows the projects' title with a
-  chip for their order (recent activity or name), then a project tree built from the newest 100
-  conversations across projects (`threads.list` without a project), kept current by list
-  events; while the computer cannot be reached a line above it says why. A project folds
-  open on at most five conversations, waiting and running ones first, with "New session" and
-  "Open project" (or "All N") under them. A project page groups its conversations as pinned,
-  today, yesterday, earlier this week and by month, under a floating "New session" bar. Days use
-  the phone’s current UTC offset. Weeks start on Monday. Rows say "Waiting", show the running
-  mark, say "Failed", or give a short time.
-- **Files.** Browsing, file previews and single-file Git diffs are read-only and limited by the
-  host to known project roots. An image file, also from the change list, previews as the picture.
-  Attaching a file inserts `@path` and a `file` block; the agent reads it on the host. Detaching
-  removes a mention that attaching added, never one the user typed. The phone uploads no files.
-- **Phone images.** For agents that accept images (`imageInput`), the composer offers the system
-  image picker. The picked image is scaled to at most 1568 px on its long side, encoded as JPEG
-  and sent inline as an `image` block, up to four per message. The draft keeps it until sent.
-- **Search.** The home and a project's page open search (`search.threads`, `interactive`): the
-  host searches titles and messages a quarter second after typing stops, each request supersedes
-  the previous one, and leaving cancels it there. A hit shows the matching words in context. A
-  search opened on a project's page asks for more hits and keeps that project's, until widened.
-- **Managing conversations.** A long press on a conversation (home tree, project page, search,
-  archived list) opens its menu: pin, rename, mark a failure as viewed, archive or restore
-  (`threads.update`), and delete after a confirmation (`threads.setDeleted`, never `purge`).
-  Nothing changes on the phone before the host confirms; a second change to the same
-  conversation waits for the first answer. Archived conversations, of all projects or one, list
-  newest first from `threads.list` with `includeArchived`, reading a few pages on their own
-  until a screenful is found. Rows say "Failed" only for a failure nobody has viewed yet
-  (`unseenFailureId`), like the desktop's sidebar; a folded project counts them.
-- **Managing projects.** A long press on a project of the home, or the menu of its page, renames,
-  pins, hides or shows it again (`projects.update`), archives its idle conversations
-  (`projects.archiveThreads`, after a confirmation) and opens its files, Git history and archived
-  conversations. Hidden projects are listed in Settings to show them again.
-- **New conversation page.** Laid out like Kettu's start page: a line of the day, the newest
-  conversations to continue (a tap opens one), the project card with its folder and, in a
-  repository, its branch and number of uncommitted files (`workspace.gitStatus`, asked for when
-  the form opens), and the agents as tiles with their plan, the chosen one outlined in blue. The
-  tiles keep the list's order, so a tap never moves one: the first four installed agents, the
-  last of them giving way to a chosen agent from further down; one agent alone spans the row,
-  and past four "All" opens the full list. Names, paths and branches are shortened to the
-  phone's width. Workflows and artifacts are Kettu's own and stay out. The composer below
-  starts the conversation.
-- **Folders for a new conversation.** The new-conversation form opens a folder picker
-  (`fs.list`) at its project: subfolders, the repository's worktrees (`workspace.worktrees`) and
-  the other projects. A paired phone stays inside known projects; the draft belongs to the folder.
-  A worktree opens like a folder, so the host checks it before it can be chosen; one outside the
-  computer's projects, such as a worktree beside the repository, must be added as a project on the
-  computer first.
-- **Git history.** From a project's menu or its files: commits of HEAD or of every branch and
-  tag in pages (`workspace.gitLog`, starting over when the snapshot moves), local branches
-  (`workspace.gitBranches`), a commit with its message and files (`workspace.gitCommit`) and one
-  file's changes in it (`workspace.gitCommitDiff`). A text file's preview shows which commit
-  last changed each of its first 2000 lines (`workspace.gitBlame`). Long lines are cut into
-  parts, as in messages.
-- **Settings.** Grouped like Kettu's settings: the computer with its connection, its round trip
-  (as Kettu's tag, green below 80 ms) and Arco version, and adding another; what the computer keeps for this phone (its usage, archived
-  conversations, hidden projects to show again); this phone's pairing and revoking it; the interface language;
-  how the phone reaches the computer (relay or direct, with the address); and the versions in
-  use. The interface language (system, Chinese or English) applies at once and is kept in
-  `prefs.json` in the data directory. The phone's own pairing comes from `remote.status`; a
-  paired device sees and revokes only itself. The computer's own settings stay on the computer:
-  `settings.update` and `remote.set` are refused to a paired device.
-- **Usage.** Laid out like Kettu's usage page: a greeting with the fullest window, then a card
-  per installed agent with its plan, its sign-in and each rate limit window (the share used as a
-  bar, amber from 70 % and red from 90 %, when it resets in relative and local time, and the
-  agent's note), when the readings were taken and where they came from: the agent itself, a
-  gateway that shows only the local account, or the core's external feed. The data is
-  `agents.list`, kept current by the host's agent events; Refresh at the top right asks for
-  `agents.refresh`, the desktop's "Detect again". Offline, the page says so and keeps what was
-  read before. The conversation menu's "Usage" shows the open conversation's context, its
-  tokens in total and in the last turn, its output speed, and its agent's limits, the live copy
-  in the conversation while the agent's own reading is in use. The page is
-  `WorkAction::OpenUsage`; the conversation's is `WorkAction::OpenThreadUsage`.
+直连配对码只发往界面显示的地址。地址、配对码和设备名均未变化时，重试会复用同一份会话提议。扫描不含配对码的新链接会清空旧码。每个来源地址保留一份配对。离开配对页面后才完成的配对会保存，但不会切换当前电脑。直连握手被拒且 `/api/auth/session` 返回 `401` 时，手机会删除失效凭据。
 
-## Pinned upstream
+每台电脑的凭据分别保存。Android 用 Keystore 中的 AES-GCM 密钥加密，iOS 使用不跨设备同步的钥匙串条目（`AfterFirstUnlockThisDeviceOnly`），Windows 开发版使用 DPAPI。`hosts.json` 只保存电脑信息和中继电脑的公钥。已连接时移除电脑会先请求撤销配对。
 
-| Component | Version |
+### 历史、发送与恢复
+
+- **历史一致性**　向前分页沿用打开会话时的 `snapshotSeq`。事件按 `seq` 顺序应用，流式文本在原消息上追加。未加载的旧消息发生变更时，等对应页面到达后处理。遇到序号缺口、`app.resync`、`history_changed` 或积压超过 2,048 条会话事件时，重新读取快照。
+- **草稿**　输入最多每 250 毫秒合并写入一次。应用进入后台、断开连接或提交时立即保存。新会话启动成功后，只有用户仍在创建页面时才会自动打开。若撤回等操作改变了草稿，客户端会先展示更新后的内容。
+- **发送回执**　每次发送生成独立的 `clientMessageId`，先保存编号、目标和内容。写入失败时保留文本并取消发送。回复丢失后用 `recoverOnly: true` 查询原请求，不自动重发。手动重新发送仍沿用原会话或项目、智能体和选项。
+- **回合与队列**　`threads.send` 根据 `midTurnInput` 选择 `steer` 或 `queue`，仅首次提交携带模式。`threads.steerQueued`、`threads.cancelQueued` 和 `threads.editQueued` 分别对应立即送入、撤回和取回编辑。操作成功后等待最新队列到达，防止重复操作。
+- **编辑恢复**　编辑历史和取回排队消息前，先将待取回内容写入草稿文件的 `returning` 字段，保存失败时取消操作。回复丢失或应用重启后，文字只恢复一次，放在原草稿之前，并提示核对会话。草稿或附图无法读取时不覆盖或清理原文件。无效 JSON 会和相关图片一同另存。
+- **审批与停止**　中继握手不携带直连会话凭据。电脑通过 `threads.relayActions` 更新审批和停止操作的标识。回答绑定 `incarnation` 和 `actionId`，停止绑定 `turnId`，以免误操作新回合。只能回答当前会话中仍待处理的问题，重载时暂停提交。电脑没有列出的请求需在电脑处理。
+
+### 会话操作与接口
+
+| 操作 | 接口与约束 |
 | --- | --- |
-| Makepad | `wyeworks/makepad` at `1aa19396cc42763865deecbe8b5de2b5ddabc67a`, the revision Moly v0.2.4 ships on Android and iOS; its `draw` and `code_editor` crates from `third_party` |
-| Moly Kit (adapted source) | `moly-ai/moly-ai` v0.2.4, commit `33b09e82` |
-| cargo-makepad | the same Makepad revision |
+| 创建分支、编辑历史、回退文件 | `threads.fork`、`threads.rollback`、`threads.rewindFiles`。编辑携带 `lastSeenUserMessageId`，若确认期间出现新消息则拒绝。文件回退支持 `dryRun` 时先预览，完成前暂停发送 |
+| 查找、单独提问、子会话 | `threads.find`、`threads.sideQuestion`、带 `parentId` 的 `threads.list`。跳转到旧消息前会加载所需历史页 |
+| 引用与命令 | `agents.mentions`、`fs.find` 和智能体的 `commands`。文件引用随 `file` 块发送，相册图片以 `image` 块发送 |
+| 失败已读 | 仅当前台聊天页实际显示失败时调用 `threads.acknowledgeFailure`，被其他页面或图片遮挡时不确认 |
+| 模型和权限 | 按 `model`、`thought_level`、`mode` 分类。电脑推送的新值优先于较早请求的回复 |
+| 项目和会话管理 | `projects.update`、`projects.archiveThreads`、`threads.update`、`search.threads`。归档列表使用带 `includeArchived` 的 `threads.list` |
+| 文件、工作树、工作流 | `fs.list`、`workspace.worktrees`、`workflows.list`。电脑检查项目范围，工作流支持分页和查看步骤 |
+| Git | `workspace.gitStatus`、`workspace.gitLog`、`workspace.gitBranches`、`workspace.gitCommit`、`workspace.gitCommitDiff`、`workspace.gitBlame`。其中 `gitCommit` 只读取提交 |
+| 设备与用量 | `remote.status`、`agents.list`、`agents.refresh`。配对设备不能调用 `settings.update`、`remote.set` 或 `conversations.usage` |
 
-Moly Kit is not a Cargo dependency. Its chat, message list, prompt input and Markdown widgets
-were copied into `app/src/kit` and adapted, which leaves out AITK, MCP, realtime and model clients.
+## 源码导航
 
-## Test
+| 目录或文件 | 职责 |
+| --- | --- |
+| [core/src](core/src) | 两个平台共用的协议客户端和状态机 |
+| `pairing.rs`、`relay.rs`、`hosts.rs` | 直连与中继配对、设备密钥、已配对电脑和凭据存储接口 |
+| `net.rs`、`rpc.rs` | TLS、WebSocket、心跳、重连退避、帧编解码和类型化响应 |
+| `session.rs`、`timeline.rs`、`drafts.rs` | 会话状态、事件顺序、流式更新、分页、草稿和回执 |
+| `thread_ops.rs`、`options.rs`、`media.rs` | 会话操作、模型选项、图片提取和项目路径检查 |
+| `workbench.rs`、`session_work.rs`、`i18n.rs` | 搜索、项目、工作流、设备信息和中英文翻译 |
+| [app/src](app/src) | `app.rs` 管理导航、配对和生命周期，`workbench.rs` 处理页面请求，`style.rs` 定义颜色、字号和共享控件 |
+| [app/src/screens](app/src/screens) | 电脑、配对、会话、项目、归档、用量、文件、Git 和设置等页面 |
+| [app/src/kit](app/src/kit) | 聊天组件和输入框。`messages.rs` 处理消息列表和可见行，`motion.rs` 处理松手后的惯性滚动 |
+| `app/src/render.rs`、`app/src/images.rs` | 消息分组、工具摘要、Markdown 转换、图片解码和缩略图 |
+| `app/src/platform.rs`、`app/src/secrets.rs`、`app/src/scan.rs` | 相册、扫码、返回键、安全区域、生命周期和凭据存储 |
+| [android](android) 和 [ios](ios) | Android 清单、打包补丁，以及 iOS 配置、图标和打包文件 |
+| [fonts.py](fonts.py)、[notices.py](notices.py) | 裁剪手机字体，根据 Cargo 元数据生成第三方许可清单 |
 
-Run from the repository root with PowerShell 7 on Windows or a POSIX shell elsewhere. The first
-build fetches the Arco crates named in `Cargo.toml` from GitHub.
+### 上游版本和许可
 
-```text
+| 组件 | 固定版本 |
+| --- | --- |
+| Arco 协议与中继客户端 | [`6ee872a`](https://github.com/PPBOND/arco/commit/6ee872a5d510bbfa28164c77229ca8034b8f4389)，由 [Cargo.toml](Cargo.toml) 统一指定 |
+| Makepad 和 cargo-makepad | [`1aa1939`](https://github.com/wyeworks/makepad/commit/1aa19396cc42763865deecbe8b5de2b5ddabc67a)，与 Moly v0.2.4 的移动版本一致 |
+| Moly Kit | [`moly-ai/moly-ai`](https://github.com/moly-ai/moly-ai) v0.2.4，提交 `33b09e82` |
+
+聊天、消息列表、输入框和 Markdown 组件改编自 Moly Kit，直接维护在 `app/src/kit`，不引入其模型客户端、AITK、MCP 和实时通信模块。工作区使用本地的 [makepad-draw](third_party/makepad-draw) 和 [makepad-code-editor](third_party/makepad-code-editor)，分别调整字形栅格化和中日韩文字、表情的双格宽度。
+
+Arco 自有代码采用 [MIT 许可证](LICENSE)，改编自 Moly Kit 的组件沿用 Apache-2.0。第三方声明见 [NOTICE](NOTICE) 和 [LICENSES](LICENSES)。
+
+## 开发与验证
+
+需要 Rust 1.100 或更高版本。以下命令默认从本仓库根目录运行。Windows 推荐 PowerShell 7。首次构建会从 GitHub 拉取固定版本的依赖。
+
+### 运行测试
+
+```sh
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+只检查一个模块时可以指定包名。最后一条命令只运行消息列表的惯性滚动测试。
+
+```sh
 cargo test --locked -p arco-mobile-core
 cargo test --locked -p arco-mobile
+cargo test --locked -p arco-mobile --lib kit::motion::tests
 ```
 
-The real-core tests drive the production pairing, transport and session against the `websocket`
-test binary of `arco-core`, which serves the real HTTP and WebSocket endpoints with a fake agent.
-No agent CLI runs and no quota is used.
+### 连接真实 Core 做集成测试
 
-```text
-# in an Arco checkout at the revision in Cargo.toml
-# (prepare the CPUI SDK first: node apps/windows-cpui/prepare-sdk.mjs)
+[集成测试](core/tests/real_core.rs) 使用真实的 HTTP 和 WebSocket 服务，智能体由测试程序模拟，不调用智能体命令行，也不消耗模型额度。常规测试默认跳过这一组。
+
+先在与 `Cargo.toml` 所指定提交一致的 **Arco 仓库**中准备 CPUI SDK，并编译 `websocket` 测试程序。记下输出的可执行文件路径。
+
+```sh
+node apps/windows-cpui/prepare-sdk.mjs
 cargo test --locked -p arco-core --test websocket --no-run
-# here, with the printed path of the websocket test binary
-ARCO_CORE_FIXTURE=<path> cargo test --locked -p arco-mobile-core --test real_core -- --ignored --test-threads=1
 ```
 
-They cover pairing over LAN HTTP and over HTTPS through a TLS proxy with a test CA (the Mozilla
-roots must refuse it), history paging to the first item with a constant `snapshotSeq`, workspace
-listing, Git status, a diff and a refused path, a new conversation with streaming and approval,
-a model change, active conversations, queue cancellation, promoting a queued message, steering
-and stopping a desktop turn, receipt recovery without resending, the refusal of a desktop-only method
-for a paired device, and revocation. A second test searches, renames, pins, archives, restores and
-deletes a conversation, renames, pins, hides and shows a project and archives its idle conversations,
-browses folders and worktrees (and is refused above a project's root, and in a worktree beside the
-repository until the computer adds it as a project), reads the Git history, a
-commit, its diff and blame, shows this phone's pairing, reads a conversation's last turn tokens
-and detects the agents again with their rate limits, and checks that adding and removing
-projects, creating worktrees and the conversation ledger (`conversations.usage`) are refused to a
-paired device. A third test covers the
-conversation operations: a side question, find, `@` suggestions, taking a queued message back into
-the composer, sub-conversations, acknowledging a failure, the host refusing a history edit while
-the agent's background work runs, and the phone refusing what the agent does not offer.
+回到 **arco-app 仓库**。将下面的示例路径换成刚才的可执行文件路径。
 
-## Run on the desktop
+**PowerShell 7**
 
-The desktop binary is for development only. It keeps its data in `ARCO_MOBILE_HOME` (or
-`%APPDATA%\ArcoMobileDev`) and uses DPAPI for credentials on Windows.
-
-```text
-cargo run -p arco-mobile
-# pair with a local core started as: <websocket test binary> --workspace-review-fixture <empty dir>
-cargo run -p arco-mobile --example dev_seed -- http://127.0.0.1:<port>/#token=<token> <data dir>
-ARCO_MOBILE_HOME=<data dir> cargo run -p arco-mobile
+```powershell
+$env:ARCO_CORE_FIXTURE = "D:\path\to\websocket.exe"
+cargo test --locked -p arco-mobile-core --test real_core -- --ignored --test-threads=1
 ```
 
-## Build for Android
+**Linux / macOS**
 
-See the [Android build guide](android/README.md) for the isolated build, the minimal-permission
-manifest, license notices, test signing, the API 30 import check and emulator checks.
+```sh
+ARCO_CORE_FIXTURE=/path/to/websocket cargo test --locked -p arco-mobile-core --test real_core -- --ignored --test-threads=1
+```
 
-## Build for iOS
+测试覆盖局域网 HTTP 配对、HTTPS 证书校验、历史分页、流式回复、审批、模型切换、队列、打断和停止、回执恢复、搜索、项目管理、Git 历史、文件访问范围、项目图片往返、配对撤销和桌面专用接口的权限限制。
 
-See the [iOS build and verification guide](ios/README.md) for the simulator-first build of the same
-Rust executable, application bundle resources, license notices and outstanding runtime checks.
+### 桌面调试
 
-## Platform ownership
+```sh
+cargo run --locked -p arco-mobile
+```
 
-| Area | Files | Change by |
-| --- | --- | --- |
-| Shared protocol and state | `core/**` | Both platforms; keep `cargo test -p arco-mobile-core` green |
-| Shared screens and widgets | `app/src/app.rs`, `state.rs`, `render.rs`, `style.rs`, `screens/**`, `kit/**` | Both platforms; agree on changes |
-| Android bridge | `app/src/secrets.rs` (`mod android`), `app/src/platform.rs` (`mod android`), files under `android/` (manifest, packaging patch) | Android |
-| iOS bridge | `app/src/secrets.rs` (`mod apple`), `app/src/platform.rs` (`mod ios`), files under `ios/` (Info.plist entries, icons, packaging) | iOS |
+桌面程序仅用于开发。可通过 `ARCO_MOBILE_HOME` 指定独立数据目录，Windows 默认使用 `%APPDATA%\ArcoMobileDev`。可设置 `ARCO_MOBILE_LANG=en` 检查英文界面。
 
-## Not in this version
+要直接连接本地测试 Core，先用 `websocket` 测试程序启动临时服务，再在另一个终端运行 [dev_seed](app/examples/dev_seed.rs)。请使用独立的空目录，不要指向日常使用的 Arco 数据目录，也不要分享临时令牌。
 
-- Taking a new photo for a message; the picker offers the photos already on the phone.
-- A dark theme; the interface follows Kettu's light style.
-- Rare characters on phones. To keep the package small, phones carry the common Chinese
-  characters (GB2312 and Big5 level 1), kana, punctuation and symbols, and about 330 common
-  emoji (`fonts.py`). Other characters and emoji have no glyph there. Desktop uses the same Chinese subsets
-  and the full emoji font.
-- Revoking this phone from the phone while a relay pairing still waits for the computer; remove it
-  on the computer instead.
-- Side chats (`threads.sideChat` serves only the desktop's own connection; side questions
-  work). Back from a fork or a sub-conversation returns to the list, not to the conversation it
-  came from.
-- Spend over time and a conversation's budgets: the host answers `conversations.usage`, its
-  ledger of metered and estimated spend, only on the desktop, and the protocol carries no usage
-  history. Kettu's "used / left" switch would need a new saved preference.
-- Adding or removing projects, creating worktrees and committing: the host refuses
-  `projects.add`, `projects.remove` and `workspace.createWorktree` to a paired device, and the
-  protocol has no method that commits (`workspace.gitCommit` reads one commit).
-- A text size setting: Makepad 1aa19396 scales text per widget only (`DrawText::font_scale`), and
-  a window's `dpi_override` scales the whole interface, read on Android only when the surface
-  changes and not at all on iOS.
-- Pictures the host only names by path or address in a message, and GIF or WebP pictures, which
-  show as markers.
-- Long press is the phone's way to choose between steering and queueing; desktop builds only
-  show the default.
+```sh
+# 终端一
+/path/to/websocket --workspace-review-fixture /path/to/empty-core-dir
+
+# 终端二，使用测试服务输出的地址和临时令牌
+cargo run --locked -p arco-mobile --example dev_seed -- 'http://127.0.0.1:<port>/#token=<token>' /path/to/mobile-dev
+ARCO_MOBILE_HOME=/path/to/mobile-dev cargo run --locked -p arco-mobile
+```
+
+### 手机打包
+
+- [Android 构建和验证](android/README.md) 涵盖隔离构建、权限、资源、许可清单、测试签名、API 30 依赖和模拟器检查。
+- [iOS 构建和验证](ios/README.md) 涵盖 Xcode、模拟器、应用资源、许可清单和待验证的运行场景。
+
+两个平台共用 `core` 和界面组件。平台差异集中在 `platform.rs`、`secrets.rs` 及各自的打包目录。桌面测试只能验证共享逻辑，键盘、手势、相机和安全存储还需在对应平台验证。

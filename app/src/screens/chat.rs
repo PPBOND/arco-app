@@ -40,6 +40,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;

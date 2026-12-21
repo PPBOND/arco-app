@@ -12,6 +12,7 @@ use pulldown_cmark::{CodeBlockKind, Event as Md, HeadingLevel, Options, Parser, 
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::widgets::*;
     use link::moly_kit_theme::*;
     use crate::style::*;
@@ -19,8 +20,8 @@ live_design! {
     use makepad_code_editor::code_view::CodeView;
 
     MD_LINE_SPACING = 1.43
-    MD_FONT_COLOR = #x30353D
-    MD_CODE_INK = #31546C
+    MD_FONT_COLOR = (ARCO_PROSE)
+    MD_CODE_INK = (ARCO_INLINE)
     pub MessageCodeFont = <ARCO_FONT_CODE> { font_size: 9.0 }
 
     pub MessageMarkdown = {{ParsedMarkdown}} <Markdown> {
@@ -45,13 +46,13 @@ live_design! {
                 align: { y: 0.5 }
                 padding: {left: 11, right: 3, top: 2, bottom: 1}
                 draw_bg: {
-                    color: #EDF1F6
+                    color: (ARCO_SURFACE_MUTED)
                     border_radius: 0.0
                 }
                 language = <Label> {
                     width: Fill
                     padding: 0
-                    draw_text: { color: #667383, text_style: <ConversationBody> { font_size: 8.25 } }
+                    draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 8.25 } }
                 }
                 copy_code_button = <ButtonFlat> {
                     text: ""
@@ -64,10 +65,10 @@ live_design! {
                         margin: { left: 10 }
                     }
                     draw_icon: {
-                        color: #x6E6E6E
-                        color_hover: #x1F1F1F
-                        color_down: #x1F1F1F
-                        color_focus: #x6E6E6E
+                        color: (ARCO_MUTED)
+                        color_hover: (ARCO_TEXT)
+                        color_down: (ARCO_TEXT)
+                        color_focus: (ARCO_MUTED)
                         svg_file: dep("crate://self/resources/kit/copy.svg"),
                     }
                 }
@@ -78,31 +79,31 @@ live_design! {
                     pad_left_top: vec2(10.0, 9.0)
                     width: Fill,
                     height: Fit,
-                    draw_bg: { color: #F5F7FA },
+                    draw_bg: { color: (ARCO_CODE_BG) },
                     draw_text: {
                         text_style: <MessageCodeFont> {}
                     }
 
                     // A light palette close to GitHub's, readable on the light block.
                     token_colors: {
-                        whitespace: #x6E6E6E,
-                        delimiter: #x5C5C5C,
-                        delimiter_highlight: #x1F1F1F,
-                        error_decoration: #DC3F3A,
-                        warning_decoration: #x936600,
+                        whitespace: (ARCO_MUTED),
+                        delimiter: (ARCO_TEXT2),
+                        delimiter_highlight: (ARCO_TEXT),
+                        error_decoration: (ARCO_DANGER),
+                        warning_decoration: (ARCO_WARNING),
 
-                        unknown: #x24292F,
-                        branch_keyword: #CF222E,
-                        constant: #0550AE,
-                        identifier: #x24292F,
-                        loop_keyword: #CF222E,
-                        number: #0550AE,
-                        other_keyword: #CF222E,
-                        punctuator: #x5C5C5C,
-                        string: #x0A3069,
-                        function: #x8250DF,
-                        typename: #x953800,
-                        comment: #x6E7781,
+                        unknown: (ARCO_TEXT),
+                        branch_keyword: (ARCO_KEYWORD),
+                        constant: (ARCO_NUMBER),
+                        identifier: (ARCO_TEXT),
+                        loop_keyword: (ARCO_KEYWORD),
+                        number: (ARCO_NUMBER),
+                        other_keyword: (ARCO_KEYWORD),
+                        punctuator: (ARCO_TEXT2),
+                        string: (ARCO_STRING),
+                        function: (ARCO_FUNCTION),
+                        typename: (ARCO_TYPE),
+                        comment: (ARCO_COMMENT),
                     }
                 }
             }
@@ -118,9 +119,9 @@ live_design! {
         link = {
             padding: { top: 1, bottom: 0 },
             draw_text: {
-                color: #x0A59CC,
-                color_pressed: #x0A4FB8,
-                color_hover: #x0A4FB8,
+                color: (ARCO_PRIMARY_INK),
+                color_pressed: (ARCO_PRIMARY_INK),
+                color_hover: (ARCO_PRIMARY_INK),
             }
         }
 
@@ -153,24 +154,24 @@ live_design! {
         }
         draw_block: {
             line_color: (MD_FONT_COLOR)
-            sep_color: (#E6E6E6)
-            quote_bg_color: (#F4F7FA)
-            quote_fg_color: (#C2CEDB)
-            code_color: (#EDF3F8)
+            sep_color: (ARCO_BORDER)
+            quote_bg_color: (ARCO_SURFACE_MUTED)
+            quote_fg_color: (ARCO_BORDER)
+            code_color: (ARCO_INLINE_BG)
         }
     }
 
     // Reasoning and other secondary text.
     pub MutedMarkdown = <MessageMarkdown> {
         font_size: 10.0,
-        font_color: #x6E6E6E,
-        inline_code_color: #71533C
+        font_color: (ARCO_MUTED),
+        inline_code_color: (ARCO_INLINE)
         paragraph_spacing: 8,
-        draw_normal: { color: #x6E6E6E }
-        draw_italic: { color: #x6E6E6E }
-        draw_bold: { color: #x5C5C5C }
-        draw_bold_italic: { color: #x5C5C5C }
-        draw_fixed: { color: #8A5A3C }
+        draw_normal: { color: (ARCO_MUTED) }
+        draw_italic: { color: (ARCO_MUTED) }
+        draw_bold: { color: (ARCO_TEXT2) }
+        draw_bold_italic: { color: (ARCO_TEXT2) }
+        draw_fixed: { color: (ARCO_INLINE) }
     }
 }
 
@@ -345,11 +346,11 @@ impl Widget for ParsedMarkdown {
                         if let Some(tail) = body.strip_prefix("✓ ") {
                             label = "✓ ";
                             remaining = Some(tail);
-                            flow.font_colors.push(vec4(0.08, 0.52, 0.37, 1.0));
+                            flow.font_colors.push(crate::style::rgb(0x2E7550));
                         } else if let Some(tail) = body.strip_prefix("× ") {
                             label = "× ";
                             remaining = Some(tail);
-                            flow.font_colors.push(vec4(0.78, 0.24, 0.22, 1.0));
+                            flow.font_colors.push(crate::style::rgb(0xDC3F3A));
                         }
                     }
                     let size = flow.font_sizes.last().copied().unwrap_or(flow.font_size);
@@ -370,7 +371,7 @@ impl Widget for ParsedMarkdown {
                     };
                     let gutter = advance.max(20.0);
                     if remaining.is_none() {
-                        flow.font_colors.push(vec4(0.41, 0.46, 0.53, 1.0));
+                        flow.font_colors.push(crate::style::rgb(0x697380));
                     }
                     flow.begin_list_item(cx, label.trim_end(), f64::from(gutter / size.max(1.0)));
                     cx.turtle_mut().move_right_down(dvec2(f64::from(gutter - advance), 0.0));

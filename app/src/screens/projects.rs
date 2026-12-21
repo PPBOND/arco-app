@@ -24,6 +24,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -83,17 +84,17 @@ live_design! {
         width: Fill, height: 64, flow: Down
         margin: {left: 16, right: 16, bottom: 6}
         cursor: Hand
-        draw_bg: {color: #FFFFFF, border_radius: 8.0, border_size: 0.6, border_color: #E6EBF2}
+        draw_bg: {color: (ARCO_SURFACE), border_radius: 8.0, border_size: 0.6, border_color: (ARCO_BORDER)}
         <View> {
             width: Fill, height: 64, spacing: 11
             padding: {left: 14,right: 14}
             align: {y: 0.5}
             badge = <RoundedView> {
                 width: 36,height: 36,flow: Overlay,align: {x:0.5,y:0.5}
-                draw_bg: {color: #E6F2FF,border_radius: 6.}
+                draw_bg: {color: (ARCO_PRIMARY_SOFT),border_radius: 6.}
                 idle_box = <View> {width:36,height:36,align:{x:0.5,y:0.5} idle_icon = <Icon> {icon_walk:{width:19,height:Fit} draw_icon:{svg_file:dep("crate://self/resources/icons/nav-chats.svg"),color:(ARCO_PRIMARY)}} }
-                running_box = <View> {width:36,height:36,align:{x:0.5,y:0.5} running_icon = <Icon> {icon_walk:{width:21,height:Fit} draw_icon:{svg_file:dep("crate://self/resources/icons/nav-pulse.svg"),color:#15965B}} }
-                attention_box = <View> {width:36,height:36,align:{x:0.5,y:0.5} attention_icon = <Icon> {icon_walk:{width:20,height:Fit} draw_icon:{svg_file:dep("crate://self/resources/icons/nav-attention.svg"),color:#D87600}} }
+                running_box = <View> {width:36,height:36,align:{x:0.5,y:0.5} running_icon = <Icon> {icon_walk:{width:21,height:Fit} draw_icon:{svg_file:dep("crate://self/resources/icons/nav-pulse.svg"),color:(ARCO_SUCCESS)}} }
+                attention_box = <View> {width:36,height:36,align:{x:0.5,y:0.5} attention_icon = <Icon> {icon_walk:{width:20,height:Fit} draw_icon:{svg_file:dep("crate://self/resources/icons/nav-attention.svg"),color:(ARCO_WARNING)}} }
             }
             <View> {
                 width: Fill, height: Fit
@@ -112,13 +113,13 @@ live_design! {
         width: Fill, height: 48
         margin: {left:16,right:16,top:2,bottom:2}
         padding: {left: 14, right: 12}
-        draw_bg: {color: #FFFFFF, border_radius: 8.0, border_size: 0.6, border_color: #E6EBF2}
+        draw_bg: {color: (ARCO_SURFACE), border_radius: 8.0, border_size: 0.6, border_color: (ARCO_BORDER)}
         spacing: 10
         align: {y: 0.5}
         cursor: Hand
         <RoundedView> {
             width: 30, height: 30
-            draw_bg: {color: #E3F1FF, border_radius: 5.0}
+            draw_bg: {color: (ARCO_PRIMARY_SOFT), border_radius: 5.0}
             align: {x: 0.5, y: 0.5}
             <Icon> {
                 icon_walk: { width: 18, height: Fit }
@@ -242,10 +243,10 @@ live_design! {
             Note = <RoundedView> {
                 width: Fill, height: Fit,flow:Down,spacing:10
                 padding: 22,margin:{left:16,right:16,top:4}
-                draw_bg:{color:#FFFFFF,border_radius:9.0}
+                draw_bg:{color:(ARCO_SURFACE),border_radius:9.0}
                 box = <RoundedView> {
                     width: 44,height:44,align:{x:0.5,y:0.5}
-                    draw_bg:{color:#E6F2FF,border_radius:6.5}
+                    draw_bg:{color:(ARCO_PRIMARY_SOFT),border_radius:6.5}
                     <Icon> { icon_walk:{width:24,height:Fit} draw_icon:{svg_file:dep("crate://self/resources/icons/folder.svg"),color:(ARCO_PRIMARY)} }
                 }
                 title = <TitleText> {width:Fill}

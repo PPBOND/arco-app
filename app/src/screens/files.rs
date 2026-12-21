@@ -17,6 +17,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -85,7 +86,7 @@ live_design! {
         width: Fill, height: Fit
         padding: {left: 10, right: 10, top: 1, bottom: 1}
         show_bg: true
-        draw_bg: { color: #FFFFFF }
+        draw_bg: { color: (ARCO_SURFACE) }
         // Which commit last changed the line, on the first line of each run.
         who_box = <View> {
             visible: false
@@ -100,12 +101,12 @@ live_design! {
         number = <Label> {
             width: 40
             padding: 0
-            draw_text: { text_style: <THEME_FONT_CODE> { font_size: 8.5 }, color: #98A2B3 }
+            draw_text: { text_style: <THEME_FONT_CODE> { font_size: 8.5 }, color: (ARCO_MUTED) }
         }
         text = <Label> {
             width: Fill
             padding: 0
-            draw_text: { text_style: <ARCO_FONT_CODE> { font_size: 9.0 }, color: #101828 }
+            draw_text: { text_style: <ARCO_FONT_CODE> { font_size: 9.0 }, color: (ARCO_TEXT) }
         }
     }
 
@@ -456,14 +457,14 @@ impl Widget for PreviewScreen {
                 let row = list.item(cx, index, live_id!(Line));
                 let (number, color) = if self.lines.diff {
                     let color = match text.as_bytes().first() {
-                        Some(b'+') if !text.starts_with("+++") => vec4(0.86, 0.98, 0.90, 1.0),
-                        Some(b'-') if !text.starts_with("---") => vec4(1.0, 0.91, 0.91, 1.0),
-                        Some(b'@') => vec4(0.93, 0.95, 1.0, 1.0),
-                        _ => vec4(1.0, 1.0, 1.0, 1.0),
+                        Some(b'+') if !text.starts_with("+++") => crate::style::rgb(0xDCFAE6),
+                        Some(b'-') if !text.starts_with("---") => crate::style::rgb(0xFFE8E8),
+                        Some(b'@') => crate::style::rgb(0xEDF2FF),
+                        _ => crate::style::rgb(0xFFFFFF),
                     };
                     (String::new(), color)
                 } else {
-                    ((index + 1).to_string(), vec4(1.0, 1.0, 1.0, 1.0))
+                    ((index + 1).to_string(), crate::style::rgb(0xFFFFFF))
                 };
                 row.apply_over(cx, live! { draw_bg: { color: (color) } });
                 row.label(ids!(number)).set_text(cx, &number);

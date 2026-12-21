@@ -22,6 +22,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -72,11 +73,15 @@ live_design! {
         show_bg: true
         draw_bg: {
             instance chosen: 0.0
+            uniform theme_primary: (ARCO_PRIMARY)
+            uniform theme_border: (ARCO_BORDER)
+            uniform theme_primary_soft: (ARCO_PRIMARY_SOFT)
+            uniform theme_surface: (ARCO_SURFACE)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 7.0);
-                sdf.fill_keep(mix(#FFFFFF, #F3F7FE, self.chosen));
-                sdf.stroke(mix(#E6E6E6, #x2F7BEA, self.chosen), mix(1.0, 1.6, self.chosen));
+                sdf.fill_keep(mix(self.theme_surface, self.theme_primary_soft, self.chosen));
+                sdf.stroke(mix(self.theme_border, self.theme_primary, self.chosen), mix(1.0, 1.6, self.chosen));
                 return sdf.result;
             }
         }

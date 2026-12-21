@@ -78,7 +78,8 @@ activity gains `arcoPickImage`: the system picker (`ACTION_GET_CONTENT`, no stor
 returns one image, which is decoded at most 1568 px long, turned upright by its EXIF orientation
 and handed to Rust as JPEG through `MakepadNative.arcoImagePicked`. The manifest uses a light
 theme that keeps the status bar, and the activity paints the status and navigation bars in the
-page color with dark icons, so no black band covers the camera cutout. The drawing surface asks
+active page color with matching icon contrast. Changes to Android night mode reach Rust through
+`arcoThemeChanged` without restarting the activity. The drawing surface asks
 for the fastest refresh rate the display offers at its resolution (`Surface.setFrameRate`), as
 ordinary views get it; without the request a 90 or 120 Hz phone can hold the app at 60 Hz. The
 build writes

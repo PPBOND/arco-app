@@ -62,6 +62,7 @@ pub enum WorkAction {
     MoreArchived,
     OpenSettings,
     SetLanguage(Language),
+    SetAppearance(Appearance),
     /// A project's Git history, by checkout.
     OpenGit(String),
     GitTab(GitTab),
@@ -142,6 +143,7 @@ pub struct WorkUi {
     pub prompt: Option<Prompt>,
     /// The language the interface speaks.
     pub language: Language,
+    pub appearance: Appearance,
     /// The language this run last saved to `prefs.json`; `None` before the first save. After a
     /// failed save it differs from `language`, so choosing that language again saves it again.
     pub saved_language: Option<Language>,
@@ -354,6 +356,17 @@ pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path
                 session.load_device();
             }
             state.show(Screen::Settings);
+        }
+        WorkAction::SetAppearance(mode) => {
+            state.work.appearance = mode;
+            if let Some(dir) = data_dir
+                && let Err(error) = save_preference(dir, "appearance", mode.key())
+            {
+                state.toast(trf!(
+                    "外观已切换，但没能保存：{error}",
+                    "Appearance changed but could not be saved: {error}"
+                ), true);
+            }
         }
         WorkAction::SetLanguage(language) => set_language(state, language, data_dir),
         WorkAction::OpenGit(cwd) => {
@@ -641,15 +654,55 @@ fn report(state: &mut AppState, result: Option<Result<(), Refusal>>) {
     }
 }
 
-// --- language ------------------------------------------------------------------------------
+// --- preferences ------------------------------------------------------------------------------
 
 const PREFS_FILE: &str = "prefs.json";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn resolve(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
+pub fn load_appearance(dir: &Path) -> Appearance {
+    match preferences(dir)["appearance"].as_str() {
+        Some("light") => Appearance::Light,
+        Some("dark") => Appearance::Dark,
+        _ => Appearance::System,
+    }
+}
+
+fn preferences(dir: &Path) -> serde_json::Value {
+    std::fs::read(dir.join(PREFS_FILE))
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
 /// The language saved in the data directory; `System` when none was chosen.
 pub fn load_language(data_dir: &Path) -> Language {
-    let text = std::fs::read_to_string(data_dir.join(PREFS_FILE)).unwrap_or_default();
-    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-    match value["language"].as_str() {
+    match preferences(data_dir)["language"].as_str() {
         Some("zh") => Language::Chinese,
         Some("en") => Language::English,
         _ => Language::System,
@@ -699,7 +752,13 @@ fn save_language(data_dir: &Path, language: Language) -> std::io::Result<()> {
         Language::Chinese => "zh",
         Language::English => "en",
     };
-    let text = serde_json::json!({ "language": value }).to_string();
+    save_preference(data_dir, "language", value)
+}
+
+fn save_preference(data_dir: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    let mut prefs = preferences(data_dir);
+    prefs[key] = serde_json::Value::from(value);
+    let text = prefs.to_string();
     let path = data_dir.join(PREFS_FILE);
     let temporary = data_dir.join(format!("{PREFS_FILE}.tmp"));
     std::fs::write(&temporary, text)?;
@@ -881,6 +940,29 @@ mod tests {
         assert!(search::is_open(&state, state.work.search_opened));
         dispatch(&mut state, WorkAction::Search("parser".into()), None);
         assert_eq!(searches(&mut state), ["parser"]);
+    }
+
+    #[test]
+    fn appearance_and_language_survive_independent_changes() {
+        let dir = std::env::temp_dir().join(format!("arco-appearance-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::default();
+        for text in ["[]", "broken", r#"{"appearance":"unknown"}"#] {
+            std::fs::write(dir.join(PREFS_FILE), text).unwrap();
+            assert_eq!(load_appearance(&dir), Appearance::System);
+        }
+        for mode in [Appearance::Dark, Appearance::Light, Appearance::System] {
+            save_language(&dir, Language::English).unwrap();
+            dispatch(&mut state, WorkAction::SetAppearance(mode), Some(&dir));
+            assert_eq!(load_language(&dir), Language::English);
+            save_language(&dir, Language::Chinese).unwrap();
+            assert_eq!(load_appearance(&dir), mode);
+            assert_eq!(state.work.appearance, mode);
+            for dark in [true, false] {
+                assert_eq!(mode.resolve(dark), mode == Appearance::Dark || (mode == Appearance::System && dark));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

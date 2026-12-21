@@ -393,6 +393,5 @@ fn host_state(state: &AppState, host: &HostRecord) -> (String, Vec4) {
 }
 
 pub fn rgb(hex: u32) -> Vec4 {
-    let channel = |shift: u32| ((hex >> shift) & 0xFF) as f32 / 255.0;
-    vec4(channel(16), channel(8), channel(0), 1.0)
+    crate::style::rgb(hex)
 }

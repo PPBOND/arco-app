@@ -80,6 +80,27 @@ pub fn device_model(_cx: &makepad_widgets::Cx) -> Option<String> {
     None
 }
 
+pub fn system_dark() -> bool {
+    #[cfg(target_os = "android")]
+    return android::system_dark();
+    #[cfg(target_os = "ios")]
+    return ios::system_dark();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    false
+}
+
+pub fn set_dark_bars(_dark: bool) {
+    #[cfg(target_os = "android")]
+    android::set_dark_bars(_dark);
+}
+
+pub fn take_appearance_change() -> bool {
+    #[cfg(target_os = "android")]
+    return android::THEME_CHANGED.swap(false, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "android"))]
+    false
+}
+
 /// The phone has a system image picker and a camera bridge.
 pub fn is_phone() -> bool {
     cfg!(any(target_os = "android", target_os = "ios"))
@@ -209,6 +230,33 @@ mod android {
                 let _ = env.exception_clear();
             }
         }
+    }
+
+    pub(super) static THEME_CHANGED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_makepad_android_MakepadNative_arcoThemeChanged(
+        _env: JNIEnv,
+        _class: JClass,
+    ) {
+        THEME_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+        super::SignalToUI::set_ui_signal();
+    }
+
+    pub fn system_dark() -> bool {
+        let mut dark = false;
+        with_activity(|env, activity| {
+            dark = env.call_method(activity, "arcoSystemDark", "()Z", &[])
+                .and_then(|v| v.z()).unwrap_or(false);
+        });
+        dark
+    }
+
+    pub fn set_dark_bars(dark: bool) {
+        with_activity(|env, activity| {
+            let _ = env.call_method(activity, "arcoDarkBars", "(Z)V", &[JValue::Bool(dark.into())]);
+        });
     }
 
     pub fn pick_image() {
@@ -398,6 +446,19 @@ mod ios {
                 return NIL;
             }
             msg_send![windows, firstObject]
+        }
+    }
+
+    pub fn system_dark() -> bool {
+        // SAFETY: UIKit is queried on the main thread. UIUserInterfaceStyleDark is 2.
+        unsafe {
+            let window = key_window();
+            if window.is_null() {
+                return false;
+            }
+            let traits: Id = msg_send![window, traitCollection];
+            let style: isize = msg_send![traits, userInterfaceStyle];
+            style == 2
         }
     }
 

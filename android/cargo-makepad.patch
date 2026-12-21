@@ -212,30 +212,47 @@ index 7ffa57f..92f47b8 100644
 +        }
 +    }
 +
-@@ -622,0 +661,13 @@ public class MakepadActivity
-+        // Arco: the status and navigation bars take the page color with dark icons, so the
-+        // system draws no black band above the first screen.
-+        getWindow().setStatusBarColor(0xFFF6F5F2);
-+        getWindow().setNavigationBarColor(0xFFF6F5F2);
-+        if (Build.VERSION.SDK_INT >= 30) {
-+            WindowInsetsController bars = getWindow().getInsetsController();
-+            if (bars != null) {
-+                int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-+                bars.setSystemBarsAppearance(light, light);
-+            }
-+        }
-+
-@@ -688 +739,2 @@ public class MakepadActivity
+@@ -622,0 +661 @@ public class MakepadActivity
++        arcoDarkBars(arcoSystemDark());
+@@ -688 +727,2 @@ public class MakepadActivity
 -        super.onBackPressed();
 +        // The app decides: it goes back a screen, or moves itself to the back when nothing in it
 +        // handled the press. Calling super here would finish the activity first.
-@@ -699,0 +752,4 @@ public class MakepadActivity
+@@ -699,0 +740,4 @@ public class MakepadActivity
 +        if (requestCode == ARCO_PICK_IMAGE) {
 +            arcoImageResult(resultCode, data);
 +            return;
 +        }
-@@ -702,0 +759,85 @@ public class MakepadActivity
+@@ -702,0 +747,114 @@ public class MakepadActivity
++    public boolean arcoSystemDark() {
++        int mode = getResources().getConfiguration().uiMode;
++        return (mode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
++                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
++    }
++
++    @Override
++    public void onConfigurationChanged(android.content.res.Configuration config) {
++        super.onConfigurationChanged(config);
++        MakepadNative.arcoThemeChanged();
++    }
++
++    public void arcoDarkBars(final boolean dark) {
++        runOnUiThread(new Runnable() {
++            @Override
++            public void run() {
++                int color = dark ? 0xFF141416 : 0xFFFFFFFF;
++                getWindow().setStatusBarColor(color);
++                getWindow().setNavigationBarColor(color);
++                WindowInsetsController bars = getWindow().getInsetsController();
++                if (bars != null) {
++                    int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
++                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
++                    bars.setSystemBarsAppearance(dark ? 0 : light, light);
++                }
++            }
++        });
++    }
++
 +    // Arco: one image from the system picker, handed to Rust as an upright JPEG at most
 +    // ARCO_MAX_SIDE pixels long through MakepadNative.arcoImagePicked.
 +    static final int ARCO_PICK_IMAGE = 0x4152;
@@ -321,7 +338,7 @@ index 7ffa57f..92f47b8 100644
 +        return out.toByteArray();
 +    }
 +
-@@ -815,6 +957,9 @@ public class MakepadActivity
+@@ -815,6 +974,9 @@ public class MakepadActivity
 +                if (view == null) return;
                  if (show) {
                      InputMethodManager imm = (InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE);
@@ -337,7 +354,8 @@ diff --git a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNat
 index 13356a2..498db3b 100644
 --- a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java
 +++ b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java
-@@ -63,0 +64,3 @@ public class MakepadNative {
+@@ -63,0 +64,4 @@ public class MakepadNative {
++    public native static void arcoThemeChanged();
 +    // Arco: an image the system picker returned, as JPEG; both null when the user cancelled.
 +    public native static void arcoImagePicked(byte[] jpeg, String error);
 +

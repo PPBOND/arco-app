@@ -13,11 +13,12 @@ use crate::{
     state::{AppAction, AppState},
     style::{self, rgb, set_label},
     text,
-    workbench::{Language, WorkAction},
+    workbench::{Appearance, Language, WorkAction},
 };
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -46,10 +47,10 @@ live_design! {
         icon_box = <RoundedView> {
             width: 30, height: 30
             align: {x: 0.5, y: 0.5}
-            draw_bg: {color: #EEF3F9, border_radius: 5.0}
+            draw_bg: {color: (ARCO_SURFACE_MUTED), border_radius: 5.0}
             icon = <Icon> {
                 icon_walk: { width: 16, height: 16 }
-                draw_icon: { color: #4D627C }
+                draw_icon: { color: (ARCO_ICON) }
             }
         }
         text_box = <View> {
@@ -294,6 +295,15 @@ live_design! {
                     }
                 }
             }
+            appearance = <SettingsGroup> {
+                card = {
+                    auto_theme = <RadioRow> {}
+                    <RowDivider> { margin: {left: 14} }
+                    light_theme = <RadioRow> {}
+                    <RowDivider> { margin: {left: 14} }
+                    dark_theme = <RadioRow> {}
+                }
+            }
             language = <SettingsGroup> {
                 card = {
                     system = <RadioRow> {}
@@ -373,6 +383,15 @@ impl Widget for SettingsScreen {
         };
         let tapped = |view: ViewRef| view.finger_up(actions).is_some_and(|up| up.was_tap());
         let mut intents = Vec::new();
+        for (id, mode) in [
+            (ids!(auto_theme), Appearance::System),
+            (ids!(light_theme), Appearance::Light),
+            (ids!(dark_theme), Appearance::Dark),
+        ] {
+            if tapped(self.view(id)) {
+                intents.push(AppAction::Work(WorkAction::SetAppearance(mode)));
+            }
+        }
         for (id, language) in [
             (ids!(system), Language::System),
             (ids!(chinese), Language::Chinese),
@@ -458,6 +477,18 @@ impl SettingsScreen {
         self.fill_computer(cx, state, columns);
         self.fill_on_host(cx, state, columns);
         self.fill_phone(cx, state, columns);
+        fill_group(cx, &self.view(ids!(appearance)), tr!("外观", "Appearance"), "");
+        for (id, mode, title) in [
+            (ids!(auto_theme), Appearance::System, tr!("跟随系统", "System")),
+            (ids!(light_theme), Appearance::Light, tr!("浅色", "Light")),
+            (ids!(dark_theme), Appearance::Dark, tr!("深色", "Dark")),
+        ] {
+            let row = self.view(id);
+            fill_row(cx, &row, RowText { title, subtitle: "", value: "" });
+            let chosen = f64::from(state.work.appearance == mode);
+            row.view(ids!(radio))
+                .apply_over(cx, live! { draw_bg: { chosen: (chosen) } });
+        }
         self.fill_language(cx, state);
         self.fill_connection(cx, state, columns);
         self.fill_about(cx, state);

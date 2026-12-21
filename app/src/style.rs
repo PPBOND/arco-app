@@ -1,5 +1,4 @@
-//! Arco colors, type and the controls every screen shares, in the light style of Kettu's phone
-//! app: a white page, neutral greys, blue to allow and orange for the main action of a screen.
+//! Shared controls and type. The active palette supplies the same roles on every screen.
 //! Sizes follow Kettu's dp one to one; Kettu's text sizes in sp become points times 0.75, since
 //! Makepad draws a point as 4/3 of a layout unit.
 
@@ -7,74 +6,9 @@ use makepad_widgets::*;
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
-
-    pub ARCO_BG = #FFFFFF
-    pub ARCO_SURFACE = #FFFFFF
-    pub ARCO_SURFACE_MUTED = #F0F0F1
-    pub ARCO_TEXT = #x1C1C1E
-    pub ARCO_MUTED = #x707078
-    pub ARCO_FAINT = #x8E8E93
-    pub ARCO_BORDER = #E6E6E6
-    pub ARCO_PRIMARY = #x007AFF
-    pub ARCO_PRIMARY_DOWN = #x0A59CC
-    pub ARCO_PRIMARY_SOFT = #E8F0FC
-    pub ARCO_ACCENT = #x007AFF
-    pub ARCO_ACCENT_DOWN = #x005ABD
-    pub ARCO_ACCENT_SOFT = #EAF3FF
-    pub ARCO_DANGER = #DC3F3A
-    pub ARCO_DANGER_SOFT = #FAF3F2
-    pub ARCO_WARNING = #x936600
-    pub ARCO_WARNING_BG = #F9F4E6
-    pub ARCO_SUCCESS = #x22A06B
-    pub ARCO_SELECTED = #E8F0FC
-    // Secondary ink for text that matters less than the body but more than captions.
-    pub ARCO_TEXT2 = #x5C5C5C
-    // Fills of user bubbles, chips and segmented tracks.
-    pub ARCO_SUBTLE = #EDF3FC
-    // A hairline between rows.
-    pub ARCO_LINE = #EFEFEF
-    // "Waiting": the conversation needs the user.
-    pub ARCO_ATT = #AF5500
-    pub ARCO_ATT_DOT = #FA5615
-    // The composer's tray around its white card.
-    pub ARCO_TRAY = #F4F4F4
-
-    // Kettu's light tokens of the composer, its menus and settings.
-    // Grouped pages such as Settings: white group cards on this grey.
-    pub ARCO_DESK = #F2F2F7
-    // Kettu's `hover`: a pressed bare control of the composer (4% black).
-    pub ARCO_HOVER = #0000000A
-    // Kettu's `selected`: a pressed row of a menu or a group, and the idle send button (6% black).
-    pub ARCO_PRESS = #0000000F
-    // Kettu's hairlines: `line` around cards (10%), `lineSubtle` between rows (6%) and
-    // `lineStrong` around radio circles and badges (16%).
-    pub ARCO_HAIRLINE = #0000001A
-    pub ARCO_HAIRLINE_SOFT = #0000000F
-    pub ARCO_HAIRLINE_STRONG = #00000029
-    // Kettu's `iconInk`: the leading icon of a row and the tray's place marks.
-    pub ARCO_ICON = #x636363
-    // Kettu's `disabled`: the arrow of the idle send button.
-    pub ARCO_DISABLED = #B0B0B0
-    // Kettu's `primaryInk`: glyphs and text on ARCO_PRIMARY_SOFT.
-    pub ARCO_PRIMARY_INK = #x0A59CC
-    // Kettu's `online`: the computer is connected.
-    pub ARCO_ONLINE = #x2FB26A
-    // Kettu's `success` ink on its `successTint`: a quick round trip's tag.
-    pub ARCO_SUCCESS_INK = #x2E7550
-    pub ARCO_SUCCESS_TINT = #EAF1ED
-    // The plan limit ring: below 70%, from 70% and from 90% used.
-    pub ARCO_LIMIT_OK = #x2A78D6
-    pub ARCO_LIMIT_WARN = #E5A000
-    pub ARCO_LIMIT_BAD = #DC3F3A
-    // The context pie: below 50%, 80% and 95% full, and beyond.
-    pub ARCO_USAGE_GREEN = #x2B9A3F
-    pub ARCO_USAGE_BLUE = #x2A78D6
-    pub ARCO_USAGE_ORANGE = #D46A00
-    pub ARCO_USAGE_RED = #DC3F3A
-    // Kettu's light scrim under floating menus (12% black).
-    pub ARCO_SCRIM_MENU = #0000001F
 
     // Kettu's type sizes, sp times 0.75 (see the top of this file).
     // 16sp: the composer's text and the titles of settings rows.
@@ -212,10 +146,11 @@ live_design! {
             color_disabled: (ARCO_FAINT)
         }
         draw_bg: {
+            uniform theme_hover: (ARCO_HOVER)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, 18.0);
-                sdf.fill(mix(#00000000, #11182712, self.down));
+                sdf.fill(mix(#00000000, self.theme_hover, self.down));
                 return sdf.result;
             }
         }
@@ -225,11 +160,11 @@ live_design! {
         width: 44, height: 44
         icon_walk: {width: 17, height: Fit}
         draw_icon: {
-            color: #48586A
-            color_hover: #293849
-            color_focus: #293849
-            color_down: #25374D
-            color_disabled: #A7AFBB
+            color: (ARCO_TEXT2)
+            color_hover: (ARCO_TEXT)
+            color_focus: (ARCO_TEXT)
+            color_down: (ARCO_TEXT)
+            color_disabled: (ARCO_DISABLED)
         }
     }
 
@@ -331,11 +266,12 @@ live_design! {
             instance enabled: 1.0
             uniform base: (ARCO_ACCENT)
             uniform pressed: (ARCO_ACCENT_DOWN)
+            uniform theme_disabled: (ARCO_DISABLED)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 7.0);
                 let color = mix(self.base, self.pressed, self.down);
-                sdf.fill(mix(#C9C9CC, color, self.enabled));
+                sdf.fill(mix(self.theme_disabled, color, self.enabled));
                 return sdf.result;
             }
         }
@@ -359,12 +295,13 @@ live_design! {
         }
         draw_bg: {
             base: (ARCO_PRIMARY_SOFT)
-            pressed: #D6E5FA
+            pressed: (ARCO_PRIMARY_SOFT)
+            uniform theme_surface_muted: (ARCO_SURFACE_MUTED)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 7.0);
                 let color = mix(self.base, self.pressed, self.down);
-                sdf.fill(mix(#F0F0F1, color, self.enabled));
+                sdf.fill(mix(self.theme_surface_muted, color, self.enabled));
                 return sdf.result;
             }
         }
@@ -398,11 +335,14 @@ live_design! {
         }
         draw_bg: {
             instance enabled: 1.0
+            uniform theme_border: (ARCO_BORDER)
+            uniform theme_surface_muted: (ARCO_SURFACE_MUTED)
+            uniform theme_surface: (ARCO_SURFACE)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 6.0);
-                sdf.fill_keep(mix(#FFFFFF, #F0F0F1, self.down));
-                sdf.stroke(#E2E2E4, 1.0);
+                sdf.fill_keep(mix(self.theme_surface, self.theme_surface_muted, self.down));
+                sdf.stroke(self.theme_border, 1.0);
                 return sdf.result;
             }
         }
@@ -432,10 +372,12 @@ live_design! {
         }
         draw_bg: {
             instance enabled: 1.0
+            uniform theme_border: (ARCO_BORDER)
+            uniform theme_surface_muted: (ARCO_SURFACE_MUTED)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25);
-                sdf.fill(mix(#F4F4F5, #E2E2E4, self.down));
+                sdf.fill(mix(self.theme_surface_muted, self.theme_border, self.down));
                 return sdf.result;
             }
         }
@@ -457,12 +399,15 @@ live_design! {
             color_disabled: (ARCO_FAINT)
         }
         draw_bg: {
+            uniform theme_border: (ARCO_BORDER)
+            uniform theme_surface_muted: (ARCO_SURFACE_MUTED)
+            uniform theme_surface: (ARCO_SURFACE)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 let radius = min(self.rect_size.x, self.rect_size.y) * 0.5 - 1.0;
                 sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, radius);
-                sdf.fill_keep(mix(#FFFFFF, #F0F0F1, self.down));
-                sdf.stroke(#E6E6E6, 1.0);
+                sdf.fill_keep(mix(self.theme_surface, self.theme_surface_muted, self.down));
+                sdf.stroke(self.theme_border, 1.0);
                 return sdf.result;
             }
         }
@@ -474,10 +419,11 @@ live_design! {
         icon_walk: { width: 18, height: 18 }
         draw_icon: { color: (ARCO_FAINT), color_hover: (ARCO_MUTED), color_focus: (ARCO_FAINT) }
         draw_bg: {
+            uniform theme_surface_muted: (ARCO_SURFACE_MUTED)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, min(self.rect_size.x, self.rect_size.y) * 0.5 - 1.0);
-                sdf.fill(mix(#FFFFFF00, #F0F0F1, self.down));
+                sdf.fill(mix(#FFFFFF00, self.theme_surface_muted, self.down));
                 return sdf.result;
             }
         }
@@ -493,11 +439,12 @@ live_design! {
         show_bg: true
         draw_bg: {
             color: (ARCO_SURFACE)
+            uniform theme_line: (ARCO_LINE)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 7.0);
                 sdf.fill_keep(self.color);
-                sdf.stroke(#EFEFEF, 1.0);
+                sdf.stroke(self.theme_line, 1.0);
                 return sdf.result;
             }
         }
@@ -533,7 +480,7 @@ live_design! {
             border_radius: 6.0
             border_size: 1.0
         }
-        draw_selection: { color: #CCE0FA, color_hover: #CCE0FA, color_focus: #CCE0FA }
+        draw_selection: { color: (ARCO_SELECTION), color_hover: (ARCO_SELECTION), color_focus: (ARCO_SELECTION) }
         draw_cursor: { color: (ARCO_PRIMARY) }
     }
 
@@ -591,10 +538,11 @@ live_design! {
         draw_bg: {
             instance enabled: 1.0
             uniform base: #00000000
+            uniform theme_border: (ARCO_BORDER)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25);
-                sdf.fill(mix(self.base, #E2E2E4, self.down));
+                sdf.fill(mix(self.base, self.theme_border, self.down));
                 return sdf.result;
             }
         }
@@ -726,22 +674,72 @@ live_design! {
     }
 }
 
-/// Kettu's colours that the code sets at run time, the same values as the tokens above.
+// Rust-drawn controls share the UI thread with Makepad's active live palette.
+thread_local! {
+    static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn is_dark() -> bool {
+    DARK.get()
+}
+
+pub fn set_dark(dark: bool) {
+    DARK.set(dark);
+}
+
+/// Map runtime status, file diff and button colours to the active palette.
+fn dark_rgb(hex: u32) -> u32 {
+    match hex {
+        0xFFFFFF => 0x141416,
+        0xF6F6F7 => 0x0E0E10,
+        0x1C1C1E | 0x1F1F1F => 0xE9E9EA,
+        0x5C5C5C | 0x34465C => 0xABABAD,
+        0x697380 | 0x6E6E6E | 0x707078 => 0x98989B,
+        0x9A9A9A => 0x77777A,
+        0xB0B0B0 => 0x5E5E62,
+        0xE2E2E4 => 0x3C3C3F,
+        0xF1F3F6 | 0xF4F4F5 | 0xEDF3FC => 0x2A2A2D,
+        0x0060E2 | 0x007AFF | 0x1769D1 => 0x5B9AFF,
+        0x0A59CC => 0xA3C6FF,
+        0xE7F2FF | 0xE8F0FC | 0xE9F1FC | 0xEAF2FF | 0xEDF2FF | 0xEEF4FD => 0x21304B,
+        0xDCFAE6 | 0xE1F7EC | 0xEAF1ED => 0x1C2B25,
+        0xFFE8E8 | 0xFFEBEB | 0xFAF3F2 => 0x2D2022,
+        0xFFF1DB | 0xF9F4E6 => 0x2D281C,
+        0x936600 | 0xD87600 => 0xD9B463,
+        0x22A06B => 0x3FBF86,
+        0x2E7550 => 0x6FBF8F,
+        0xDC3F3A | 0xDB3B34 => 0xE5605A,
+        0xAC3B2D => 0xEA8A7D,
+        0x7C3AED => 0xB79CFF,
+        0x2A78D6 => 0x3987E5,
+        0x2B9A3F => 0x4CC15A,
+        0xD46A00 => 0xF2A03D,
+        0xE5A000 => 0xD4A017,
+        _ => hex,
+    }
+}
+
+pub fn stop_colors() -> (Vec4, Vec4) {
+    let ink = rgb(ARCO_BG);
+    let fill = rgb(if is_dark() { 0xECECEE } else { 0x1B1C1F });
+    (fill, ink)
+}
+
 pub const ARCO_PRIMARY_INK: u32 = 0x0A59CC;
 pub const ARCO_PRIMARY_SOFT: u32 = 0xEAF2FF;
 pub const ARCO_DANGER: u32 = 0xDC3F3A;
 pub const ARCO_DANGER_SOFT: u32 = 0xFAF3F2;
 pub const ARCO_WARNING: u32 = 0x936600;
 pub const ARCO_WARNING_BG: u32 = 0xF9F4E6;
-pub const ARCO_TEXT: u32 = 0x1C1C1E;
+pub const ARCO_TEXT: u32 = 0x1F1F1F;
 pub const ARCO_TEXT2: u32 = 0x5C5C5C;
-pub const ARCO_MUTED: u32 = 0x707078;
+pub const ARCO_MUTED: u32 = 0x6E6E6E;
 pub const ARCO_ONLINE: u32 = 0x2FB26A;
 pub const ARCO_SUCCESS_INK: u32 = 0x2E7550;
 pub const ARCO_SUCCESS_TINT: u32 = 0xEAF1ED;
-pub const ARCO_SUBTLE: u32 = 0xEDF3FC;
+pub const ARCO_SUBTLE: u32 = 0xF4F4F5;
 pub const ARCO_DISABLED: u32 = 0xB0B0B0;
-pub const ARCO_DESK: u32 = 0xF2F2F7;
+pub const ARCO_DESK: u32 = 0xF6F6F7;
 pub const ARCO_BG: u32 = 0xFFFFFF;
 
 /// An opaque colour from its hex code.
@@ -751,6 +749,14 @@ pub fn rgb(hex: u32) -> Vec4 {
 
 /// A colour from its hex code and an alpha.
 pub fn rgba(hex: u32, alpha: f32) -> Vec4 {
+    if is_dark() && hex == 0 {
+        return vec4(1., 1., 1., alpha * 1.5);
+    }
+    let hex = if is_dark() { dark_rgb(hex) } else { hex };
+    fixed_color(hex, alpha)
+}
+
+pub fn fixed_color(hex: u32, alpha: f32) -> Vec4 {
     let channel = |shift: u32| ((hex >> shift) & 0xFF) as f32 / 255.0;
     vec4(channel(16), channel(8), channel(0), alpha)
 }
@@ -802,5 +808,28 @@ pub fn set_placeholder(cx: &mut Cx, input: &TextInputRef, text: &str) {
         && inner.empty_text() != text
     {
         inner.set_empty_text(cx, text.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    #[test]
+    fn switching_restores_ink_and_preserves_brand_marks() {
+        let light = rgb(ARCO_TEXT);
+        let mark = crate::screens::threads::agent_color("codex");
+        set_dark(true);
+        let dark = rgb(ARCO_TEXT);
+        let bg = rgb(ARCO_BG);
+        let stop = stop_colors();
+        let night_mark = crate::screens::threads::agent_color("codex");
+        set_dark(false);
+        assert_eq!(light, rgb(ARCO_TEXT));
+        assert_eq!(dark, fixed_color(0xE9E9EA, 1.));
+        assert_eq!(bg, fixed_color(0x141416, 1.));
+        assert_eq!(stop.1, bg);
+        assert!(stop.0.x > 0.9);
+        assert_eq!(mark, night_mark);
     }
 }

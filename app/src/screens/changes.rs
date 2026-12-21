@@ -22,6 +22,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -39,7 +40,7 @@ live_design! {
             align: {x: 0.5, y: 0.5}
             <Icon> {
                 icon_walk: { width: 18, height: 18 }
-                draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: #47A5F5 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: (ARCO_FOLDER) }
             }
         }
         <View> {

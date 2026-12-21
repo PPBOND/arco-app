@@ -7,6 +7,8 @@ pub use kit::messages::{MessagesRef, MessagesWidgetRefExt};
 pub mod app;
 mod images;
 mod kit;
+mod palette_dark;
+mod palette_light;
 mod platform;
 mod render;
 mod scan;

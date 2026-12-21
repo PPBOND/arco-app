@@ -23,6 +23,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -96,11 +97,11 @@ live_design! {
             field = <Field> {
                 draw_text: {text_style: <ConversationBody> {font_size: 11.0}}
                 draw_bg: {
-                    color: #EDEFF4
-                    color_hover: #E9ECF3
-                    color_focus: #F2F5FA
-                    color_down: #F2F5FA
-                    color_empty: #EDEFF4
+                    color: (ARCO_SURFACE_MUTED)
+                    color_hover: (ARCO_SURFACE_MUTED)
+                    color_focus: (ARCO_SURFACE_MUTED)
+                    color_down: (ARCO_SURFACE_MUTED)
+                    color_empty: (ARCO_SURFACE_MUTED)
                     border_radius: 8.0
                 }
             }

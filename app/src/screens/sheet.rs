@@ -25,6 +25,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -108,6 +109,9 @@ live_design! {
         }
         draw_bg: {
             instance chosen: 0.0
+            uniform theme_hairline_soft: (ARCO_HAIRLINE_SOFT)
+            uniform theme_raised: (ARCO_RAISED)
+            uniform theme_hover: (ARCO_HOVER)
             fn pixel(self) -> vec4 {
                 let size = self.rect_size;
                 let p = self.pos * size;
@@ -117,8 +121,8 @@ live_design! {
                 let sdf = Sdf2d::viewport(p);
                 sdf.clear(vec4(0.0, 0.0, 0.0, 0.08 * k * k));
                 sdf.box(0.5, 0.5, size.x - 1.0, size.y - 1.5, 4.5);
-                sdf.fill_keep(mix(mix(#FFFFFF00, #0000000A, self.down), #FFFFFF, self.chosen));
-                sdf.stroke(mix(#00000000, #00000014, self.chosen), 0.4);
+                sdf.fill_keep(mix(mix(#FFFFFF00, self.theme_hover, self.down), self.theme_raised, self.chosen));
+                sdf.stroke(mix(#00000000, self.theme_hairline_soft, self.chosen), 0.4);
                 return sdf.result;
             }
         }

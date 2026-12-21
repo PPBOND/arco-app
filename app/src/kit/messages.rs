@@ -503,6 +503,7 @@ impl Rows {
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::widgets::*;
     use link::moly_kit_theme::*;
     use link::shaders::*;
@@ -572,18 +573,20 @@ live_design! {
                 }
                 draw_icon: {
                     svg_file: dep("crate://self/resources/kit/jump_to_bottom.svg")
-                    color: #1C1B1F,
-                    color_hover: #x0
+                    color: (ARCO_TEXT),
+                    color_hover: (ARCO_TEXT)
                 }
                 draw_bg: {
+                    uniform theme_border: (ARCO_BORDER)
+                    uniform theme_raised: (ARCO_RAISED)
                     fn pixel(self) -> vec4 {
                         let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                         let center = self.rect_size * 0.5;
                         let radius = min(self.rect_size.x, self.rect_size.y) * 0.5;
 
                         sdf.circle(center.x, center.y, radius - 1.0);
-                        sdf.fill_keep(#fff);
-                        sdf.stroke(#EAECF0, 1.5);
+                        sdf.fill_keep(self.theme_raised);
+                        sdf.stroke(self.theme_border, 1.5);
 
                         return sdf.result
                     }
@@ -594,7 +597,7 @@ live_design! {
 }
 
 /// The open conversation as a virtual list: only visible lines are laid out.
-#[derive(Live, Widget, LiveHook)]
+#[derive(Live, Widget)]
 pub struct Messages {
     #[deref]
     deref: View,
@@ -677,6 +680,15 @@ pub struct Messages {
 }
 
 const PICTURE_SLOTS: [&[LiveId]; 4] = [ids!(img0), ids!(img1), ids!(img2), ids!(img3)];
+
+impl LiveHook for Messages {
+    fn after_apply(&mut self, _: &mut Cx, apply: &mut Apply, _: usize, _: &[LiveNode]) {
+        if matches!(apply.from, ApplyFrom::UpdateFromDoc { .. }) {
+            // Refresh dynamic row colours but retain the anchor, sizes and pictures.
+            self.drawn.clear();
+        }
+    }
+}
 
 impl Widget for Messages {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -2252,8 +2264,7 @@ fn tone_color(tone: Tone) -> Vec4 {
 
 /// `0xRRGGBB` as an opaque color, like Moly Kit's `hex_rgb_color`.
 fn rgb(hex: u32) -> Vec4 {
-    let channel = |shift: u32| ((hex >> shift) & 0xFF) as f32 / 255.0;
-    vec4(channel(16), channel(8), channel(0), 1.0)
+    crate::style::rgb(hex)
 }
 
 fn tail_visible(top: Option<f64>, height: f64) -> bool {

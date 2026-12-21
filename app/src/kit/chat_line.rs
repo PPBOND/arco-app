@@ -13,6 +13,7 @@ use makepad_widgets::*;
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::widgets::*;
     use link::moly_kit_theme::*;
     use link::shaders::*;
@@ -52,7 +53,7 @@ live_design! {
             padding: {left: 13, right: 13, top: 9, bottom: 9}
             show_bg: true
             draw_bg: {
-                color: #EDF2FA
+                color: (ARCO_BUBBLE)
                 uniform radius: 9.0
                 // 1.0 where this part of a long message meets the part above or below.
                 instance joined_top: 0.0
@@ -185,7 +186,7 @@ live_design! {
     StepBadge = <RoundedView> {
         width: 23, height: 23
         align: {x: 0.5, y: 0.5}
-        draw_bg: { color: #EFF2F6, border_radius: 3.0 }
+        draw_bg: { color: (ARCO_SURFACE_MUTED), border_radius: 3.0 }
         icon = <Icon> {
             icon_walk: { width: 12, height: 12, margin: 0 }
             draw_icon: { svg_file: dep("crate://self/resources/icons/tool.svg"), color: (ARCO_MUTED) }
@@ -212,7 +213,7 @@ live_design! {
             summary = <Label> {
                 width: Fill
                 padding: 0
-                flow: Right, draw_text: { color: #656F7C, text_style: <ConversationBody> { font_size: 10.0 } }
+                flow: Right, draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 10.0 } }
             }
             live = <Dot> { visible: false, width: 7, height: 7, draw_bg: { color: (ARCO_PRIMARY) } }
         }
@@ -233,7 +234,7 @@ live_design! {
             title = <Label> {
                 width: Fill
                 padding: 0
-                flow: Right, draw_text: { color: #656F7C, text_style: <ConversationBody> { font_size: 10.0 } }
+                flow: Right, draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 10.0 } }
             }
             state_box = <View> {
                 visible: false
@@ -253,7 +254,7 @@ live_design! {
             code = <RoundedView> {
                 width: Fill, height: Fit
                 padding: {left: 11, right: 11, top: 9, bottom: 9}
-                draw_bg: { color: #F5F5F7, border_radius: 5.0 }
+                draw_bg: { color: (ARCO_CODE_BG), border_radius: 5.0 }
                 text = <Label> {
                     width: Fill
                     padding: 0
@@ -287,7 +288,7 @@ live_design! {
         code = <RoundedView> {
             width: Fill, height: Fit
             padding: {left: 11, right: 11, top: 9, bottom: 9}
-            draw_bg: { color: #F5F5F7, border_radius: 5.0 }
+            draw_bg: { color: (ARCO_CODE_BG), border_radius: 5.0 }
             text = <Label> {
                 width: Fill
                 padding: 0
@@ -358,11 +359,12 @@ live_design! {
             instance enabled: 1.0
             uniform base: (ARCO_PRIMARY_SOFT)
             uniform line: #00000000
+            uniform theme_surface_muted: (ARCO_SURFACE_MUTED)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 6.0);
                 let fill = mix(self.base, self.base * 0.94, self.down);
-                sdf.fill_keep(mix(#F0F0F1, fill, self.enabled));
+                sdf.fill_keep(mix(self.theme_surface_muted, fill, self.enabled));
                 sdf.stroke(self.line, 1.0);
                 return sdf.result;
             }
@@ -376,7 +378,7 @@ live_design! {
             color_down: (ARCO_DANGER)
             color_focus: (ARCO_DANGER)
         }
-        draw_bg: { base: #FFFFFF, line: #E2E2E4 }
+        draw_bg: { base: (ARCO_SURFACE), line: (ARCO_BORDER) }
     }
 
     // A permission request or questions the agent is waiting on, as a card.
@@ -388,7 +390,7 @@ live_design! {
             width: Fill, height: Fit,
             flow: Down, spacing: 10
             padding: 15
-            draw_bg: { color: (ARCO_SURFACE), border_radius: 9.0, border_size: 1.0, border_color: #F7D4C4 }
+            draw_bg: { color: (ARCO_SURFACE), border_radius: 9.0, border_size: 1.0, border_color: (ARCO_ATT_RING) }
             <View> {
                 width: Fill, height: Fit
                 spacing: 7
@@ -407,7 +409,7 @@ live_design! {
             detail = <RoundedView> {
                 width: Fill, height: Fit,
                 padding: 10
-                draw_bg: { color: #F5F5F7, border_radius: 5.0 }
+                draw_bg: { color: (ARCO_CODE_BG), border_radius: 5.0 }
                 text = <Label> {
                     width: Fill
                     padding: 0
@@ -442,7 +444,7 @@ live_design! {
         box = <RoundedView> {
             width: Fill, height: Fit
             padding: {left: 11, right: 11, top: 8, bottom: 8}
-            draw_bg: { color: #F1F2F4, border_radius: 5.0 }
+            draw_bg: { color: (ARCO_SURFACE_MUTED), border_radius: 5.0 }
             text = <Label> {
                 width: Fill
                 padding: 0

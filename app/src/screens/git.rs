@@ -22,6 +22,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -41,11 +42,13 @@ live_design! {
         }
         draw_bg: {
             instance chosen: 0.0
+            uniform theme_raised: (ARCO_RAISED)
+            uniform theme_border: (ARCO_BORDER)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 3.5);
-                sdf.fill_keep(mix(mix(#FFFFFF00, #E2E2E4, self.down), #FFFFFF, self.chosen));
-                sdf.stroke(mix(#FFFFFF00, #E2E2E4, self.chosen), 1.0);
+                sdf.fill_keep(mix(mix(#FFFFFF00, self.theme_border, self.down), self.theme_raised, self.chosen));
+                sdf.stroke(mix(#FFFFFF00, self.theme_border, self.chosen), 1.0);
                 return sdf.result;
             }
         }
@@ -190,21 +193,21 @@ live_design! {
         padding: {left: 6, right: 10, top: 1, bottom: 1}
         spacing: 4
         show_bg: true
-        draw_bg: { color: #FFFFFF }
+        draw_bg: { color: (ARCO_RAISED) }
         old = <Label> {
             width: 34
             padding: 0
-            draw_text: { text_style: <THEME_FONT_CODE> { font_size: 8.0 }, color: #98A2B3 }
+            draw_text: { text_style: <THEME_FONT_CODE> { font_size: 8.0 }, color: (ARCO_MUTED) }
         }
         new = <Label> {
             width: 34
             padding: 0
-            draw_text: { text_style: <THEME_FONT_CODE> { font_size: 8.0 }, color: #98A2B3 }
+            draw_text: { text_style: <THEME_FONT_CODE> { font_size: 8.0 }, color: (ARCO_MUTED) }
         }
         text = <Label> {
             width: Fill
             padding: 0
-            draw_text: { text_style: <ARCO_FONT_CODE> { font_size: 9.0 }, color: #101828 }
+            draw_text: { text_style: <ARCO_FONT_CODE> { font_size: 9.0 }, color: (ARCO_TEXT) }
         }
     }
 

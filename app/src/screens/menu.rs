@@ -18,6 +18,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -37,7 +38,7 @@ live_design! {
                 width: Fill, height: Fill
                 cursor: Default
                 show_bg: true
-                draw_bg: { color: #x1F1F1F66 }
+                draw_bg: { color: (ARCO_SCRIM) }
             }
             <View> {
                 width: Fill, height: Fill

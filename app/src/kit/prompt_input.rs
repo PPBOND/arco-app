@@ -27,6 +27,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::widgets::*;
     use link::moly_kit_theme::*;
     use link::shaders::*;
@@ -172,7 +173,7 @@ live_design! {
     ModelPill = <ComposerPill> {
         padding: {left: 5, right: 5}
         spacing: 4
-        draw_bg: {color: #F0F3F7, radius: 6.0}
+        draw_bg: {color: (ARCO_SURFACE_MUTED), radius: 6.0}
         <View> {
             width: Fit, height: Fit
             spacing: 5
@@ -223,12 +224,14 @@ live_design! {
         }
         draw_bg: {
             uniform rim: (ARCO_HAIRLINE_STRONG)
+            uniform theme_surface_muted: (ARCO_SURFACE_MUTED)
+            uniform theme_surface: (ARCO_SURFACE)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 let c = self.rect_size * 0.5;
                 sdf.circle(c.x, c.y, 10.0);
-                sdf.fill_keep(mix(#FFFFFF, #F0F0F1, self.down));
-                sdf.stroke(self.rim, 0.4);
+                sdf.fill_keep(mix(self.theme_surface, self.theme_surface_muted, self.down));
+                sdf.stroke(self.rim, 0.7);
                 return sdf.result;
             }
         }
@@ -240,12 +243,13 @@ live_design! {
         draw_bg: {
             radius: (ARCO_RADIUS_ROW)
             uniform rim: (ARCO_HAIRLINE)
+            uniform theme_surface_muted: (ARCO_SURFACE_MUTED)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius);
                 let color = self.get_color();
-                sdf.fill_keep(mix(#F4F4F5, vec4(color.xyz, 1.0), color.w * self.opacity));
-                sdf.stroke(self.rim, 0.4);
+                sdf.fill_keep(mix(self.theme_surface_muted, vec4(color.xyz, 1.0), color.w * self.opacity));
+                sdf.stroke(self.rim, 0.7);
                 return sdf.result;
             }
         }
@@ -285,7 +289,7 @@ live_design! {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius);
                 sdf.fill_keep(self.color);
-                sdf.stroke(self.rim, 0.4);
+                sdf.stroke(self.rim, 0.7);
                 return sdf.result;
             }
         }
@@ -323,9 +327,9 @@ live_design! {
         padding: {top: 7, bottom: 5, left: 8, right: 8}
         show_bg: true
         draw_bg: {
-            color: (ARCO_SURFACE)
+            color: (ARCO_COMPOSER)
             uniform radius: (ARCO_RADIUS_FIELD)
-            uniform rim: #263C541F
+            uniform rim: (ARCO_HAIRLINE)
             fn pixel(self) -> vec4 {
                 let size = self.rect_size;
                 let p = self.pos * size;
@@ -336,7 +340,7 @@ live_design! {
                 sdf.clear(vec4(0.0, 0.0, 0.0, 0.025 * k * k));
                 sdf.box(0.5, 0.5, size.x - 1.0, size.y - 2.0, self.radius);
                 sdf.fill_keep(self.color);
-                sdf.stroke(self.rim, 0.4);
+                sdf.stroke(self.rim, 0.7);
                 return sdf.result;
             }
         }
@@ -391,9 +395,9 @@ live_design! {
                     text_style: <ConversationBody> {}
                 }
                 draw_selection: {
-                    color: #CCE0FA
-                    color_hover: #CCE0FA
-                    color_focus: #CCE0FA
+                    color: (ARCO_SELECTION)
+                    color_hover: (ARCO_SELECTION)
+                    color_focus: (ARCO_SELECTION)
                 }
                 draw_cursor: {
                     color: (ARCO_PRIMARY)
@@ -417,7 +421,7 @@ live_design! {
             }
             stop = <SendFace> {
                 visible: false
-                draw_bg: {symbol: 1.0, base: #E9EDF2, ink: #34465C}
+                draw_bg: {symbol: 1.0, base: (ARCO_STOP), ink: (ARCO_ON_STOP)}
             }
             submit = <SendFace> {
                 margin: 0
@@ -435,9 +439,9 @@ live_design! {
         padding: {left: 8, right: 8, top: 4, bottom: 8}
         show_bg: true
         draw_bg: {
-            color: (ARCO_BG)
+            color: (ARCO_TRAY)
             uniform radius: (ARCO_RADIUS_TRAY)
-            uniform rim: #00000000
+            uniform rim: (ARCO_HAIRLINE)
             fn pixel(self) -> vec4 {
                 let size = self.rect_size;
                 let p = self.pos * size;
@@ -450,7 +454,7 @@ live_design! {
                 sdf.clear(vec4(0.0, 0.0, 0.0, 0.025 * k * k));
                 sdf.box(8.0, 4.0, w, h, self.radius);
                 sdf.fill_keep(self.color);
-                sdf.stroke(self.rim, 0.4);
+                sdf.stroke(self.rim, 0.7);
                 return sdf.result;
             }
         }
@@ -708,7 +712,7 @@ struct Capsules {
 }
 
 /// The composer: attachments, text, the option capsules, and the send button.
-#[derive(Live, Widget, LiveHook)]
+#[derive(Live, Widget)]
 pub struct PromptInput {
     #[deref]
     deref: View,
@@ -776,6 +780,19 @@ fn char_boundary(text: &str, index: usize) -> usize {
 }
 const FILE_IDS: [&[LiveId]; FILE_SLOTS] = [ids!(file0), ids!(file1), ids!(file2)];
 
+impl LiveHook for PromptInput {
+    fn after_apply(&mut self, _: &mut Cx, apply: &mut Apply, _: usize, _: &[LiveNode]) {
+        if matches!(apply.from, ApplyFrom::UpdateFromDoc { .. }) {
+            // Repaint the controls without replacing the editor, cursor or draft.
+            self.face = None;
+            self.locked = None;
+            self.fitted = None;
+            self.capsules.mode = None;
+            self.attachments_settled = false;
+        }
+    }
+}
+
 impl Widget for PromptInput {
     fn set_text(&mut self, cx: &mut Cx, v: &str) {
         let input = self.text_input(ids!(text_input));
@@ -836,7 +853,7 @@ impl PromptInput {
             Face::Send | Face::Busy | Face::Steer | Face::Queue => {
                 (rgb(0x1769D1), rgb(0xFFFFFF))
             }
-            Face::Stop => (rgb(0xE9EDF2), rgb(0x34465C)),
+            Face::Stop => style::stop_colors(),
             Face::StopIdle => (rgb(0xF1F3F6), rgb(0x8F99A6)),
         };
         let symbol = match self.task {
@@ -1028,7 +1045,11 @@ impl PromptInput {
         stop.set_enabled(cx, enabled);
         let amount = if enabled { 1.0 } else { 0.0 };
         let idle = rgb(0xF1F3F6);
-        let ink = rgb(if enabled { 0x34465C } else { 0x8F99A6 });
+        let ink = if enabled {
+            style::stop_colors().1
+        } else {
+            rgb(0x8F99A6)
+        };
         stop.apply_over(cx, live! { draw_bg: { enabled: (amount), idle: (idle), ink: (ink) } });
         self.capsules.stop = visible;
     }
@@ -1534,7 +1555,7 @@ const FALLBACK_TRAY_WIDTH: f64 = 360.0;
 
 /// The tray around the composer. It folds its footer while the soft keyboard is up, like
 /// Kettu's, so the conversation keeps the room.
-#[derive(Live, LiveHook, Widget)]
+#[derive(Live, Widget)]
 pub struct ComposerTray {
     #[deref]
     view: View,
@@ -1546,6 +1567,19 @@ pub struct ComposerTray {
     /// The tray's width, rounded, that the names in [`Self::footer`] were last fitted to.
     #[rust]
     names_fit: Option<i64>,
+}
+
+impl LiveHook for ComposerTray {
+    fn after_apply(&mut self, cx: &mut Cx, apply: &mut Apply, _: usize, _: &[LiveNode]) {
+        if matches!(apply.from, ApplyFrom::UpdateFromDoc { .. }) {
+            self.footer = None;
+            self.names_fit = None;
+            if self.folded {
+                self.folded = false;
+                self.fold(cx, true);
+            }
+        }
+    }
 }
 
 impl Widget for ComposerTray {

@@ -13,6 +13,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -48,16 +49,17 @@ live_design! {
 
     ComposeAction = <ToolbarButton> {
         draw_icon: {
-            color: #x245EAD
-            color_hover: #1E4E93
-            color_focus: #1E4E93
-            color_down: #1E4E93
+            color: (ARCO_PRIMARY_INK)
+            color_hover: (ARCO_PRIMARY_INK)
+            color_focus: (ARCO_PRIMARY_INK)
+            color_down: (ARCO_PRIMARY_INK)
         }
         draw_bg: {
+            uniform theme_primary_soft: (ARCO_PRIMARY_SOFT)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(5.0, 6.0, self.rect_size.x - 10.0, self.rect_size.y - 12.0, 7.0);
-                sdf.fill(mix(#E1ECFC, #C6DBF8, self.down));
+                sdf.fill(mix(self.theme_primary_soft, self.theme_primary_soft, self.down));
                 return sdf.result;
             }
         }
@@ -100,8 +102,8 @@ live_design! {
             width: Fill,height: Fill,align:{y:1.0}
             dock = <View> {
                 width: Fill,height: 64
-                flow: Down, show_bg:true, draw_bg: {color:#FAFAFCFC}
-                <View> {width:Fill,height:0.5,show_bg:true,draw_bg:{color:#D9D9DF}}
+                flow: Down, show_bg:true, draw_bg: {color:(ARCO_SURFACE)}
+                <View> {width:Fill,height:0.5,show_bg:true,draw_bg:{color:(ARCO_BORDER)}}
                 <View> {
                     width:Fill,height:Fill,padding:{left:4,right:4,bottom:2}
                     sessions = <DockTab> {
@@ -137,6 +139,7 @@ struct Shown {
     host: String,
     host_columns: usize,
     english: bool,
+    dark: bool,
     /// The color of the connection's dot.
     link: u32,
 
@@ -198,6 +201,7 @@ impl Widget for MainChrome {
                 tab,
                 host_columns,
                 english: arco_mobile_core::i18n::is_english(),
+                dark: crate::style::is_dark(),
                 host: state
                     .active
                     .as_ref()
@@ -205,7 +209,7 @@ impl Widget for MainChrome {
                     .unwrap_or_default(),
                 link: match session.map(Session::link) {
                     Some(Link::Ready) => 0x2FB26A,
-                    Some(Link::Connecting { attempt: 0 }) => 0x007AFF,
+                    Some(Link::Connecting { attempt: 0 }) => 0x0060E2,
                     Some(Link::Connecting { .. }) => 0xF2581B,
                     _ => 0x9A9A9A,
                 },
@@ -226,7 +230,7 @@ impl MainChrome {
     fn fill(&mut self, cx: &mut Cx, shown: &Shown) {
         for (tab, id) in TAB_IDS {
             let ink = crate::style::rgb(if tab == shown.tab {
-                0x007AFF
+                0x0060E2
             } else {
                 crate::style::ARCO_MUTED
             });

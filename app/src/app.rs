@@ -66,6 +66,7 @@ const TYPING_SAVE_SECONDS: f64 = 0.25;
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -192,7 +193,7 @@ live_design! {
                                 visible: false
                                 width: Fill, height: 1
                                 show_bg: true
-                                draw_bg: { color: #0000000F }
+                                draw_bg: { color: (ARCO_HAIRLINE_SOFT) }
                             }
                         }
                         screens = <View> {
@@ -248,7 +249,7 @@ live_design! {
                         <View> {
                             width: Fill, height: Fill
                             show_bg: true
-                            draw_bg: { color: #x1F1F1F66 }
+                            draw_bg: { color: (ARCO_SCRIM) }
                         }
                         <View> {
                             width: Fill, height: Fill
@@ -359,16 +360,19 @@ pub struct App {
     pressed_context: Option<arco_mobile_core::session::ActionContext>,
     /// The header is tinted for the grey settings page.
     #[rust]
-    header_desk: bool,
+    header_desk: Option<bool>,
     /// The frame of a computer's tabs is on screen.
     #[rust]
-    chrome_on: bool,
+    chrome_on: Option<bool>,
 }
 
 impl LiveRegister for App {
     fn live_register(cx: &mut Cx) {
         makepad_widgets::live_design(cx);
         cx.link(live_id!(theme), live_id!(theme_desktop_light));
+        crate::palette_light::live_design(cx);
+        crate::palette_dark::live_design(cx);
+        cx.link(live_id!(arco_palette), live_id!(arco_light));
         crate::style::live_design(cx);
         crate::kit::live_design(cx);
         crate::screens::live_design(cx);
@@ -441,6 +445,8 @@ impl MatchEvent for App {
         // A language chosen in Settings, or else the phone's: Chinese unless it prefers another.
         self.state.work.language = crate::workbench::load_language(&data_dir);
         crate::workbench::apply_language(self.state.work.language);
+        self.state.work.appearance = crate::workbench::load_appearance(&data_dir);
+        self.apply_appearance(cx);
         let book = match HostBook::open(&data_dir) {
             Ok(book) => book,
             Err(error) => {
@@ -494,6 +500,10 @@ impl MatchEvent for App {
     }
 
     fn handle_signal(&mut self, cx: &mut Cx) {
+        if platform::take_appearance_change() {
+            self.apply_appearance(cx);
+            self.refresh(cx);
+        }
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
@@ -707,6 +717,7 @@ impl MatchEvent for App {
     }
 
     fn handle_foreground(&mut self, cx: &mut Cx) {
+        self.apply_appearance(cx);
         if let Some(session) = self.state.session_mut() {
             session.set_visible(true);
         }
@@ -779,6 +790,30 @@ impl MatchEvent for App {
 }
 
 impl App {
+    fn apply_appearance(&mut self, cx: &mut Cx) {
+        let dark = self.state.work.appearance.resolve(platform::system_dark());
+        platform::set_dark_bars(dark);
+        if style::is_dark() == dark {
+            return;
+        }
+        style::set_dark(dark);
+        self.state.revision += 1;
+        let (palette, theme) = if dark {
+            (live_id!(arco_dark), live_id!(theme_desktop_dark))
+        } else {
+            (live_id!(arco_light), live_id!(theme_desktop_light))
+        };
+        cx.link(live_id!(arco_palette), palette);
+        cx.link(live_id!(theme), theme);
+        // Reapply the live templates in place, including recycled PortalList rows.
+        cx.live_expand();
+        self.update_main(cx);
+        self.header_desk = None;
+        self.chrome_on = None;
+        self.apply_safe_area(cx);
+        cx.redraw_all();
+    }
+
     fn dispatch(&mut self, cx: &mut Cx, intent: AppAction) {
         match intent {
             AppAction::None => {}
@@ -1152,7 +1187,11 @@ impl App {
                     self.state.picker = None;
                 }
                 let data_dir = self.runtime.as_ref().map(|runtime| runtime.data_dir.clone());
+                let apply_appearance = matches!(action, WorkAction::SetAppearance(_));
                 crate::workbench::dispatch(&mut self.state, action, data_dir.as_deref());
+                if apply_appearance {
+                    self.apply_appearance(cx);
+                }
             }
         }
         self.state.revision += 1;
@@ -2460,10 +2499,10 @@ impl App {
             .view(ids!(header))
             .set_visible(cx, screen != Screen::Hosts && tab.is_none());
         self.ui.widget(ids!(chrome)).set_visible(cx, tab.is_some());
-        if self.chrome_on != tab.is_some() {
-            self.chrome_on = tab.is_some();
+        if self.chrome_on != Some(tab.is_some()) {
+            self.chrome_on = Some(tab.is_some());
             // The tab starts under the frame's top bar.
-            let top = if self.chrome_on { 58.0 } else { 0.0 };
+            let top = if tab.is_some() { 58.0 } else { 0.0 };
             self.ui
                 .view(ids!(screens))
                 .apply_over(cx, live! { padding: { top: (top) } });
@@ -2518,8 +2557,8 @@ impl App {
             .view(ids!(header.rule))
             .set_visible(cx, screen == Screen::Chat);
         let desk = screen == Screen::Settings;
-        if self.header_desk != desk {
-            self.header_desk = desk;
+        if self.header_desk != Some(desk) {
+            self.header_desk = Some(desk);
             let color = style::rgb(if desk {
                 style::ARCO_DESK
             } else {

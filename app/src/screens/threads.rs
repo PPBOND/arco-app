@@ -12,7 +12,6 @@ use arco_mobile_core::{
 use makepad_widgets::*;
 
 use crate::{
-    screens::hosts::rgb,
     state::{AppAction, AppState},
     style::set_label,
     text,
@@ -21,6 +20,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -110,10 +110,10 @@ live_design! {
         <RoundedView> {
             width: 28, height: 28
             align: {x: 0.5, y: 0.5}
-            draw_bg: {color: #E9F0F8, border_radius: 5.0}
+            draw_bg: {color: (ARCO_SURFACE_MUTED), border_radius: 5.0}
             <Icon> {
                 icon_walk: {width: 16, height: Fit}
-                draw_icon: {svg_file: dep("crate://self/resources/icons/nav-chats.svg"), color: #x49637E}
+                draw_icon: {svg_file: dep("crate://self/resources/icons/nav-chats.svg"), color: (ARCO_ICON)}
             }
         }
         <View> {
@@ -232,7 +232,7 @@ live_design! {
                 spacing: 10
                 align: {y: 0.5}
                 cursor: Hand
-                draw_bg: { color: (ARCO_TRAY), border_radius: 13.5, border_size: 1.0, border_color: #0000000D }
+                draw_bg: { color: (ARCO_TRAY), border_radius: 13.5, border_size: 1.0, border_color: (ARCO_HAIRLINE_SOFT) }
                 <Icon> {
                     icon_walk: { width: 18, height: 18 }
                     draw_icon: { svg_file: dep("crate://self/resources/icons/edit.svg"), color: (ARCO_TEXT2) }
@@ -556,7 +556,7 @@ pub fn fill_section(cx: &mut Cx2d, row: &WidgetRef, title: &str, count: Option<u
 /// agents one of a few calm colors picked by the name.
 pub fn agent_color(agent_id: &str) -> Vec4 {
     let id = agent_id.to_ascii_lowercase();
-    let hex = if id.contains("claude") {
+    let hex: u32 = if id.contains("claude") {
         0xD97757
     } else if id.contains("codex") {
         0x1F1F1F
@@ -567,7 +567,8 @@ pub fn agent_color(agent_id: &str) -> Vec4 {
         let sum = id.bytes().fold(0usize, |sum, byte| sum + usize::from(byte));
         CALM[sum % CALM.len()]
     };
-    rgb(hex)
+    // These are brand backgrounds beneath a fixed white monogram, not text ink.
+    crate::style::fixed_color(hex, 1.0)
 }
 
 /// Fills an agent mark with the agent's color and initial.

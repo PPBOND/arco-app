@@ -34,6 +34,7 @@ use crate::{
 
 live_design! {
     use link::theme::*;
+    use link::arco_palette::*;
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
@@ -51,15 +52,18 @@ live_design! {
             uniform above: 0.0
             uniform below: 20.0
             instance divider: 0.0
+            uniform theme_surface_muted: (ARCO_SURFACE_MUTED)
+            uniform theme_line: (ARCO_LINE)
+            uniform theme_surface: (ARCO_SURFACE)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 let height = self.rect_size.y - 1.0 + self.above + self.below;
                 sdf.box(0.5, 0.5 - self.above, self.rect_size.x - 1.0, height, 7.0);
-                sdf.fill_keep(#FFFFFF);
-                sdf.stroke(#EFEFEF, 1.0);
+                sdf.fill_keep(self.theme_surface);
+                sdf.stroke(self.theme_line, 1.0);
                 if self.divider > 0.5 {
                     sdf.rect(16.0, 0.0, self.rect_size.x - 32.0, 1.0);
-                    sdf.fill(#F0F0F1);
+                    sdf.fill(self.theme_surface_muted);
                 }
                 return sdf.result;
             }
@@ -77,12 +81,13 @@ live_design! {
         show_bg: true
         draw_bg: {
             instance share: 0.0
-            color: #2A78D6
+            color: (ARCO_LIMIT_OK)
+            uniform theme_hairline: (ARCO_HAIRLINE)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 let radius = self.rect_size.y * 0.25;
                 sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, radius);
-                sdf.fill(#00000017);
+                sdf.fill(self.theme_hairline);
                 if self.share > 0.0 {
                     sdf.box(0.0, 0.0, self.rect_size.x * self.share, self.rect_size.y, radius);
                     sdf.fill(self.color);
@@ -202,7 +207,7 @@ live_design! {
                 }
                 turned = <Tag> {
                     visible: false
-                    draw_bg: { color: #EAF1ED }
+                    draw_bg: { color: (ARCO_SUCCESS_TINT) }
                     text = { draw_text: { color: (ARCO_SUCCESS) } }
                 }
             }
@@ -333,11 +338,13 @@ live_design! {
         cursor: Hand
         show_bg: true
         draw_bg: {
+            uniform theme_line: (ARCO_LINE)
+            uniform theme_surface: (ARCO_SURFACE)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 7.0);
-                sdf.fill_keep(#FFFFFF);
-                sdf.stroke(#EFEFEF, 1.0);
+                sdf.fill_keep(self.theme_surface);
+                sdf.stroke(self.theme_line, 1.0);
                 return sdf.result;
             }
         }

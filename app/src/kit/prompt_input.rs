@@ -172,7 +172,7 @@ live_design! {
 
     // The model, muted after it the reasoning effort, and a chevron.
     ModelPill = <ComposerPill> {
-        padding: {left: 5, right: 5}
+        padding: {left: 3, right: 3}
         spacing: 4
         draw_bg: {radius: 5.0}
         <View> {
@@ -645,6 +645,11 @@ impl Widget for ComposerEditor {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         let input = self.text_input(ids!(text_input));
         let area = input.area();
+        if input.is_read_only()
+            && matches!(event, Event::TouchUpdate(_) | Event::MouseDown(_) | Event::MouseMove(_))
+        {
+            return;
+        }
         let bounds = area.rect(cx);
         let outside_release = match event {
             Event::MouseUp(up) => !bounds.contains(up.abs),
@@ -662,24 +667,6 @@ impl Widget for ComposerEditor {
             return;
         }
         self.view.handle_event(cx, event, scope);
-
-        #[cfg(target_os = "android")]
-        if let Event::TouchUpdate(update) = event
-            && !input.is_read_only()
-            && cx.fingers.is_area_captured(area)
-            && let Some(touch) = update.touches.iter().find(|touch| {
-                matches!(
-                    touch.state,
-                    makepad_widgets::makepad_platform::event::TouchState::Start
-                ) && bounds.contains(touch.abs)
-            })
-            && let Some(editor) = input.borrow()
-        {
-            // A system Back can dismiss the IME while the editor still owns key focus.
-            // A new tap is an explicit request to show it again.
-            cx.clear_keyboard_text_ime_dismissed();
-            cx.show_text_ime_with_config(area, touch.abs, editor.get_ime_config());
-        }
     }
 }
 
@@ -693,7 +680,7 @@ const CARD_PADDING: f64 = 12.;
 const PLUS_WIDTH: f64 = 40.;
 const ACTION_WIDTH: f64 = 44.;
 const MODE_WIDTH: f64 = 40.;
-const MODEL_CHROME: f64 = 26.; // 10 padding, 12 chevron, 4 gap
+const MODEL_CHROME: f64 = 22.; // 6 padding, 12 chevron, 4 gap
 const BAR_GAP: f64 = 4.;
 
 /// The composer's width before it was first drawn: a narrow phone's card.
@@ -833,15 +820,20 @@ impl Widget for PromptInput {
             _ => false,
         }
         .then(|| self.text_input(ids!(text_input)).area())
-        .filter(|area| !area.is_empty() && cx.has_key_focus(*area));
+        .filter(|area| !area.is_empty() && cx.has_key_focus(*area))
+        .map(|area| (area, cx.keyboard_text_ime_dismissed()));
         self.deref.handle_event(cx, event, scope);
-        if let Some(area) = editing
+        if let Some((area, dismissed)) = editing
             && [ids!(stop), ids!(submit), ids!(plus)].into_iter().any(|id| {
                 let button = self.widget(id).area();
                 !button.is_empty() && cx.fingers.is_area_captured(button)
             })
         {
             cx.set_key_focus(area);
+            // Restoring focus after a button press is not a request to undo Back.
+            if dismissed {
+                cx.keyboard.set_text_ime_dismissed();
+            }
         }
         // A thumbnail decoded in the background: draw again so the screen shows it.
         if let Event::Signal = event
@@ -1028,6 +1020,11 @@ impl PromptInput {
         let input = self.text_input(ids!(text_input));
         if input.is_read_only() != locked {
             input.set_is_read_only(cx, locked);
+            if locked {
+                // The receipt owns the draft until delivery is resolved. Do not
+                // accept invisible native edits while Rust cannot commit them.
+                release_focus(cx, input.area());
+            }
         }
         // Text waiting for its answer reads muted, like Kettu's message on its way.
         if self.locked != Some(locked) {
@@ -1080,9 +1077,9 @@ impl PromptInput {
                 "Read-only" => tr!("只读", "Read-only"),
                 _ => label,
             };
-            (label.to_owned(), danger)
+            (label, danger)
         });
-        if self.capsules.mode == shown {
+        if self.capsules.mode.as_ref().map(|(s, danger)| (s.as_str(), *danger)) == shown {
             return;
         }
         if let Some((_, danger)) = mode {
@@ -1104,21 +1101,22 @@ impl PromptInput {
                     .apply_over(cx, live! { draw_text: { color: (ink) } });
             }
         }
-        self.capsules.mode = shown;
+        self.capsules.mode = shown.map(|(s, danger)| (s.to_owned(), danger));
     }
 
     /// The model capsule: the model's name and, muted after it, the reasoning effort.
     pub fn set_model(&mut self, cx: &mut Cx, model: Option<(&str, Option<&str>)>) {
         self.view(ids!(model)).set_visible(cx, model.is_some());
-        let shown = model.map(|(name, effort)| (name.to_owned(), effort.map(|level| match level {
+        let shown = model.map(|(name, effort)| (name, effort.map(|level| match level {
             "Low" => tr!("低", "Low"),
             "Medium" => tr!("中等", "Medium"),
             "High" => tr!("高", "High"),
             "Extra high" | "Xhigh" => tr!("极高", "Extra high"),
             _ => level,
-        }.to_owned())));
-        if self.capsules.model != shown {
-            self.capsules.model = shown;
+        })));
+        let previous = self.capsules.model.as_ref().map(|(name, effort)| (name.as_str(), effort.as_deref()));
+        if previous != shown {
+            self.capsules.model = shown.map(|(name, effort)| (name.to_owned(), effort.map(str::to_owned)));
         }
     }
 
@@ -1232,10 +1230,10 @@ fn fit_labels(width: f64, c: &Capsules, mut measure: impl FnMut(Role, &str) -> f
         room -= MODEL_CHROME + BAR_GAP;
         let model = text::one_line(name, 64);
         let full = measure(Role::Model, &model);
-        if let Some(level) = effort.as_deref().filter(|s| !s.is_empty() && columns_of(s) <= 16) {
-            let cost = 5. + measure(Role::Effort, level);
+        if let Some(level) = effort.as_deref().and_then(control_label) {
+            let cost = 5. + measure(Role::Effort, &level);
             if room - cost >= full.min(76.) {
-                labels.effort = level.to_owned();
+                labels.effort = level;
                 room -= cost;
             }
         }
@@ -1260,12 +1258,33 @@ fn fit_labels(width: f64, c: &Capsules, mut measure: impl FnMut(Role, &str) -> f
         }
     }
     if let Some((mode, _)) = &c.mode
-        && columns_of(mode) <= 16
-        && measure(Role::Mode, mode) + BAR_GAP <= room
+        && let Some(label) = control_label(mode)
+        && measure(Role::Mode, &label) + BAR_GAP <= room
     {
-        labels.mode = mode.clone();
+        labels.mode = label;
     }
     labels
+}
+
+// A host label may contain line breaks. Use the very same single line for
+// measurement and display, without truncating a permission or effort level.
+fn control_label(raw: &str) -> Option<String> {
+    let mut result = String::new();
+    let mut columns = 0;
+    for word in raw.split_whitespace() {
+        if !result.is_empty() {
+            columns += 1;
+            result.push(' ');
+        }
+        for ch in word.chars() {
+            columns += if ch.is_ascii() { 1 } else { 2 };
+            if columns > 16 {
+                return None;
+            }
+            result.push(ch);
+        }
+    }
+    (!result.is_empty()).then_some(result)
 }
 
 fn columns_of(text: &str) -> usize {
@@ -1293,6 +1312,13 @@ fn shorten(text: &str, max: usize) -> String {
     let mut short: String = text.chars().take(max.saturating_sub(1)).collect();
     short.push('…');
     short
+}
+
+fn release_focus(cx: &mut Cx, area: Area) {
+    if !area.is_empty() && cx.has_key_focus(area) {
+        cx.set_key_focus(Area::Empty);
+        cx.hide_text_ime();
+    }
 }
 
 impl PromptInputRef {
@@ -1393,13 +1419,8 @@ impl PromptInputRef {
         self.borrow().map_or(0, |inner| inner.caret())
     }
 
-    /// See [`PromptInput::set_text_at`].
     pub fn release_editor_focus(&self, cx: &mut Cx) {
-        let area = self.text_input(ids!(text_input)).area();
-        if !area.is_empty() && cx.has_key_focus(area) {
-            cx.set_key_focus(Area::Empty);
-            cx.hide_text_ime();
-        }
+        release_focus(cx, self.text_input(ids!(text_input)).area());
     }
 
     pub fn set_text_at(&self, cx: &mut Cx, text: &str, caret: usize) {
@@ -1946,6 +1967,24 @@ mod tests {
     }
 
     #[test]
+    fn host_labels_are_measured_as_the_same_single_line_we_display() {
+        let controls = Capsules {
+            mode: Some(("完全\n访问".into(), true)),
+            model: Some(("A\r\nB".into(), Some("A\nB\tC\nD".into()))),
+            ..Default::default()
+        };
+        let labels = fit_labels(380., &controls, |_, s| {
+            assert!(!s.contains(['\n', '\r', '\t']));
+            columns_of(s) as f64 * 7.
+        });
+        assert_eq!(labels.mode, "完全 访问");
+        assert_eq!(labels.model, "A B");
+        assert_eq!(labels.effort, "A B C D");
+        assert!(control_label("  \n").is_none());
+        assert!(control_label("A very long permission name").is_none());
+    }
+
+    #[test]
     fn compact_controls_show_a_complete_effort_or_just_the_model() {
         let controls = Capsules {
             mode: Some(("完全访问".into(), true)),
@@ -1958,7 +1997,12 @@ mod tests {
         assert_eq!(labels.mode, "完全访问");
         assert_eq!(labels.model, "GPT-6.3-Astra");
         assert_eq!(labels.effort, "中等");
-        let labels = fit_labels(296., &controls, measure);
+        // Rounded advances for the bundled bold model name and two Han glyphs.
+        let labels = fit_labels(296., &controls, |role, _| match role {
+            Role::Model => 90.,
+            Role::Effort => 27.,
+            Role::Mode => 54.,
+        });
         assert!(labels.mode.is_empty());
         assert_eq!(labels.effort, "中等");
         assert_eq!(labels.model, "GPT-6.3-Astra");
@@ -1978,7 +2022,7 @@ mod tests {
             assert!(fit.model.ends_with('…'), "{fit:?}");
             assert!(fit.mode.is_empty());
             let effort = if fit.effort.is_empty() { 0. } else { 5. + measure(Role::Effort, &fit.effort) };
-            assert!(measure(Role::Model, &fit.model) + effort + 218. <= width);
+            assert!(measure(Role::Model, &fit.model) + effort + 214. <= width);
         }
     }
 

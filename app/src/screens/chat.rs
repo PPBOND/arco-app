@@ -492,19 +492,15 @@ pub fn fill_capsules(
         option.is_some_and(|option| changing == Some(option.id.as_str()))
     };
     let name = match roles.model {
-        Some(model) => Some(
-            options::split_model_name(options::current_name(model))
-                .0
-                .to_owned(),
-        ),
-        None if !options.is_empty() => Some(fallback.unwrap_or(tr!("设置", "Settings")).to_owned()),
-        None => fallback.map(str::to_owned),
+        Some(model) => Some(options::split_model_name(options::current_name(model)).0),
+        None if !options.is_empty() => Some(fallback.unwrap_or(tr!("设置", "Settings"))),
+        None => fallback,
     };
     let mut effort = roles.effort.and_then(options::effort_label);
     if busy(roles.model) || busy(roles.effort) {
         effort = Some("…".to_owned());
     }
-    prompt.set_model(cx, name.as_deref().map(|name| (name, effort.as_deref())));
+    prompt.set_model(cx, name.map(|name| (name, effort.as_deref())));
     prompt.set_mode(
         cx,
         roles
@@ -552,7 +548,7 @@ fn in_flight(draft: &Draft) -> bool {
 
 fn delivery_text(draft: &Draft) -> Option<&'static str> {
     Some(match draft.attempt.as_ref()?.delivery {
-        Delivery::Sending => return None,
+        Delivery::Sending => tr!("正在发送，等待电脑确认…", "Sending, waiting for the computer…"),
         Delivery::Unconfirmed | Delivery::Checking => tr!(
             "正在确认电脑是否收到这条消息，不会重复发送。",
             "Checking whether the host received this message. It will not be sent again."
@@ -1238,6 +1234,9 @@ impl ChatScreen {
             placeholder(session, thread, state.is_ready(), resumable).to_string()
         };
         prompt.set_placeholder(cx, &hint);
+        if self.composer.as_ref().is_some_and(|shown| shown.key != thread.id) {
+            prompt.release_editor_focus(cx);
+        }
         if super::bind_composer(&mut self.composer, &thread.id, Some(draft)) {
             prompt.set_text(cx, &draft.text);
         }

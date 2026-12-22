@@ -834,10 +834,14 @@ impl NewThreadScreen {
         };
         prompt.set_placeholder(cx, &hint);
         if let Some(key) = session.new_thread_draft_key() {
+            if self.composer.as_ref().is_some_and(|shown| shown.key != key) {
+                prompt.release_editor_focus(cx);
+            }
             if super::bind_composer(&mut self.composer, &key, form_draft(state)) {
                 prompt.set_text(cx, &draft.text);
             }
         } else if self.composer.take().is_some() {
+            prompt.release_editor_focus(cx);
             prompt.set_text(cx, "");
         }
         prompt.set_attachments(cx, &draft.files, &draft.images);

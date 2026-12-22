@@ -50,7 +50,7 @@ live_design! {
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 let c = self.rect_size * 0.5;
-                sdf.circle(c.x, c.y, 16.0);
+                sdf.circle(c.x, c.y, 17.0);
                 let pressed = vec4(self.base.xyz * 0.92, self.base.w);
                 sdf.fill(mix(self.idle, mix(self.base, pressed, self.down), self.enabled));
                 if self.busy > 0.5 {
@@ -67,7 +67,7 @@ live_design! {
                     sdf.line_to(c.x, c.y + 6.1);
                     sdf.stroke(self.ink, 1.65);
                 } else if self.symbol < 1.5 {
-                    sdf.box(c.x - 4.8, c.y - 4.8, 9.6, 9.6, 1.2);
+                    sdf.box(c.x - 5.5, c.y - 5.5, 11.0, 11.0, 1.5);
                     sdf.fill(self.ink);
                 } else if self.symbol < 2.5 {
                     // The path fill supports convex shapes. Two mirrored halves
@@ -120,8 +120,8 @@ live_design! {
     // at rest (the access mode tints it red when it relaxes safeguards), softly filled while
     // pressed, like Kettu's composer controls.
     ComposerPill = <View> {
-        width: Fit, height: 36
-        padding: {left: 6, right: 6}
+        width: Fit, height: 44
+        padding: {left: 11, right: 11}
         spacing: 4
         align: {y: 0.5}
         cursor: Hand
@@ -134,7 +134,8 @@ live_design! {
             uniform radius: (ARCO_RADIUS_CONTROL)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.radius);
+                // Keep the 44-unit target even when only the shield remains.
+                sdf.box(3.0, 5.0, self.rect_size.x - 6.0, 34.0, self.radius);
                 sdf.fill(mix(self.color, self.press, self.down));
                 return sdf.result;
             }
@@ -157,7 +158,7 @@ live_design! {
     // shield alone.
     ModePill = <ComposerPill> {
         icon = <Icon> {
-            icon_walk: { width: 13, height: 13 }
+            icon_walk: { width: 18, height: 18 }
             draw_icon: { svg_file: dep("crate://self/resources/icons/shield.svg"), color: (ARCO_TEXT2) }
         }
         label_box = <View> {
@@ -173,7 +174,7 @@ live_design! {
     ModelPill = <ComposerPill> {
         padding: {left: 5, right: 5}
         spacing: 4
-        draw_bg: {color: (ARCO_SURFACE_MUTED), radius: 6.0}
+        draw_bg: {radius: 5.0}
         <View> {
             width: Fit, height: Fit
             spacing: 5
@@ -191,16 +192,16 @@ live_design! {
             }
         }
         <View> {
-            width: 9, height: 14
+            width: 12, height: 14
             show_bg: true
             draw_bg: {
                 color: (ARCO_MUTED)
                 fn pixel(self) -> vec4 {
                     let c = self.rect_size * 0.5;
                     let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                    sdf.move_to(c.x - 2.8, c.y - 1.4);
+                    sdf.move_to(c.x - 3.2, c.y - 1.6);
                     sdf.line_to(c.x, c.y + 1.4);
-                    sdf.line_to(c.x + 2.8, c.y - 1.4);
+                    sdf.line_to(c.x + 3.2, c.y - 1.6);
                     sdf.stroke(self.color, 1.15);
                     return sdf.result;
                 }
@@ -324,7 +325,10 @@ live_design! {
     pub PromptInput = {{PromptInput}} {
         width: Fill, height: Fit
         flow: Down, spacing: 4
-        padding: {top: 7, bottom: 5, left: 8, right: 8}
+        padding: {top: 6, bottom: 4, left: 6, right: 6}
+        mode_measure: {text_style: <THEME_FONT_REGULAR> {font_size: (ARCO_SIZE_SECTION)}}
+        name_measure: {text_style: <THEME_FONT_BOLD> {font_size: (ARCO_SIZE_PILL)}}
+        effort_measure: {text_style: <THEME_FONT_REGULAR> {font_size: (ARCO_SIZE_PILL)}}
         show_bg: true
         draw_bg: {
             color: (ARCO_COMPOSER)
@@ -377,8 +381,9 @@ live_design! {
             flow: Down
             text_input = <TextInput> {
                 width: Fill
-                height: Fit { min: 38, max: 148 }
-                padding: {top: 4, bottom: 4, left: 6, right: 6}
+                height: Fit { min: 44, max: 148 }
+                margin: 0
+                padding: {top: 7, bottom: 5, left: 8, right: 8}
                 is_multiline: true
                 autocapitalize: Sentences
                 draw_bg: {
@@ -464,7 +469,7 @@ live_design! {
             padding: {left: 4, right: 4, top: 4, bottom: 0}
             prompt = <PromptInput> {}
             footer = <View> {
-                width: Fill, height: 30
+                width: Fill, height: 32
                 padding: {left: 8, right: 8}
                 spacing: 10
                 align: {y: 0.5}
@@ -682,23 +687,15 @@ impl Widget for ComposerEditor {
 const IMAGE_SLOTS: usize = 4;
 const FILE_SLOTS: usize = 3;
 
-/// Widths of the control row, in layout units, for fitting the capsules' text: the card's
-/// padding, "+", the send button and the separate Stop with their gaps, and what the two
-/// capsules draw besides their text (padding, icons, inner gaps and the gap before them).
-const CARD_PADDING: f64 = 16.0;
-const PLUS_WIDTH: f64 = 44.0;
-const SEND_WIDTH: f64 = 44.0;
-const STOP_WIDTH: f64 = 44.0;
-const MODE_CHROME: f64 = 29.0;
-const MODEL_CHROME: f64 = 29.0;
-/// Columns the access mode and the effort take at most, the fewest the access mode's label
-/// and the effort keep before they go, the fewest the model's name keeps, and the columns of
-/// its name the model asks for before the access mode gives up any.
-const MODE_COLUMNS: usize = 12;
-const MODE_MIN_COLUMNS: usize = 4;
-const EFFORT_COLUMNS: usize = 7;
-const NAME_MIN_COLUMNS: usize = 8;
-const NAME_WANTED_COLUMNS: usize = 14;
+// Fixed widths in the control row above. The spacer is a fourth child of
+// the bar, with a gap on each side. The trailing buttons have no margins.
+const CARD_PADDING: f64 = 12.;
+const PLUS_WIDTH: f64 = 40.;
+const ACTION_WIDTH: f64 = 44.;
+const MODE_WIDTH: f64 = 40.;
+const MODEL_CHROME: f64 = 26.; // 10 padding, 12 chevron, 4 gap
+const BAR_GAP: f64 = 4.;
+
 /// The composer's width before it was first drawn: a narrow phone's card.
 const FALLBACK_WIDTH: f64 = 318.0;
 
@@ -719,6 +716,12 @@ pub struct PromptInput {
 
     #[rust]
     task: Task,
+    #[live]
+    mode_measure: DrawText,
+    #[live]
+    name_measure: DrawText,
+    #[live]
+    effort_measure: DrawText,
     #[rust]
     enabled: bool,
     /// A message is on its way and the text waits, locked, for the answer.
@@ -820,7 +823,26 @@ impl Widget for PromptInput {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        // Makepad buttons claim keyboard focus on press. Tapping a composer
+        // action must not terminate a live composition before the action fires.
+        let editing = match event {
+            Event::MouseDown(_) => true,
+            Event::TouchUpdate(update) => update.touches.iter().any(|p| {
+                matches!(p.state, makepad_platform::event::TouchState::Start)
+            }),
+            _ => false,
+        }
+        .then(|| self.text_input(ids!(text_input)).area())
+        .filter(|area| !area.is_empty() && cx.has_key_focus(*area));
         self.deref.handle_event(cx, event, scope);
+        if let Some(area) = editing
+            && [ids!(stop), ids!(submit), ids!(plus)].into_iter().any(|id| {
+                let button = self.widget(id).area();
+                !button.is_empty() && cx.fingers.is_area_captured(button)
+            })
+        {
+            cx.set_key_focus(area);
+        }
         // A thumbnail decoded in the background: draw again so the screen shows it.
         if let Event::Signal = event
             && self.thumbs.poll(cx)
@@ -851,7 +873,7 @@ impl PromptInput {
         let (base, ink) = match face {
             Face::Idle => (rgba(0x000000, 0.06), rgb(style::ARCO_DISABLED)),
             Face::Send | Face::Busy | Face::Steer | Face::Queue => {
-                (rgb(0x1769D1), rgb(0xFFFFFF))
+                (rgb(style::ARCO_PRIMARY_SOFT), rgb(style::ARCO_PRIMARY_INK))
             }
             Face::Stop => style::stop_colors(),
             Face::StopIdle => (rgb(0xF1F3F6), rgb(0x8F99A6)),
@@ -880,7 +902,7 @@ impl PromptInput {
 
     fn fit_capsules(&mut self, cx: &mut Cx, width: f64) {
         let width = if width > 1.0 { width } else { FALLBACK_WIDTH };
-        let key = width.round() as i64;
+        let key = width.floor() as i64;
         if self
             .fitted
             .as_ref()
@@ -889,35 +911,19 @@ impl PromptInput {
             return;
         }
         let capsules = self.capsules.clone();
-        let fit = fit_columns(width, &capsules);
-        if let Some((label, _)) = &capsules.mode {
-            self.view(ids!(mode.label_box))
-                .set_visible(cx, fit.mode > 0);
-            if fit.mode > 0 {
-                style::set_label(
-                    cx,
-                    &self.label(ids!(mode.label)),
-                    &shorten_words(label, fit.mode),
-                );
-            }
-        }
-        if let Some((name, effort)) = &capsules.model {
-            style::set_label(
-                cx,
-                &self.label(ids!(model.label)),
-                &text::one_line(name, fit.name),
-            );
-            let effort = effort.as_deref().filter(|_| fit.effort > 0);
-            self.view(ids!(model.suffix_box))
-                .set_visible(cx, effort.is_some());
-            if let Some(effort) = effort {
-                style::set_label(
-                    cx,
-                    &self.label(ids!(model.suffix)),
-                    &text::one_line(effort, fit.effort),
-                );
-            }
-        }
+        let labels = fit_labels(width, &capsules, |role, text| {
+            let draw = match role {
+                Role::Mode => &self.mode_measure,
+                Role::Model => &self.name_measure,
+                Role::Effort => &self.effort_measure,
+            };
+            f64::from(draw.layout(cx, 0., 0., None, false, Align::default(), text).size_in_lpxs.width).ceil()
+        });
+        self.view(ids!(mode.label_box)).set_visible(cx, !labels.mode.is_empty());
+        self.view(ids!(model.suffix_box)).set_visible(cx, !labels.effort.is_empty());
+        style::set_label(cx, &self.label(ids!(mode.label)), &labels.mode);
+        style::set_label(cx, &self.label(ids!(model.label)), &labels.model);
+        style::set_label(cx, &self.label(ids!(model.suffix)), &labels.effort);
         self.fitted = Some((key, capsules));
     }
 
@@ -1194,110 +1200,74 @@ impl PromptInput {
     }
 }
 
-/// Columns of text each capsule may take. An access mode of 0 columns shows its shield alone.
-#[derive(Debug, PartialEq, Eq)]
-struct Fit {
-    mode: usize,
-    name: usize,
-    effort: usize,
+#[derive(Clone, Copy)]
+enum Role {
+    Mode,
+    Model,
+    Effort,
 }
 
-/// Splits the control row's room between the access mode, the model's name and the effort.
-/// The access mode's label gives back columns, down to [`MODE_MIN_COLUMNS`], until the model
-/// shows its name (up to [`NAME_WANTED_COLUMNS`]) and its effort; when even the shortest label
-/// leaves the name fewer than [`NAME_MIN_COLUMNS`], the shield stays alone. Then the effort,
-/// and the name takes the rest.
-fn fit_columns(width: f64, capsules: &Capsules) -> Fit {
-    let mut room = width - CARD_PADDING - SEND_WIDTH - MODEL_CHROME;
-    if capsules.plus {
-        room -= PLUS_WIDTH;
+#[derive(Default, Debug)]
+struct Labels {
+    mode: String,
+    model: String,
+    effort: String,
+}
+
+/// Fit the actual font advances. Always reserve both actions and the permission
+/// icon. Keep settings readable as whole labels and ellipsize only the model.
+fn fit_labels(width: f64, c: &Capsules, mut measure: impl FnMut(Role, &str) -> f64) -> Labels {
+    let mut room = width - CARD_PADDING - ACTION_WIDTH - 2.; // pixel rounding
+    if c.stop {
+        room -= ACTION_WIDTH;
     }
-    if capsules.stop {
-        room -= STOP_WIDTH;
+    if c.plus {
+        room -= PLUS_WIDTH + BAR_GAP;
     }
-    let (wanted_name, wanted_effort) = match &capsules.model {
-        Some((name, effort)) => (
-            columns_of(name).clamp(NAME_MIN_COLUMNS, NAME_WANTED_COLUMNS),
-            effort
-                .as_deref()
-                .map_or(0, |effort| columns_of(effort).min(EFFORT_COLUMNS)),
-        ),
-        None => (NAME_MIN_COLUMNS, 0),
-    };
-    let effort_room = if wanted_effort > 0 {
-        wanted_effort + 1
-    } else {
-        0
-    };
-    let needed = wanted_name + effort_room;
-    // The model's columns once the access mode takes `mode` columns of label.
-    let model_columns = |mode: usize| {
-        let label = if mode > 0 {
-            // CJK labels occupy one em per ideograph (two columns).
-            let cell = if capsules.mode.as_ref().is_some_and(|(name,_)| !name.is_ascii()) {10.1 * 4.0 / 6.0} else {column_width(10.1)};
-            mode as f64 * cell + 4.0
+    if c.mode.is_some() {
+        room -= MODE_WIDTH + BAR_GAP;
+    }
+    let mut labels = Labels::default();
+    if let Some((name, effort)) = &c.model {
+        room -= MODEL_CHROME + BAR_GAP;
+        let model = text::one_line(name, 64);
+        let full = measure(Role::Model, &model);
+        if let Some(level) = effort.as_deref().filter(|s| !s.is_empty() && columns_of(s) <= 16) {
+            let cost = 5. + measure(Role::Effort, level);
+            if room - cost >= full.min(76.) {
+                labels.effort = level.to_owned();
+                room -= cost;
+            }
+        }
+        if full <= room {
+            labels.model = model;
+            room -= full;
         } else {
-            0.0
-        };
-        let taken = if capsules.mode.is_some() {
-            MODE_CHROME + label
-        } else {
-            0.0
-        };
-        text::columns((room - taken).max(0.0), 10.0)
-    };
-    let mut mode = match &capsules.mode {
-        Some((label, _)) => columns_of(label).min(MODE_COLUMNS),
-        None => 0,
-    };
-    while mode > MODE_MIN_COLUMNS && model_columns(mode) < needed {
-        mode -= 1;
+            // Bound the search even for a host-supplied name of arbitrary length.
+            let mut lo = 0;
+            let mut hi = columns_of(&model);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let candidate = text::one_line(&model, mid);
+                if measure(Role::Model, &candidate) <= room {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            labels.model = text::one_line(&model, lo);
+            return labels;
+        }
     }
-    if mode > 0 && (model_columns(mode) < NAME_MIN_COLUMNS
-        || (mode <= MODE_MIN_COLUMNS && model_columns(mode) < needed)
-        || capsules.mode.as_ref().is_some_and(|(label,_)| !label.is_ascii() && columns_of(label)>mode)) {
-        mode = 0;
+    if let Some((mode, _)) = &c.mode
+        && columns_of(mode) <= 16
+        && measure(Role::Mode, mode) + BAR_GAP <= room
+    {
+        labels.mode = mode.clone();
     }
-    let total = model_columns(mode);
-    let effort = wanted_effort.min(total.saturating_sub(NAME_MIN_COLUMNS + 1));
-    let effort = if effort < wanted_effort || (capsules.stop && total < needed) {
-        0
-    } else {
-        effort
-    };
-    let name = total
-        .saturating_sub(if effort > 0 { effort + 1 } else { 0 })
-        .max(MODE_MIN_COLUMNS);
-    Fit { mode, name, effort }
+    labels
 }
 
-/// `text` in at most `columns`, cut after its last whole word that fits with the ellipsis, as
-/// "Workspace…" for "Workspace write"; without such a word, cut where it reaches the edge.
-fn shorten_words(text: &str, columns: usize) -> String {
-    let text = text.trim();
-    if columns_of(text) <= columns {
-        return text.to_owned();
-    }
-    let mut used = 0;
-    let mut cut = None;
-    for (index, ch) in text.char_indices() {
-        if ch == ' ' {
-            cut = Some(index);
-        }
-        used += if ch.is_ascii() { 1 } else { 2 };
-        if used + 1 > columns {
-            break;
-        }
-    }
-    match cut {
-        Some(index) if columns_of(&text[..index]) >= MODE_MIN_COLUMNS => {
-            format!("{}…", text[..index].trim_end())
-        }
-        _ => text::one_line(text, columns),
-    }
-}
-
-/// How many columns `text` takes, a wide character counting two, as [`text::one_line`] counts.
 fn columns_of(text: &str) -> usize {
     text.trim()
         .chars()
@@ -1951,61 +1921,65 @@ mod tests {
     }
 
     #[test]
-    fn the_capsules_share_the_row_and_drop_the_effort_first() {
-        let capsules = |model: &str, stop: bool| Capsules {
-            mode: Some(("Workspace write".into(), false)),
-            model: Some((model.into(), Some("High".into()))),
-            plus: true,
-            stop,
-        };
-        // A 360-unit phone: the access mode gives up columns so a long name and the effort fit.
-        let phone = fit_columns(334.0, &capsules("claude-opus-4-5", false));
-        assert_eq!(phone.effort, 4, "{phone:?}");
-        assert_eq!(phone.mode, 0, "{phone:?}");
-        assert!(phone.name >= "claude-opus-4-5".len(), "{phone:?}");
-        assert!(phone.name >= NAME_MIN_COLUMNS, "{phone:?}");
-        // A short name leaves the access mode most of its label on a wider phone.
-        let wide = fit_columns(386.0, &capsules("Opus 4.5", false));
-        assert!(wide.mode >= 10, "{wide:?}");
-        assert!(wide.name >= 8 && wide.effort == 4, "{wide:?}");
-        // With Stop beside the send button the row drops the effort, then the mode's label.
-        let narrow = fit_columns(300.0, &capsules("claude-opus-4-5", true));
-        assert_eq!((narrow.mode, narrow.effort), (0, 0), "{narrow:?}");
-        assert!(narrow.name >= NAME_MIN_COLUMNS, "{narrow:?}");
-        // Without an effort or an access mode the name takes the whole room.
-        let bare = Capsules {
-            mode: None,
-            model: Some(("Opus".into(), None)),
-            plus: false,
-            stop: false,
-        };
-        let bare = fit_columns(334.0, &bare);
-        assert_eq!((bare.mode, bare.effort), (0, 0));
-        assert!(bare.name > wide.name, "{bare:?}");
+    fn running_composer_reserves_both_actions_in_both_languages() {
+        let measure = |_: Role, s: &str| columns_of(s) as f64 * 7.;
+        for (mode, level) in [("完全访问", "高"), ("Full access", "High")] {
+            let mut controls = Capsules {
+                mode: Some((mode.into(), true)),
+                model: Some(("GPT-6.3-Astra".into(), Some(level.into()))),
+                plus: true,
+                stop: true,
+            };
+            let running = fit_labels(366., &controls, measure);
+            assert_eq!(running.model, "GPT-6.3-Astra");
+            assert_eq!(running.effort, level);
+            assert!(running.mode.is_empty());
+            let narrow = fit_labels(296., &controls, measure);
+            assert!(!narrow.model.is_empty());
+            assert!(narrow.effort.is_empty());
+            controls.stop = false;
+            let wide = fit_labels(420., &controls, measure);
+            assert_eq!(wide.mode, mode);
+            assert_eq!(wide.effort, level);
+            assert_eq!(wide.model, "GPT-6.3-Astra");
+        }
     }
 
     #[test]
-    fn medium_and_a_full_model_name_fit_on_a_phone() {
+    fn compact_controls_show_a_complete_effort_or_just_the_model() {
         let controls = Capsules {
             mode: Some(("完全访问".into(), true)),
             model: Some(("GPT-6.3-Astra".into(), Some("中等".into()))),
             plus: true,
             stop: false,
         };
-        let fit = fit_columns(356., &controls);
-        assert_eq!(fit.effort, 4);
-        assert!(fit.name >= "GPT-6.3-Astra".len());
-        assert_eq!(fit.mode, 8);
+        let measure = |_: Role, text: &str| columns_of(text) as f64 * 6.5;
+        let labels = fit_labels(356., &controls, measure);
+        assert_eq!(labels.mode, "完全访问");
+        assert_eq!(labels.model, "GPT-6.3-Astra");
+        assert_eq!(labels.effort, "中等");
+        let labels = fit_labels(296., &controls, measure);
+        assert!(labels.mode.is_empty());
+        assert_eq!(labels.effort, "中等");
+        assert_eq!(labels.model, "GPT-6.3-Astra");
     }
 
     #[test]
-    fn a_short_label_ends_after_a_whole_word() {
-        assert_eq!(shorten_words("Workspace write", 12), "Workspace…");
-        assert_eq!(shorten_words("Bypass permissions", 12), "Bypass…");
-        assert_eq!(shorten_words("Accept edits", 12), "Accept edits");
-        // A first word too long for the room is cut where it reaches the edge.
-        assert_eq!(shorten_words("Workspace write", 6), "Works…");
-        assert_eq!(shorten_words("只读模式", 6), "只读…");
+    fn a_wide_model_never_pushes_the_stop_button_offscreen() {
+        let controls = Capsules {
+            mode: Some(("Workspace write".into(), false)),
+            model: Some(("W".repeat(500), Some("Medium".into()))),
+            plus: true,
+            stop: true,
+        };
+        let measure = |_: Role, s: &str| s.chars().count() as f64 * 13.;
+        for width in [296., 334., 366., 386.] {
+            let fit = fit_labels(width, &controls, measure);
+            assert!(fit.model.ends_with('…'), "{fit:?}");
+            assert!(fit.mode.is_empty());
+            let effort = if fit.effort.is_empty() { 0. } else { 5. + measure(Role::Effort, &fit.effort) };
+            assert!(measure(Role::Model, &fit.model) + effort + 218. <= width);
+        }
     }
 
     #[test]

@@ -21,13 +21,27 @@ cannot update the Rust crates resolved by the app.
 
 An editor epoch changes on focus or explicit replacement of focused text. An edit
 revision orders Android snapshots within that epoch. A delayed selection or text
-echo may only apply to the same revision. Android selection offsets use UTF-16.
+echo may only apply to the same revision and outside an active batch. Android
+selection offsets use UTF-16. A locked draft releases its editor. Reopening
+creates a separate buffer before the IME can publish new edits.
+
+Run the callback-order regression checks with Python 3 and JDK 17 after applying
+both patches. These checks use the patched Java methods with in-memory stand-ins
+for the Android services and JNI, so device checks are still necessary.
+
+```sh
+python3 android/test_ime.py "$WORK/makepad"
+```
 
 For device verification, switch between chat, search and a new conversation. Compose
 Chinese with suggestions while replies stream, select and replace an emoji, insert
 a multiline paste, hide the keyboard with Back and tap again. Confirm that text,
 caret and selection survive scrolling and that a new draft never inherits the old
-field's composition. Use synthetic samples and never log the editable buffer.
+field's composition. Switch directly from Find to the composer and check that
+one tap opens it. After Back, cancel a press on Stop and verify the keyboard
+stays hidden. Delay a send reply and test both acceptance and refusal. While
+the receipt is unresolved, the editor must be inactive. Once it unlocks,
+typing must start from exactly the visible text. Use synthetic samples and never log the editable buffer.
 
 ### Font atlas uploads
 

@@ -1,5 +1,5 @@
 diff --git a/platform/src/os/linux/android/android.rs b/platform/src/os/linux/android/android.rs
-index dfcec47..5cb4415 100644
+index dfcec47..3d43185 100644
 --- a/platform/src/os/linux/android/android.rs
 +++ b/platform/src/os/linux/android/android.rs
 @@ -359,4 +359,6 @@ impl Cx {
@@ -26,7 +26,7 @@ index dfcec47..5cb4415 100644
 +                revision,
                  full_text,
                  selection_start,
-@@ -596,4 +601,10 @@ impl Cx {
+@@ -596,7 +601,17 @@ impl Cx {
                  composing_end,
              } => {
 +                if epoch != self.os.ime_epoch || revision <= self.os.ime_revision {
@@ -37,7 +37,15 @@ index dfcec47..5cb4415 100644
 +                self.os.ime_revision = revision;
                  // Convert UTF-16 indices from Java to character offsets
                  let sel_start = CharOffset::from_utf16_index(&full_text, selection_start as usize);
-@@ -1009,5 +1020,17 @@ impl Cx {
+-                let sel_end = CharOffset::from_utf16_index(&full_text, selection_end as usize);
++                let sel_end = if selection_start == selection_end {
++                    sel_start
++                } else {
++                    CharOffset::from_utf16_index(&full_text, selection_end as usize)
++                };
+ 
+                 // Convert composing region from Java's -1 convention to Option<Range>
+@@ -1009,5 +1024,18 @@ impl Cx {
      }
  
 +    // A new editor or an explicit draft replacement invalidates the previous
@@ -49,28 +57,31 @@ index dfcec47..5cb4415 100644
 +    }
 +
      fn handle_platform_ops(&mut self) -> EventFlow {
-+        // The stack drains newest first. Never replay an older selection or
-+        // visibility request after its replacement in the same event.
++        // Resolve the final focus first. An old editor may request a hide
++        // after the new editor already requested a show in the same dispatch.
 +        let mut synced = false;
-+        let mut visibility = false;
++        let mut show = None;
++        let mut hide = false;
          while let Some(op) = self.platform_ops.pop() {
              match op {
-@@ -1044,5 +1067,6 @@ impl Cx {
+@@ -1043,29 +1071,21 @@ impl Cx {
+                     self.os.timers.timers.remove(&timer_id);
                  },
-                 CxOsOp::ShowTextIME(_area, _pos, config) => {
+-                CxOsOp::ShowTextIME(_area, _pos, config) => {
 -                    //self.os.keyboard_trigger_position = area.get_clipped_rect(self).pos;
-+                    if visibility { continue; }
-+                    visibility = true;
-                     unsafe {
-                         android_jni::to_java_configure_keyboard(&config);
-@@ -1051,21 +1075,15 @@ impl Cx {
+-                    unsafe {
+-                        android_jni::to_java_configure_keyboard(&config);
+-                        android_jni::to_java_show_keyboard(true);
++                CxOsOp::ShowTextIME(area, _, config) => {
++                    if show.is_none() && !area.is_empty() && self.has_key_focus(area) {
++                        show = Some(config);
+                     }
                  },
-                 CxOsOp::HideTextIME => {
+-                CxOsOp::HideTextIME => {
 -                    //self.os.keyboard_visible = false;
-+                    if visibility { continue; }
-+                    visibility = true;
-                     unsafe {android_jni::to_java_show_keyboard(false);}
-                 },
+-                    unsafe {android_jni::to_java_show_keyboard(false);}
+-                },
++                CxOsOp::HideTextIME => hide = true,
                  CxOsOp::SyncImeState { text, selection, composition: _ } => {
 -                    // ECHO PREVENTION: Sync Rust's authoritative text state to Java.
 -                    // This is called from text_input.rs update_ime_context() when:
@@ -85,12 +96,33 @@ index dfcec47..5cb4415 100644
 +                    synced = true;
                      // Convert CharOffset to UTF-16 indices for Java
                      let sel_start_utf16 = selection.start.to_utf16_index(&text) as i32;
-                     let sel_end_utf16 = selection.end.to_utf16_index(&text) as i32;
+-                    let sel_end_utf16 = selection.end.to_utf16_index(&text) as i32;
 -                    unsafe {android_jni::to_java_update_ime_text_state(&text, sel_start_utf16, sel_end_utf16);}
++                    let sel_end_utf16 = if selection.start == selection.end {
++                        sel_start_utf16
++                    } else {
++                        selection.end.to_utf16_index(&text) as i32
++                    };
 +                    unsafe {android_jni::to_java_update_ime_text_state(&text, sel_start_utf16, sel_end_utf16, self.os.ime_epoch, self.os.ime_revision);}
                  },
                  CxOsOp::CopyToClipboard(content) => {
-@@ -1292,4 +1310,7 @@ impl Default for CxOs {
+@@ -1166,4 +1186,15 @@ impl Cx {
+             }
+         }
++        // The Java queue must receive the new editor snapshot before a show.
++        if let Some(config) = show {
++            self.clear_keyboard_text_ime_dismissed();
++            unsafe {
++                android_jni::to_java_configure_keyboard(&config);
++                android_jni::to_java_show_keyboard(true);
++            }
++        } else if hide {
++            self.begin_ime_epoch();
++            unsafe { android_jni::to_java_show_keyboard(false); }
++        }
+         EventFlow::Poll
+     }
+@@ -1292,4 +1323,7 @@ impl Default for CxOs {
              dpi_factor: 1.5,
              keyboard_closed: 0.0,
 +            ime_open: false,
@@ -98,7 +130,7 @@ index dfcec47..5cb4415 100644
 +            ime_revision: 0,
              media: CxAndroidMedia::default(),
              display: None,
-@@ -1325,4 +1346,7 @@ pub struct CxOs {
+@@ -1325,4 +1359,7 @@ pub struct CxOs {
      pub dpi_factor: f64,
      pub keyboard_closed: f64,
 +    ime_open: bool,
@@ -162,19 +194,20 @@ index ae71870..93c4cc8 100644
      );
  
 diff --git a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
-index 03f541f..3cb95fc 100644
+index 03f541f..922961b 100644
 --- a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
 +++ b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
-@@ -91,4 +91,27 @@ class MakepadSurface
+@@ -91,4 +91,28 @@ class MakepadSurface
      // IME InputConnection for handling composition text
      private MakepadInputConnection mInputConnection;
++    private boolean editorActive;
 +    private long editorEpoch;
 +    private long editRevision;
 +    private int lastStart, lastEnd, lastComposingStart, lastComposingEnd;
 +    private String lastEdit;
 +
 +    boolean currentConnection(MakepadInputConnection connection) {
-+        return connection == mInputConnection;
++        return editorActive && connection == mInputConnection;
 +    }
 +
 +    void publishEdit(int start, int end, int composingStart, int composingEnd) {
@@ -193,7 +226,20 @@ index 03f541f..3cb95fc 100644
 +
  
      // Shared Editable buffer for IME - this is the source of truth for Java side
-@@ -335,6 +358,9 @@ class MakepadSurface
+@@ -156,4 +180,12 @@ class MakepadSurface
+ 
+ 
++    @Override
++    public boolean onKeyPreIme(int keyCode, KeyEvent event) {
++        if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_DOWN) {
++            ((MakepadActivity) getContext()).cancelKeyboardRetry();
++        }
++        return super.onKeyPreIme(keyCode, event);
++    }
++
+     public MakepadSurface(Context context){
+         super(context);
+@@ -335,6 +367,9 @@ class MakepadSurface
              if (character == 0) {
                  String characters = event.getCharacters();
 -                if (characters != null && characters.length() >= 0) {
@@ -205,7 +251,13 @@ index 03f541f..3cb95fc 100644
 +                    character = characters.codePointAt(0);
                  }
              }
-@@ -477,4 +503,10 @@ class MakepadSurface
+@@ -359,4 +394,5 @@ class MakepadSurface
+     @Override
+     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
++        if (!editorActive) return null;
+         int inputType = InputType.TYPE_CLASS_TEXT;
+ 
+@@ -477,4 +513,10 @@ class MakepadSurface
  
          // Create InputConnection with fullEditor=true since we have an Editable
 +        // An old connection can still receive finishComposingText after a restart.
@@ -216,24 +268,24 @@ index 03f541f..3cb95fc 100644
 +        }
          mInputConnection = new MakepadInputConnection(this, true);
  
-@@ -508,20 +540,18 @@ class MakepadSurface
+@@ -507,39 +549,46 @@ class MakepadSurface
+     }
  
++    // A retired connection keeps its own Editable until Android releases it.
++    // Never reuse that object for another draft, including empty-to-empty switches.
++    void retireEditor() {
++        editorActive = false;
++        mInputConnection = null;
++        lastEdit = null;
++        mEditable = new SpannableStringBuilder();
++        Selection.setSelection(mEditable, 0);
++    }
++
      // Called from Rust to update text state (for programmatic changes, not IME input)
 -    public void updateImeTextState(String fullText, int selStart, int selEnd) {
-+    public void updateImeTextState(String fullText, int selStart, int selEnd,
-+                                   long epoch, long revision) {
-+        // A newer keystroke may have arrived while this update waited on the UI queue.
-+        if (epoch < editorEpoch) return;
-+        boolean replace = editorEpoch != epoch;
-+        if (!replace && revision != editRevision) return;
-+        if (replace) {
-+            editorEpoch = epoch;
-+            editRevision = 0;
-+        }
-+        lastEdit = null;
-         String currentText = mEditable.toString();
-         boolean textChanged = !currentText.equals(fullText);
- 
+-        String currentText = mEditable.toString();
+-        boolean textChanged = !currentText.equals(fullText);
+-
 -        // ECHO PREVENTION: Check if this is Rust echoing back text we recently sent.
 -        // This happens because:
 -        //   1. Java sends text to Rust via onImeTextStateChanged
@@ -244,34 +296,55 @@ index 03f541f..3cb95fc 100644
 -            if (mInputConnection.wasRecentlySentToRust(fullText)) {
 -                return;  // Stale echo - ignore to prevent rollback
 -            }
--        }
++    public void updateImeTextState(String fullText, int selStart, int selEnd,
++                                   long epoch, long revision) {
++        // A newer keystroke may have arrived while this update waited on the UI queue.
++        if (epoch < editorEpoch) return;
++        int length = fullText.length();
++        selStart = Math.max(0, Math.min(selStart, length));
++        selEnd = Math.max(selStart, Math.min(selEnd, length));
++        if (epoch != editorEpoch) {
++            // Detach before restartInput: Android may finish the previous batch
++            // synchronously or deliver its callbacks after the new field is live.
++            mInputConnection = null;
++            editorEpoch = epoch;
++            editRevision = 0;
++            editorActive = true;
++            lastEdit = null;
++            mEditable = new SpannableStringBuilder(fullText);
++            Selection.setSelection(mEditable, selStart, selEnd);
++            InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
++            if (imm != null) imm.restartInput(this);
++            return;
+         }
 -
-         // Clamp selection
-         int textLen = textChanged ? fullText.length() : currentText.length();
-@@ -529,15 +559,13 @@ class MakepadSurface
-         selEnd = Math.max(selStart, Math.min(selEnd, textLen));
- 
+-        // Clamp selection
+-        int textLen = textChanged ? fullText.length() : currentText.length();
+-        selStart = Math.max(0, Math.min(selStart, textLen));
+-        selEnd = Math.max(selStart, Math.min(selEnd, textLen));
+-
 -        if (textChanged) {
 -            // Text content changed - update Editable and notify IME
-+        if (textChanged || replace) {
-+            boolean composing = BaseInputConnection.getComposingSpanStart(mEditable) >= 0;
++        if (!editorActive || revision != editRevision) return;
++        // A batch mutates the Editable before endBatchEdit publishes its revision.
++        // The final snapshot also restores the selection if this sync was skipped.
++        lastEdit = null;
++        if (mInputConnection != null && mInputConnection.inBatchEdit()) return;
++        if (!fullText.contentEquals(mEditable)) {
              BaseInputConnection.removeComposingSpans(mEditable);
--            mEditable.replace(0, mEditable.length(), fullText);
-+            if (textChanged) mEditable.replace(0, mEditable.length(), fullText);
+             mEditable.replace(0, mEditable.length(), fullText);
              Selection.setSelection(mEditable, selStart, selEnd);
--
+ 
 -            // ECHO PREVENTION: Clear the sent buffer after applying Rust's authoritative
 -            // state update. This ensures the next text we send to Rust won't be incorrectly
 -            // detected as an echo. Only clear here, NOT in recordSentToRust().
 -            if (mInputConnection != null) {
 -                mInputConnection.clearRecentSentBuffer();
-+            if (replace && composing && mInputConnection != null) {
-+                // Only an external draft replacement can end a live composition here.
-+                InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
-+                if (imm != null) imm.restartInput(this);
-             }
- 
-@@ -967,17 +995,36 @@ public class MakepadActivity
+-            }
+-
+             // Notify IME of text change without restarting input
+             // restartInput() destroys composition state and causes IME flicker;
+@@ -967,18 +1016,43 @@ public class MakepadActivity
      }
  
 +    private boolean keyboardRequested;
@@ -286,6 +359,11 @@ index 03f541f..3cb95fc 100644
 +        }
 +    };
 +
++    void cancelKeyboardRetry() {
++        keyboardRequested = false;
++        if (view != null) view.removeCallbacks(retryKeyboard);
++    }
++
      public void showKeyboard(final boolean show) {
          runOnUiThread(new Runnable() {
 -            @Override
@@ -299,26 +377,27 @@ index 03f541f..3cb95fc 100644
 -                    imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT);
 -                } else {
 -                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
--                    if (imm != null) imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
 +                InputMethodManager imm = (InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE);
-+                if (imm == null) return;
-+                keyboardRequested = show;
++                cancelKeyboardRetry();
 +                if (!show) {
-+                    view.removeCallbacks(retryKeyboard);
-+                    imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
++                    view.retireEditor();
+                     if (imm != null) imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
 +                    return;
 +                }
-+                WindowInsets insets = view.getRootWindowInsets();
-+                if (view.hasFocus() && insets != null && insets.isVisible(WindowInsets.Type.ime())
-+                        && imm.isActive(view)) return;
-+                if ((!view.hasFocus() && !view.requestFocus())
-+                        || !imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)) {
-+                    if (view.isAttachedToWindow() && !view.getHandler().hasCallbacks(retryKeyboard)) {
-+                        view.postDelayed(retryKeyboard, 60);
-+                    }
++                if (imm == null) return;
++                keyboardRequested = true;
++                // Only a new focus or an explicit tap asks to open. Insets can
++                // still report visible while Back is animating the keyboard out.
++                boolean focused = view.hasFocus() || view.requestFocus();
++                if (focused) {
++                    WindowInsetsController bars = getWindow().getInsetsController();
++                    if (bars != null) bars.show(WindowInsets.Type.ime());
++                    imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT);
                  }
++                if (view.isAttachedToWindow()) view.postDelayed(retryKeyboard, 120);
              }
-@@ -988,10 +1035,11 @@ public class MakepadActivity
+         });
+@@ -988,10 +1062,11 @@ public class MakepadActivity
      // Note: This should only be called for programmatic text changes (e.g., clear button),
      // NOT during normal IME input (which flows Java→Rust via onImeTextStateChanged)
 -    public void updateImeTextState(final String fullText, final int selStart, final int selEnd) {
@@ -333,7 +412,7 @@ index 03f541f..3cb95fc 100644
                  }
              }
 diff --git a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadInputConnection.java b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadInputConnection.java
-index 72e5273..3e10fdb 100644
+index 72e5273..1e20263 100644
 --- a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadInputConnection.java
 +++ b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadInputConnection.java
 @@ -31,25 +31,10 @@ public class MakepadInputConnection extends BaseInputConnection {
@@ -371,7 +450,7 @@ index 72e5273..3e10fdb 100644
 +        Editable editable = getEditable();
  
          switch (inputMode) {
-@@ -104,9 +89,9 @@ public class MakepadInputConnection extends BaseInputConnection {
+@@ -104,13 +89,18 @@ public class MakepadInputConnection extends BaseInputConnection {
      }
  
 -    // Return the shared Editable from surface - this is the key change!
@@ -381,36 +460,51 @@ index 72e5273..3e10fdb 100644
      public Editable getEditable() {
 -        return mSurface.getEditable();
 +        return buffer;
++    }
++
++    boolean inBatchEdit() {
++        return mBatchEditNestCount > 0;
      }
  
-@@ -124,4 +109,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+     @Override
+     public boolean beginBatchEdit() {
++        if (!mSurface.currentConnection(this)) return false;
+         mBatchEditNestCount++;
+         return true;
+@@ -124,4 +114,5 @@ public class MakepadInputConnection extends BaseInputConnection {
          // Notify Rust when batch edit completes
          if (mBatchEditNestCount == 0) {
 +            notifyImeOfSelectionUpdate();
              notifyRustOfTextState();
          }
-@@ -133,5 +119,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+@@ -133,5 +124,5 @@ public class MakepadInputConnection extends BaseInputConnection {
          if (request == null) return null;
  
 -        Editable editable = mSurface.getEditable();
 +        Editable editable = getEditable();
  
          // Remember request if monitoring
-@@ -154,5 +140,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+@@ -154,5 +145,5 @@ public class MakepadInputConnection extends BaseInputConnection {
          // Let BaseInputConnection handle span management on Editable
          boolean result = super.setComposingRegion(start, end);
 -        // Don't notify Rust here - wait for actual text change
 +        if (result && mBatchEditNestCount == 0) notifyRustOfTextState();
          return result;
      }
-@@ -175,5 +161,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+@@ -169,4 +160,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+ 
+     private void sendCursorUpdate() {
++        if (!mSurface.currentConnection(this)) return;
+         if (mCursorUpdateMode == 0) return;
+ 
+@@ -175,5 +167,5 @@ public class MakepadInputConnection extends BaseInputConnection {
          if (imm == null) return;
  
 -        Editable editable = mSurface.getEditable();
 +        Editable editable = getEditable();
  
          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-@@ -189,9 +175,10 @@ public class MakepadInputConnection extends BaseInputConnection {
+@@ -189,9 +181,10 @@ public class MakepadInputConnection extends BaseInputConnection {
      // Notify IME of current cursor and composition state
      void notifyImeOfSelectionUpdate() {
 +        if (!mSurface.currentConnection(this) || mBatchEditNestCount != 0) return;
@@ -422,7 +516,7 @@ index 72e5273..3e10fdb 100644
 +        Editable editable = getEditable();
          int selStart = Selection.getSelectionStart(editable);
          int selEnd = Selection.getSelectionEnd(editable);
-@@ -203,17 +190,10 @@ public class MakepadInputConnection extends BaseInputConnection {
+@@ -203,17 +196,10 @@ public class MakepadInputConnection extends BaseInputConnection {
      // Notify Rust of current text state
      private void notifyRustOfTextState() {
 -        Editable editable = mSurface.getEditable();
@@ -446,27 +540,51 @@ index 72e5273..3e10fdb 100644
 +                BaseInputConnection.getComposingSpanEnd(buffer));
      }
  
-@@ -277,5 +257,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+@@ -238,4 +224,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+     @Override
+     public boolean setComposingText(CharSequence text, int newCursorPosition) {
++        if (!mSurface.currentConnection(this)) return false;
+         // Let BaseInputConnection handle the Editable manipulation
+         boolean result = super.setComposingText(text, newCursorPosition);
+@@ -254,4 +241,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+     @Override
+     public boolean commitText(CharSequence text, int newCursorPosition) {
++        if (!mSurface.currentConnection(this)) return false;
+         // Filter input based on input mode (e.g., prevent emojis in numeric fields)
+         CharSequence filtered = filterInput(text);
+@@ -277,5 +265,5 @@ public class MakepadInputConnection extends BaseInputConnection {
      @Override
      public boolean finishComposingText() {
 -        Editable editable = mSurface.getEditable();
 +        Editable editable = getEditable();
          boolean hadComposition = BaseInputConnection.getComposingSpanStart(editable) >= 0;
  
-@@ -329,5 +309,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+@@ -329,5 +317,5 @@ public class MakepadInputConnection extends BaseInputConnection {
      @Override
      public boolean setSelection(int start, int end) {
 -        Editable editable = mSurface.getEditable();
 +        Editable editable = getEditable();
  
          // Short-circuit if already at this selection (prevents Samsung keyboard loop)
-@@ -368,5 +348,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+@@ -360,4 +348,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+     @Override
+     public boolean sendKeyEvent(KeyEvent event) {
++        if (!mSurface.currentConnection(this)) return false;
+         // Intercept DELETE key events and translate to deleteSurroundingTextInCodePoints()
+         // This is needed for Samsung keyboard delete which uses sendKeyEvent() instead of deleteSurroundingText()
+@@ -368,5 +357,5 @@ public class MakepadInputConnection extends BaseInputConnection {
          if (event.getAction() == KeyEvent.ACTION_DOWN) {
              int keyCode = event.getKeyCode();
 -            Editable editable = mSurface.getEditable();
 +            Editable editable = getEditable();
  
              if (keyCode == KeyEvent.KEYCODE_DEL) {
+@@ -415,4 +404,5 @@ public class MakepadInputConnection extends BaseInputConnection {
+     @Override
+     public boolean performEditorAction(int actionCode) {
++        if (!mSurface.currentConnection(this)) return false;
+         // Handle editor actions (Done, Go, Search, Send, Next)
+         // These are triggered when user presses the action button on the soft keyboard
 diff --git a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java
 index d38a525..a09e96f 100644
 --- a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java
@@ -481,10 +599,40 @@ index d38a525..a09e96f 100644
      );
  
 diff --git a/widgets/src/text_input.rs b/widgets/src/text_input.rs
-index 4d78162..5ecdc75 100644
+index 4d78162..0496ac2 100644
 --- a/widgets/src/text_input.rs
 +++ b/widgets/src/text_input.rs
-@@ -1434,5 +1434,11 @@ impl Widget for TextInput {
+@@ -829,17 +829,16 @@ impl TextInput {
+         use crate::makepad_platform::event::keyboard::CharOffset;
+ 
+-        // Convert byte indices to character offsets
+-        let sel_start_chars = self.text[..self.selection.start().index].chars().count();
+-        let sel_end_chars = self.text[..self.selection.end().index].chars().count();
+-
+-        // Only send if state actually changed from what we last sent
+-        // This prevents the sync loop where IME sends state → we echo it back → IME gets confused
+-        if self.text != self.last_sent_ime_text
+-            || self.selection.start().index != self.last_sent_ime_sel_start
+-            || self.selection.end().index != self.last_sent_ime_sel_end
+-        {
+-            self.last_sent_ime_text = self.text.clone();
+-            self.last_sent_ime_sel_start = self.selection.start().index;
+-            self.last_sent_ime_sel_end = self.selection.end().index;
++        // Skip both prefix walks on a redraw with no new editor state.
++        let start = self.selection.start().index;
++        let end = self.selection.end().index;
++        let text_changed = self.text != self.last_sent_ime_text;
++        if text_changed || start != self.last_sent_ime_sel_start || end != self.last_sent_ime_sel_end {
++            let sel_start_chars = self.text[..start].chars().count();
++            let sel_end_chars = sel_start_chars + self.text[start..end].chars().count();
++            if text_changed {
++                self.last_sent_ime_text.clone_from(&self.text);
++            }
++            self.last_sent_ime_sel_start = start;
++            self.last_sent_ime_sel_end = end;
+ 
+             // Sync via unified operation
+@@ -1434,5 +1433,11 @@ impl Widget for TextInput {
      
      fn set_text(&mut self, cx: &mut Cx, text: &str) {
 -        self.text = self.filter_input(text, true);
@@ -497,7 +645,7 @@ index 4d78162..5ecdc75 100644
 +        }
          self.set_selection(
              cx,
-@@ -1452,4 +1458,11 @@ impl Widget for TextInput {
+@@ -1452,4 +1457,11 @@ impl Widget for TextInput {
          self.draw_bg.redraw(cx);
          self.check_text_is_empty(cx);
 +        if changed && !self.draw_bg.area().is_empty() && cx.has_key_focus(self.draw_bg.area()) {
@@ -509,7 +657,32 @@ index 4d78162..5ecdc75 100644
 +        }
      }
      
-@@ -1526,5 +1539,6 @@ impl Widget for TextInput {
+@@ -1460,10 +1472,10 @@ impl Widget for TextInput {
+         self.layout_text(cx);
+         let text_rect = self.draw_text(cx);
+-        let cursor_rect = self.draw_cursor(cx, text_rect);
++        self.draw_cursor(cx, text_rect);
+         self.draw_selection(cx, text_rect);
+         self.draw_composition_underline(cx, text_rect);
+         self.scroll_to_cursor(cx);
+         self.draw_bg.end(cx);
+-        if cx.has_key_focus(self.draw_bg.area()) {
++        if !self.is_read_only && cx.has_key_focus(self.draw_bg.area()) {
+             // ECHO PREVENTION: Skip if we received IME input this frame.
+             // The frame counter (ime_update_frame) is set when we process TextInput events.
+@@ -1472,11 +1484,4 @@ impl Widget for TextInput {
+                 self.update_ime_context(cx);
+             }
+-
+-            let cursor_bottom_pos = cursor_rect.pos + cursor_rect.size;
+-            cx.show_text_ime_with_config(
+-                self.draw_bg.area(),
+-                dvec2(cursor_bottom_pos.x, cursor_bottom_pos.y - self.scroll_y),
+-                self.get_ime_config(),
+-            );
+         }
+         cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Margin::default());
+@@ -1526,5 +1531,6 @@ impl Widget for TextInput {
              };
  
 -            if should_lose_focus {
@@ -517,13 +690,66 @@ index 4d78162..5ecdc75 100644
 +            if should_lose_focus && !cx.fingers.is_area_captured(self.draw_bg.area()) {
                  // Update focus state in cx
                  cx.set_key_focus(Area::Empty);
-@@ -1547,4 +1561,5 @@ impl Widget for TextInput {
+@@ -1547,4 +1553,11 @@ impl Widget for TextInput {
                  self.reset_blink_timer(cx);
  
++                if self.is_read_only {
++                    cx.set_key_focus(Area::Empty);
++                    return;
++                }
 +                cx.begin_ime_epoch();
++                cx.clear_keyboard_text_ime_dismissed();
++                cx.show_text_ime_with_config(self.draw_bg.area(), dvec2(0., 0.), self.get_ime_config());
                  // Immediately sync text state to platform IME when gaining focus
                  // This ensures the platform gets correct text BEFORE keyboard is shown
-@@ -1962,6 +1977,7 @@ impl Widget for TextInput {
+@@ -1649,6 +1662,11 @@ impl Widget for TextInput {
+                 device,
+                 ..
+-            }) if device.is_primary_hit() => {
++            }) if device.is_primary_hit() && !self.is_read_only => {
+                 self.reset_blink_timer(cx);
++                // A tap after Back can target an editor that never lost focus.
++                if cx.has_key_focus(self.draw_bg.area()) {
++                    cx.clear_keyboard_text_ime_dismissed();
++                    cx.show_text_ime_with_config(self.draw_bg.area(), abs, self.get_ime_config());
++                }
+                 self.set_key_focus(cx);
+                 let rel = abs - self.text_area.rect(cx).pos;
+@@ -1758,5 +1776,5 @@ impl Widget for TextInput {
+                 device,
+                 ..
+-            }) if device.is_primary_hit() => {
++            }) if device.is_primary_hit() && !self.is_read_only => {
+                 // Skip first move after long press to prevent selection changes
+                 if self.ignore_next_move {
+@@ -1934,5 +1952,5 @@ impl Widget for TextInput {
+                     if text_changed {
+                         self.history.create_or_extend_edit_group(EditKind::Other, self.selection);
+-                        self.text = full_state.text.clone();
++                        self.text.clone_from(&full_state.text);
+                         self.laidout_text = None;
+                     }
+@@ -1940,5 +1958,9 @@ impl Widget for TextInput {
+                     // Update selection from platform
+                     let sel_start_byte = full_state.selection.start.to_byte_index(&self.text);
+-                    let sel_end_byte = full_state.selection.end.to_byte_index(&self.text);
++                    let sel_end_byte = if full_state.selection.start == full_state.selection.end {
++                        sel_start_byte
++                    } else {
++                        full_state.selection.end.to_byte_index(&self.text)
++                    };
+                     self.selection = Selection {
+                         anchor: Cursor { index: sel_start_byte, prefer_next_row: false },
+@@ -1956,5 +1978,7 @@ impl Widget for TextInput {
+ 
+                     // Track sent state to prevent sync loops (using byte indices for efficiency)
+-                    self.last_sent_ime_text = self.text.clone();
++                    if text_changed || self.last_sent_ime_text != self.text {
++                        self.last_sent_ime_text.clone_from(&self.text);
++                    }
+                     self.last_sent_ime_sel_start = sel_start_byte;
+                     self.last_sent_ime_sel_end = sel_end_byte;
+@@ -1962,6 +1986,7 @@ impl Widget for TextInput {
  
                      self.draw_bg.redraw(cx);
 -                    cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));

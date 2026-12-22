@@ -190,6 +190,26 @@ mod composer_tests {
     use super::{Shown, bind_composer, composer_edit};
 
     #[test]
+    fn composing_and_committing_do_not_rebind_the_live_editor() {
+        let mut session = Session::new("device");
+        let mut shown = None;
+        assert!(bind_composer(&mut shown, "t", None));
+        for text in ["n", "ni", "你", "你好", "你好🎉", "你好🎉", "你hao好🎉", "你号好🎉",
+                     "你好🎉", "你好🎉，继续。\n第二行", "", "新的草稿"] {
+            shown = composer_edit(shown, "t", text.to_owned(), |old, next| {
+                session.edit_draft_text("t", old, next)
+            });
+            assert!(shown.is_some());
+            let saved = session.draft("t");
+            assert_eq!(saved.map_or("", |draft| draft.text.as_str()), text);
+            // A redraw between any two IME snapshots must keep the selection.
+            assert!(!bind_composer(&mut shown, "t", saved));
+        }
+        assert!(bind_composer(&mut shown, "other", None));
+        assert!(bind_composer(&mut shown, "t", session.draft("t")));
+    }
+
+    #[test]
     fn refreshing_the_same_draft_does_not_replace_the_editor() {
         let mut session = Session::new("device");
         session.set_draft_text("t", "中文 and English");

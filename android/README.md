@@ -10,7 +10,26 @@ opens. Arco's Rust transport separately checks and confirms private LAN HTTP con
 The APK carries `arm64-v8a` only, like Moly's. The pinned Makepad does not compile for
 `x86_64-linux-android`: `platform/src/os/linux/openxr_sys.rs` assumes `c_char` is `u8`.
 
-## Font atlas uploads
+## Android input and font patches
+
+Apply `android/ime.patch` after `android/cargo-makepad.patch` in the isolated Makepad
+checkout with LF line endings. It changes the activity, InputConnection, JNI bridge and
+TextInput together. Build the packager from this checkout. Vendor the patched platform
+and widgets crates into the app build **before** producing their Cargo checksums.
+The APK must contain matching Java and native input signatures. A packager alone
+cannot update the Rust crates resolved by the app.
+
+An editor epoch changes on focus or explicit replacement of focused text. An edit
+revision orders Android snapshots within that epoch. A delayed selection or text
+echo may only apply to the same revision. Android selection offsets use UTF-16.
+
+For device verification, switch between chat, search and a new conversation. Compose
+Chinese with suggestions while replies stream, select and replace an emoji, insert
+a multiline paste, hide the keyboard with Back and tap again. Confirm that text,
+caret and selection survive scrolling and that a new draft never inherits the old
+field's composition. Use synthetic samples and never log the editable buffer.
+
+### Font atlas uploads
 
 For Android builds, apply `android/atlas-upload.patch` inside the isolated
 `makepad-platform` source at the pinned Makepad revision, with LF line endings,
@@ -35,6 +54,7 @@ rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-androi
 git clone --no-checkout https://github.com/wyeworks/makepad "$WORK/makepad"
 git -C "$WORK/makepad" checkout --detach 1aa19396cc42763865deecbe8b5de2b5ddabc67a
 git -C "$WORK/makepad" apply --unidiff-zero "$PWD/android/cargo-makepad.patch"
+git -C "$WORK/makepad" apply "$PWD/android/ime.patch"
 cargo +1.100.1 build --release --manifest-path "$WORK/makepad/tools/cargo_makepad/Cargo.toml" \
   --target-dir "$WORK/packager"
 PACKAGER="$WORK/packager/release/cargo-makepad"

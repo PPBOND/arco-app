@@ -2,22 +2,26 @@
 //! folder picker, Git history and settings ask for, and how the app carries it out. The app
 //! shell forwards [`AppAction::Work`](crate::state::AppAction::Work) here.
 
-use std::path::Path;
+use std::collections::BTreeSet;
 
 use arco_mobile_core::{
-    i18n,
-    session::{Refusal, Session},
+    session::{Refusal, Session, StepAction},
     tr, trf,
+    usage::Period,
+    workbench::BulkChange,
 };
 
 use crate::{
-    platform,
+    prefs::Prefs,
+    screens::usage_tokens::By,
     state::{AppState, Confirm, Screen},
 };
 
 /// What one of these screens asked for.
 #[derive(Debug, Clone)]
 pub enum WorkAction {
+    /// Which conversations the first tab shows.
+    FilterChats(ChatFilter),
     /// Search conversations, narrowed to a project when opened from its page.
     OpenSearch(Option<String>),
     /// The search text after the user paused typing.
@@ -28,6 +32,11 @@ pub enum WorkAction {
     ThreadMenu(String),
     /// The menu of a project, by path.
     ProjectMenu(String),
+    /// The menu of a file of a project.
+    FileMenu {
+        cwd: String,
+        path: String,
+    },
     CloseOverlay,
     RenameThread(String),
     RenameProject(String),
@@ -53,16 +62,35 @@ pub enum WorkAction {
     OpenFiles(String),
     /// The archived conversations, of one project or of all.
     OpenArchived(Option<String>),
+    /// What is left uncommitted in every project.
+    OpenChanges,
+    /// The workflow runs of a project.
     OpenWorkflows(String),
     RefreshWorkflows,
     MoreWorkflows,
-    ShowWorkflow(Option<String>),
-    OpenWorkflowThread(String),
-    WorkflowsTimedOut(u64),
+    /// The page of one run, by ID.
+    OpenWorkflow(String),
+    ActOnStep {
+        run_id: String,
+        step_id: String,
+        action: StepAction,
+    },
+    /// Asks what has to change before the work goes back.
+    AskSendBack {
+        run_id: String,
+        step_id: String,
+    },
+    AskStopWorkflow(String),
+    ArchiveWorkflow(String),
+    /// The form that starts a run.
+    NewWorkflow,
+    ChooseTemplate(String),
+    /// The projects a run can work in.
+    PickWorkflowProject,
+    ChooseWorkflowProject(String),
+    StartWorkflow,
     MoreArchived,
     OpenSettings,
-    SetLanguage(Language),
-    SetAppearance(Appearance),
     /// A project's Git history, by checkout.
     OpenGit(String),
     GitTab(GitTab),
@@ -80,29 +108,57 @@ pub enum WorkAction {
     OpenFolders(String),
     BrowseFolder(String),
     PickFolder(String),
+    /// Chooses a folder of the computer that becomes a project.
+    ChooseProject,
+    AddProject(String),
+    /// Asks for the name of a new folder in this one, which becomes a project.
+    AskNewProject(String),
+    /// Starts choosing conversations of the list on screen, with this one.
+    Select(String),
+    ToggleSelected(String),
+    EndSelection,
+    ActOnSelected(Bulk),
     /// Every agent's sign-in and rate limits.
     OpenUsage,
     /// The tokens, context, output speed and limits of the open conversation.
     OpenThreadUsage,
-    /// Detects the agents again, which reads their limits anew (`agents.refresh`).
+    /// Detects the agents again, which reads their limits anew (`agents.refresh`), and counts the
+    /// tokens again.
     RefreshUsage,
+    /// The open usage page asks for the newest token counts.
+    PollUsage,
+    UsagePeriod(Period),
+    UsageBy(By),
 }
 
 /// A question about one of these actions, asked before it runs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkConfirm {
     DeleteThread { thread_id: String, title: String },
+    DeleteThreads(Vec<String>),
     HideProject { path: String, name: String },
     ArchiveProject { path: String, name: String },
+    StopWorkflow { run_id: String, name: String },
 }
 
-/// The interface language the user chose; `System` follows the phone.
+/// What can be done with several conversations at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bulk {
+    Archive,
+    /// Or unpin, when all of them are pinned.
+    Pin,
+    Delete,
+}
+
+/// Which conversations the first tab shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Language {
+pub enum ChatFilter {
     #[default]
-    System,
-    Chinese,
-    English,
+    All,
+    /// Those that wait for the user.
+    Waiting,
+    Running,
+    Pinned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -117,17 +173,37 @@ pub enum GitTab {
 pub enum Menu {
     Thread(String),
     Project(String),
-    Workflows {
-        project: String,
-        run: Option<String>,
+    /// The projects a workflow can run in.
+    WorkflowProject,
+    File {
+        cwd: String,
+        path: String,
     },
 }
 
-/// What the rename field renames.
+/// What the field over the page asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Renaming {
+    /// A new name.
     Thread(String),
     Project(String),
+    /// What has to change in the work a human step sends back.
+    SendBack {
+        run_id: String,
+        step_id: String,
+    },
+    /// The name of a new folder in this one.
+    NewProject(String),
+}
+
+/// The form that starts a workflow.
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowForm {
+    pub template: Option<String>,
+    pub project: Option<String>,
+    pub task: String,
+    /// Bumped each time the form opens, so its field is filled once.
+    pub opened: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,12 +217,19 @@ pub struct Prompt {
 pub struct WorkUi {
     pub menu: Option<Menu>,
     pub prompt: Option<Prompt>,
-    /// The language the interface speaks.
-    pub language: Language,
-    pub appearance: Appearance,
-    /// The language this run last saved to `prefs.json`; `None` before the first save. After a
-    /// failed save it differs from `language`, so choosing that language again saves it again.
-    pub saved_language: Option<Language>,
+    pub chat_filter: ChatFilter,
+    /// The conversations chosen in the list on screen, while the user chooses.
+    pub selection: Option<BTreeSet<String>>,
+    /// What the usage page shows of the tokens.
+    pub usage_period: Period,
+    pub usage_by: By,
+    /// The run on the workflow page.
+    pub workflow: Option<String>,
+    pub workflow_form: WorkflowForm,
+    pub prefs: Prefs,
+    /// The choices as they were last read or saved; `None` before that. After a failed save they
+    /// differ from `prefs`, so making the same choice again saves it.
+    pub saved_prefs: Option<Prefs>,
     pub git_tab: GitTab,
     /// The preview shows which commit changed each line.
     pub blame: bool,
@@ -171,12 +254,26 @@ pub fn header_buttons(state: &AppState) -> (bool, bool, bool) {
                 .is_some_and(|session| session.list.project.is_some());
             (connected, false, connected && project)
         }
+        Screen::Preview => (false, false, previewed(state).is_some()),
         _ => (false, false, false),
     }
 }
 
-pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path>) {
+/// The menu of the file in the preview, on a phone that can do something with it.
+pub fn previewed(state: &AppState) -> Option<WorkAction> {
+    let files = &state.session()?.files;
+    let (cwd, preview) = (files.cwd.clone()?, files.preview.as_ref()?);
+    crate::services::offered()
+        .exchange
+        .then(|| WorkAction::FileMenu {
+            cwd,
+            path: preview.path.clone(),
+        })
+}
+
+pub fn dispatch(state: &mut AppState, action: WorkAction) {
     match action {
+        WorkAction::FilterChats(filter) => state.work.chat_filter = filter,
         WorkAction::OpenSearch(project) => {
             if let Some(session) = state.session_mut() {
                 session.end_search();
@@ -202,12 +299,10 @@ pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path
         }
         WorkAction::ThreadMenu(thread_id) => state.work.menu = Some(Menu::Thread(thread_id)),
         WorkAction::ProjectMenu(path) => state.work.menu = Some(Menu::Project(path)),
+        WorkAction::FileMenu { cwd, path } => {
+            state.work.menu = Some(Menu::File { cwd, path });
+        }
         WorkAction::CloseOverlay => {
-            if matches!(state.work.menu, Some(Menu::Workflows { .. }))
-                && let Some(session) = state.session_mut()
-            {
-                session.close_workflows();
-            }
             state.work.menu = None;
             state.work.prompt = None;
         }
@@ -262,6 +357,34 @@ pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path
                 title,
             }));
         }
+        WorkAction::Select(thread_id) => {
+            state.work.menu = None;
+            state.work.selection = Some(BTreeSet::from([thread_id]));
+        }
+        WorkAction::ToggleSelected(thread_id) => {
+            if let Some(selection) = state.work.selection.as_mut() {
+                if !selection.remove(&thread_id) {
+                    selection.insert(thread_id);
+                }
+                if selection.is_empty() {
+                    state.work.selection = None;
+                }
+            }
+        }
+        WorkAction::EndSelection => state.work.selection = None,
+        WorkAction::ActOnSelected(bulk) => {
+            let pinned = !all_pinned(state);
+            let ids: Vec<String> = state.work.selection.iter().flatten().cloned().collect();
+            let change = match bulk {
+                Bulk::Archive => BulkChange::Archive,
+                Bulk::Pin => BulkChange::Pin(pinned),
+                Bulk::Delete => {
+                    state.confirm = Some(Confirm::Work(WorkConfirm::DeleteThreads(ids)));
+                    return;
+                }
+            };
+            change_selected(state, ids, change);
+        }
         WorkAction::Acknowledge(thread_id) => {
             state.work.menu = None;
             let result = state
@@ -307,43 +430,99 @@ pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path
             }
             state.show(Screen::Archived);
         }
-        WorkAction::OpenWorkflows(project) => {
+        WorkAction::OpenChanges => {
             if let Some(session) = state.session_mut() {
-                session.show_workflows(&project);
-                state.work.menu = Some(Menu::Workflows { project, run: None });
+                session.ask_changes();
             }
+            state.show(Screen::Changes);
+        }
+        WorkAction::OpenWorkflows(project) => {
+            state.work.menu = None;
+            if let Some(session) = state.session_mut() {
+                session.show_workflows(Some(project));
+            }
+            state.show(Screen::Workflows);
         }
         WorkAction::RefreshWorkflows => {
-            if matches!(state.work.menu, Some(Menu::Workflows { run: None, .. }))
-                && let Some(session) = state.session_mut()
-            {
+            if let Some(session) = state.session_mut() {
                 session.refresh_workflows();
             }
         }
         WorkAction::MoreWorkflows => {
-            if matches!(state.work.menu, Some(Menu::Workflows { run: None, .. }))
-                && let Some(session) = state.session_mut()
-            {
+            if let Some(session) = state.session_mut() {
                 session.more_workflows();
             }
         }
-        WorkAction::ShowWorkflow(run) => {
-            let listed = run.as_ref().is_none_or(|run| {
-                state.session().is_some_and(|session| {
-                    let view = &session.workbench.workflows;
-                    view.request.is_none() && view.runs.iter().any(|entry| entry.id == *run)
+        WorkAction::OpenWorkflow(run_id) => {
+            state.work.workflow = Some(run_id);
+            state.show(Screen::Workflow);
+        }
+        WorkAction::ActOnStep {
+            run_id,
+            step_id,
+            action,
+        } => {
+            let result = state
+                .session_mut()
+                .map(|session| session.act_on_step(&run_id, &step_id, action));
+            report(state, result);
+        }
+        WorkAction::AskSendBack { run_id, step_id } => {
+            state.work.prompt = Some(Prompt {
+                renaming: Renaming::SendBack { run_id, step_id },
+                text: String::new(),
+            });
+        }
+        WorkAction::AskStopWorkflow(run_id) => {
+            let name = state
+                .session()
+                .and_then(|session| session.workflows.run(&run_id))
+                .map_or_else(String::new, |run| run.template.name.clone());
+            state.confirm = Some(Confirm::Work(WorkConfirm::StopWorkflow { run_id, name }));
+        }
+        WorkAction::ArchiveWorkflow(run_id) => {
+            let result = state
+                .session_mut()
+                .map(|session| session.archive_workflow(&run_id));
+            if matches!(result, Some(Ok(()))) && state.screen == Screen::Workflow {
+                state.go_back();
+            }
+            report(state, result);
+        }
+        WorkAction::NewWorkflow => {
+            let project = state.session().and_then(|session| {
+                session.workflows.project.clone().or_else(|| {
+                    session
+                        .visible_projects()
+                        .max_by_key(|project| {
+                            project.last_root_activity_at.or(project.last_activity_at)
+                        })
+                        .map(|project| project.path.clone())
                 })
             });
-            if listed && let Some(Menu::Workflows { run: visible, .. }) = &mut state.work.menu {
-                *visible = run;
+            state.work.workflow_form = WorkflowForm {
+                project,
+                opened: state.work.workflow_form.opened + 1,
+                ..Default::default()
+            };
+            if let Some(session) = state.session_mut() {
+                session.load_workflow_templates();
             }
+            state.show(Screen::NewWorkflow);
         }
-        WorkAction::OpenWorkflowThread(thread_id) => open_workflow_thread(state, &thread_id),
-        WorkAction::WorkflowsTimedOut(id) => {
-            if matches!(state.work.menu, Some(Menu::Workflows { .. }))
-                && let Some(session) = state.session_mut()
-            {
-                session.workflows_timed_out(id);
+        WorkAction::ChooseTemplate(id) => state.work.workflow_form.template = Some(id),
+        WorkAction::PickWorkflowProject => state.work.menu = Some(Menu::WorkflowProject),
+        WorkAction::ChooseWorkflowProject(path) => {
+            state.work.menu = None;
+            state.work.workflow_form.project = Some(path);
+        }
+        WorkAction::StartWorkflow => {
+            let form = state.work.workflow_form.clone();
+            if let (Some(template), Some(project)) = (form.template, form.project) {
+                let result = state
+                    .session_mut()
+                    .map(|session| session.start_workflow(&template, &project, &form.task));
+                report(state, result);
             }
         }
         WorkAction::MoreArchived => {
@@ -357,18 +536,6 @@ pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path
             }
             state.show(Screen::Settings);
         }
-        WorkAction::SetAppearance(mode) => {
-            state.work.appearance = mode;
-            if let Some(dir) = data_dir
-                && let Err(error) = save_preference(dir, "appearance", mode.key())
-            {
-                state.toast(trf!(
-                    "外观已切换，但没能保存：{error}",
-                    "Appearance changed but could not be saved: {error}"
-                ), true);
-            }
-        }
-        WorkAction::SetLanguage(language) => set_language(state, language, data_dir),
         WorkAction::OpenGit(cwd) => {
             state.work.menu = None;
             state.work.git_tab = GitTab::Commits;
@@ -420,7 +587,28 @@ pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path
                 state.go_back();
             }
         }
-        WorkAction::OpenUsage => state.show(Screen::Usage),
+        WorkAction::ChooseProject => {
+            if let Some(session) = state.session_mut() {
+                session.open_folders_to_add();
+            }
+            state.show(Screen::Folders);
+        }
+        WorkAction::AddProject(path) => {
+            let result = state
+                .session_mut()
+                .map(|session| session.add_project(&path, None));
+            report(state, result);
+        }
+        WorkAction::AskNewProject(path) => {
+            state.work.prompt = Some(Prompt {
+                renaming: Renaming::NewProject(path),
+                text: String::new(),
+            });
+        }
+        WorkAction::OpenUsage => {
+            state.show(Screen::Usage);
+            show_usage(state);
+        }
         WorkAction::OpenThreadUsage => {
             if state
                 .session()
@@ -432,12 +620,50 @@ pub fn dispatch(state: &mut AppState, action: WorkAction, data_dir: Option<&Path
         WorkAction::RefreshUsage => {
             let result = state.session_mut().map(Session::refresh_agents);
             report(state, result);
+            show_usage(state);
         }
+        WorkAction::PollUsage => {
+            if let Some(session) = state.session_mut() {
+                session.poll_usage();
+            }
+        }
+        WorkAction::UsagePeriod(period) => state.work.usage_period = period,
+        WorkAction::UsageBy(by) => state.work.usage_by = by,
     }
+}
+
+/// The usage page opened: reads the token counts by the phone's calendar.
+pub fn show_usage(state: &mut AppState) {
+    if let Some(session) = state.session_mut() {
+        session.show_usage(crate::screens::threads::local_offset_ms);
+    }
+}
+
+/// Every chosen conversation is pinned already.
+pub fn all_pinned(state: &AppState) -> bool {
+    let (Some(session), Some(selection)) = (state.session(), &state.work.selection) else {
+        return false;
+    };
+    let pinned = |id: &String| session.find_summary(id).is_some_and(|thread| thread.pinned);
+    selection.iter().all(pinned)
+}
+
+fn change_selected(state: &mut AppState, ids: Vec<String>, change: BulkChange) {
+    let result = state
+        .session_mut()
+        .map(|session| session.change_threads(ids, change));
+    if matches!(result, Some(Ok(()))) {
+        state.work.selection = None;
+    }
+    report(state, result);
 }
 
 /// Runs a confirmed question.
 pub fn confirmed(state: &mut AppState, confirm: WorkConfirm) {
+    if let WorkConfirm::DeleteThreads(ids) = confirm {
+        change_selected(state, ids, BulkChange::Delete);
+        return;
+    }
     // Hiding a project from its own page goes back to the home, where it no longer shows.
     let leave = match &confirm {
         WorkConfirm::HideProject { path, .. } => {
@@ -450,8 +676,10 @@ pub fn confirmed(state: &mut AppState, confirm: WorkConfirm) {
     };
     let result = state.session_mut().map(|session| match confirm {
         WorkConfirm::DeleteThread { thread_id, .. } => session.delete_thread(&thread_id),
+        WorkConfirm::DeleteThreads(_) => Ok(()),
         WorkConfirm::HideProject { path, .. } => session.hide_project(&path, true),
         WorkConfirm::ArchiveProject { path, .. } => session.archive_project_threads(&path),
+        WorkConfirm::StopWorkflow { run_id, .. } => session.stop_workflow(&run_id),
     });
     if leave && matches!(result, Some(Ok(()))) {
         state.go_back();
@@ -462,6 +690,14 @@ pub fn confirmed(state: &mut AppState, confirm: WorkConfirm) {
 /// The question and the button that confirms it.
 pub fn confirm_text(confirm: &WorkConfirm) -> (String, &'static str) {
     match confirm {
+        WorkConfirm::DeleteThreads(ids) => (
+            trf!(
+                "删除选中的 {} 个会话？它们会从 Arco 的列表和搜索中消失。电脑上的记录和文件会保留。正在进行或等你处理的会话不会删除。",
+                "Delete the {} selected conversations? They leave Arco's lists and search. Their records and files stay on the computer. Those running or waiting are not deleted.",
+                ids.len()
+            ),
+            tr!("删除", "Delete"),
+        ),
         WorkConfirm::DeleteThread { title, .. } => (
             trf!(
                 "删除“{title}”？它会从 Arco 的列表和搜索中消失。电脑上的记录和文件会保留。正在进行或等你处理的会话不能删除。",
@@ -483,12 +719,20 @@ pub fn confirm_text(confirm: &WorkConfirm) -> (String, &'static str) {
             ),
             tr!("归档", "Archive"),
         ),
+        WorkConfirm::StopWorkflow { name, .. } => (
+            trf!(
+                "停止“{name}”？正在进行的步骤会中断，已完成的结果和会话会保留。",
+                "Stop \"{name}\"? Running steps are interrupted; finished results and conversations stay."
+            ),
+            tr!("停止", "Stop"),
+        ),
     }
 }
 
 /// Leaving one of these screens: a search still running on the host stops, and the blame of a
 /// preview goes with the preview.
 pub fn left(state: &mut AppState, screen: Screen) {
+    state.work.selection = None;
     match screen {
         Screen::Search => {
             if let Some(session) = state.session_mut() {
@@ -553,11 +797,25 @@ pub fn titles(state: &AppState, screen: Screen) -> (String, String) {
                 tr!("提交中的改动", "Changes in the commit").to_owned(),
             )
         }
+        Screen::Folders if session.is_some_and(|s| s.workbench.folders.adding) => {
+            (tr!("添加项目", "Add a project").to_owned(), host)
+        }
         Screen::Folders => (
             tr!("选择工作文件夹", "Choose the folder").to_owned(),
             project(session.and_then(|s| s.workbench.folders.shown_path())),
         ),
         Screen::Usage => (tr!("用量", "Usage").to_owned(), host),
+        Screen::Workflows => (
+            tr!("工作流", "Workflows").to_owned(),
+            project(session.and_then(|s| s.workflows.project.as_deref())),
+        ),
+        Screen::Workflow => session
+            .and_then(|s| s.workflows.run(state.work.workflow.as_deref()?))
+            .map_or_else(
+                || (tr!("工作流", "Workflow").to_owned(), host),
+                |run| (run.template.name.clone(), project(Some(&run.cwd))),
+            ),
+        Screen::NewWorkflow => (tr!("启动工作流", "Start a workflow").to_owned(), host),
         Screen::ThreadUsage => {
             let title = session
                 .and_then(|s| s.thread.as_ref())
@@ -574,25 +832,42 @@ pub fn titles(state: &AppState, screen: Screen) -> (String, String) {
     }
 }
 
-fn open_workflow_thread(state: &mut AppState, thread_id: &str) {
-    let Some(Menu::Workflows { project, run: Some(run) }) = state.work.menu.as_ref() else {
+/// What the session did since the last look that these screens act on.
+pub fn apply_outcomes(state: &mut AppState) {
+    let Some(session) = state.session_mut() else {
         return;
     };
-    let allowed = state.session().is_some_and(|session| {
-        let view = &session.workbench.workflows;
-        view.project.as_ref() == Some(project)
-            && view.runs.iter().any(|entry| {
-                entry.id == *run
-                    && entry.steps.iter().any(|step| step.thread_id.as_deref() == Some(thread_id))
-            })
-    });
-    if allowed && let Some(session) = state.session_mut() {
-        session.close_workflows();
-        session.open_thread(thread_id);
-        state.work.menu = None;
-        state.picker = None;
-        state.expanded = Default::default();
-        state.show(Screen::Chat);
+    // The only workflow there is needs no choice.
+    let only = match &session.workflows.templates.list[..] {
+        [template] => Some(template.id.clone()),
+        _ => None,
+    };
+    let added = session.take_added_project();
+    let started = session.take_started_workflow();
+    if state.work.workflow_form.template.is_none() {
+        state.work.workflow_form.template = only;
+    }
+    if let Some(path) = added
+        && state.screen == Screen::Folders
+    {
+        // A project is added to start something in it, and one without conversations is the last
+        // of the list. Back goes to the projects.
+        state.go_back();
+        if let Some(session) = state.session_mut() {
+            session.begin_new_thread(&path);
+            state.show(Screen::NewThread);
+        }
+        state.revision += 1;
+    }
+    if let Some(run_id) = started {
+        if state.screen == Screen::NewWorkflow {
+            // Back goes to the list, not to the form.
+            state.screen = Screen::Workflow;
+            state.work.workflow = Some(run_id);
+            state.revision += 1;
+        } else {
+            state.toast(tr!("工作流已启动。", "The workflow has started."), false);
+        }
     }
 }
 
@@ -613,9 +888,15 @@ fn save_prompt(state: &mut AppState) {
     let result = state.session_mut().map(|session| match &prompt.renaming {
         Renaming::Thread(thread_id) => session.rename_thread(thread_id, &prompt.text),
         Renaming::Project(path) => session.rename_project(path, &prompt.text),
+        Renaming::SendBack { run_id, step_id } => {
+            session.act_on_step(run_id, step_id, StepAction::SendBack(prompt.text.clone()))
+        }
+        Renaming::NewProject(path) => session.add_project(path, Some(&prompt.text)),
     });
     match result {
-        Some(Err(Refusal::Empty)) => state.toast(tr!("请先输入名称。", "Type a name first."), true),
+        Some(Err(Refusal::Empty)) => {
+            state.toast(tr!("请先输入内容。", "Type something first."), true)
+        }
         Some(Err(refusal)) => state.toast(refusal.to_string(), true),
         _ => state.work.prompt = None,
     }
@@ -654,117 +935,6 @@ fn report(state: &mut AppState, result: Option<Result<(), Refusal>>) {
     }
 }
 
-// --- preferences ------------------------------------------------------------------------------
-
-const PREFS_FILE: &str = "prefs.json";
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Appearance {
-    #[default]
-    System,
-    Light,
-    Dark,
-}
-
-impl Appearance {
-    fn key(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-
-    pub fn resolve(self, system_dark: bool) -> bool {
-        match self {
-            Self::System => system_dark,
-            Self::Light => false,
-            Self::Dark => true,
-        }
-    }
-}
-
-pub fn load_appearance(dir: &Path) -> Appearance {
-    match preferences(dir)["appearance"].as_str() {
-        Some("light") => Appearance::Light,
-        Some("dark") => Appearance::Dark,
-        _ => Appearance::System,
-    }
-}
-
-fn preferences(dir: &Path) -> serde_json::Value {
-    std::fs::read(dir.join(PREFS_FILE))
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}))
-}
-
-/// The language saved in the data directory; `System` when none was chosen.
-pub fn load_language(data_dir: &Path) -> Language {
-    match preferences(data_dir)["language"].as_str() {
-        Some("zh") => Language::Chinese,
-        Some("en") => Language::English,
-        _ => Language::System,
-    }
-}
-
-/// Speaks `language` from now on. `System` follows the phone's preferred language.
-pub fn apply_language(language: Language) {
-    i18n::set_english(is_english_for(language, platform::preferred_language));
-}
-
-/// Whether `language` speaks English. Only `System` asks the phone for its preferred language:
-/// Chinese, or English when the phone prefers another one, like the Kotlin and Swift apps.
-fn is_english_for(language: Language, preferred: impl FnOnce() -> Option<String>) -> bool {
-    match language {
-        Language::Chinese => false,
-        Language::English => true,
-        Language::System => preferred().is_some_and(|tag| i18n::tag_is_english(&tag)),
-    }
-}
-
-fn set_language(state: &mut AppState, language: Language, data_dir: Option<&Path>) {
-    if state.work.language != language {
-        apply_language(language);
-        state.work.language = language;
-    }
-    // Choosing again retries a save that failed; the file still holds the last saved choice.
-    if state.work.saved_language == Some(language) {
-        return;
-    }
-    let saved = data_dir.map_or(Ok(()), |dir| save_language(dir, language));
-    match saved {
-        Ok(()) => state.work.saved_language = Some(language),
-        Err(error) => state.toast(
-            trf!(
-                "语言已切换，但没能保存：{error}",
-                "The language changed but could not be saved: {error}"
-            ),
-            true,
-        ),
-    }
-}
-
-fn save_language(data_dir: &Path, language: Language) -> std::io::Result<()> {
-    let value = match language {
-        Language::System => "system",
-        Language::Chinese => "zh",
-        Language::English => "en",
-    };
-    save_preference(data_dir, "language", value)
-}
-
-fn save_preference(data_dir: &Path, key: &str, value: &str) -> std::io::Result<()> {
-    let mut prefs = preferences(data_dir);
-    prefs[key] = serde_json::Value::from(value);
-    let text = prefs.to_string();
-    let path = data_dir.join(PREFS_FILE);
-    let temporary = data_dir.join(format!("{PREFS_FILE}.tmp"));
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, &path)
-}
-
 #[cfg(test)]
 mod tests {
     use arco_mobile_core::{
@@ -789,6 +959,7 @@ mod tests {
                 home_dir: "C:/Users/me".into(),
                 data_dir: "C:/Users/me/.arco".into(),
                 remote_client: true,
+                content_connections: false,
             },
             device_id: None,
         });
@@ -810,71 +981,62 @@ mod tests {
     }
 
     #[test]
-    fn workflow_progress_opens_only_a_thread_linked_to_the_selected_run() {
+    fn a_started_workflow_replaces_its_form() {
         use arco_mobile_core::{
             rpc::{ReplyKind, decode},
             workbench::WorkKind,
         };
+        let answer = |state: &mut AppState, kind, body: Value| {
+            let session = state.session_mut().unwrap();
+            let id = session.take_outbox().pop().unwrap().id;
+            let raw = serde_json::value::to_raw_value(&body).unwrap();
+            let result = decode(ReplyKind::Work(kind), Some(&raw));
+            session.on_net(NetEvent::Reply { id, result });
+            apply_outcomes(state);
+        };
+        let template = serde_json::json!({ "id": "t", "name": "Nightly", "updatedAt": 2, "steps": [
+            { "id": "a", "title": "Run", "kind": "agent", "prompt": "", "agentId": "codex" }
+        ] });
         let mut state = connected();
-        state.reset_to(Screen::Projects);
-        let session = state.session_mut().unwrap();
-        session.projects.push(serde_json::from_value(serde_json::json!({
-            "path": "/mine", "name": "Mine", "exists": true, "pinned": false,
-            "hidden": false, "threadCount": 0
+        state.reset_to(Screen::Hosts);
+        state.show(Screen::Workflows);
+        state.session_mut().unwrap().projects.push(serde_json::from_value(serde_json::json!({
+            "path": "/mine", "name": "Mine", "exists": true, "pinned": false, "hidden": false, "threadCount": 0
         })).unwrap());
-        dispatch(&mut state, WorkAction::ProjectMenu("/mine".into()), None);
-        assert!(state.session_mut().unwrap().take_outbox().is_empty());
-
-        dispatch(&mut state, WorkAction::OpenWorkflows("/mine".into()), None);
-        let session = state.session_mut().unwrap();
-        let request = session.take_outbox().pop().unwrap();
-        let raw = serde_json::value::to_raw_value(&serde_json::json!({
-            "runs": [{
-                "id": "run", "cwd": "/mine", "status": "running",
-                "template": {"name": "Test", "steps": [{"id": "step", "title": "Run checks"}]},
-                "steps": [{"stepId": "step", "status": "running", "threadId": "linked"}]
-            }]
-        })).unwrap();
-        session.on_net(NetEvent::Reply {
-            id: request.id,
-            result: decode(ReplyKind::Work(WorkKind::Workflows), Some(&raw)),
-        });
-        dispatch(&mut state, WorkAction::RefreshWorkflows, None);
-        let session = state.session_mut().unwrap();
-        let refresh = session.take_outbox().pop().unwrap();
-        dispatch(&mut state, WorkAction::ShowWorkflow(Some("run".into())), None);
-        assert!(matches!(state.work.menu, Some(Menu::Workflows { run: None, .. })));
-        let empty = serde_json::value::to_raw_value(&serde_json::json!({"runs": []})).unwrap();
-        let session = state.session_mut().unwrap();
-        session.on_net(NetEvent::Reply {
-            id: refresh.id,
-            result: decode(ReplyKind::Work(WorkKind::Workflows), Some(&empty)),
-        });
-        dispatch(&mut state, WorkAction::RefreshWorkflows, None);
-        let session = state.session_mut().unwrap();
-        let refresh = session.take_outbox().pop().unwrap();
-        session.on_net(NetEvent::Reply {
-            id: refresh.id,
-            result: decode(ReplyKind::Work(WorkKind::Workflows), Some(&raw)),
-        });
-        dispatch(&mut state, WorkAction::ShowWorkflow(Some("run".into())), None);
-        dispatch(&mut state, WorkAction::OpenWorkflowThread("other".into()), None);
-        assert_eq!(state.screen, Screen::Projects);
-        assert!(state.session_mut().unwrap().take_outbox().is_empty());
-
-        dispatch(&mut state, WorkAction::OpenWorkflowThread("linked".into()), None);
-        assert_eq!(state.screen, Screen::Chat);
-        assert!(state.work.menu.is_none());
-        let session = state.session_mut().unwrap();
-        assert!(session.workbench.workflows.project.is_none());
-        let requests: Vec<Value> = session
-            .take_outbox()
-            .iter()
-            .map(|request| serde_json::to_value(request).unwrap())
-            .collect();
-        assert!(requests.iter().any(|request| {
-            request["method"] == "threads.open" && request["params"]["threadId"] == "linked"
-        }));
+        dispatch(&mut state, WorkAction::NewWorkflow);
+        assert_eq!(state.work.workflow_form.project.as_deref(), Some("/mine"));
+        answer(
+            &mut state,
+            WorkKind::WorkflowTemplates,
+            serde_json::json!({ "templates": [template] }),
+        );
+        // The only one there is stands chosen.
+        assert_eq!(state.work.workflow_form.template.as_deref(), Some("t"));
+        dispatch(&mut state, WorkAction::StartWorkflow);
+        answer(
+            &mut state,
+            WorkKind::Workflow,
+            serde_json::json!({ "run": {
+            "id": "r", "template": template, "cwd": "/mine", "task": null, "status": "running", "steps": [],
+            "sendBacks": {}, "attention": [], "archived": false, "createdAt": 1, "updatedAt": 1
+        } }),
+        );
+        assert_eq!(
+            (state.screen, state.work.workflow.as_deref()),
+            (Screen::Workflow, Some("r"))
+        );
+        assert!(state.go_back());
+        assert_eq!(state.screen, Screen::Workflows);
+        // An empty note sends nothing back.
+        dispatch(
+            &mut state,
+            WorkAction::AskSendBack {
+                run_id: "r".into(),
+                step_id: "a".into(),
+            },
+        );
+        dispatch(&mut state, WorkAction::PromptSave);
+        assert!(has_overlay(&state) && state.session_mut().unwrap().take_outbox().is_empty());
     }
 
     /// A computer's tabs sit at its root, one in place of another; a screen opened from a tab
@@ -901,7 +1063,7 @@ mod tests {
         state.show(Screen::Settings);
         state.show(Screen::Usage);
         assert_eq!(state.tab(), None);
-        assert!(!state.switch_tab(Tab::Archived));
+        assert!(!state.switch_tab(Tab::Workflows));
         // Without a computer there are no tabs.
         state.active = None;
         state.reset_to(Screen::Hosts);
@@ -924,7 +1086,7 @@ mod tests {
     #[test]
     fn a_typing_pause_that_ends_after_leaving_the_search_sends_nothing() {
         let mut state = connected();
-        dispatch(&mut state, WorkAction::OpenSearch(None), None);
+        dispatch(&mut state, WorkAction::OpenSearch(None));
         let opening = state.work.search_opened;
         assert!(search::is_open(&state, opening));
         // Back from the search before the pause ends: the screen drops what was typed.
@@ -932,144 +1094,32 @@ mod tests {
         left(&mut state, Screen::Search);
         assert!(!search::is_open(&state, opening));
         // The clock runs on; a pause that still reaches the app searches nothing either.
-        dispatch(&mut state, WorkAction::Search("parser".into()), None);
+        dispatch(&mut state, WorkAction::Search("parser".into()));
         assert!(searches(&mut state).is_empty());
         // Opened again, the old typing stays out and the new one searches.
-        dispatch(&mut state, WorkAction::OpenSearch(None), None);
+        dispatch(&mut state, WorkAction::OpenSearch(None));
         assert!(!search::is_open(&state, opening));
         assert!(search::is_open(&state, state.work.search_opened));
-        dispatch(&mut state, WorkAction::Search("parser".into()), None);
+        dispatch(&mut state, WorkAction::Search("parser".into()));
         assert_eq!(searches(&mut state), ["parser"]);
-    }
-
-    #[test]
-    fn appearance_and_language_survive_independent_changes() {
-        let dir = std::env::temp_dir().join(format!("arco-appearance-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut state = AppState::default();
-        for text in ["[]", "broken", r#"{"appearance":"unknown"}"#] {
-            std::fs::write(dir.join(PREFS_FILE), text).unwrap();
-            assert_eq!(load_appearance(&dir), Appearance::System);
-        }
-        for mode in [Appearance::Dark, Appearance::Light, Appearance::System] {
-            save_language(&dir, Language::English).unwrap();
-            dispatch(&mut state, WorkAction::SetAppearance(mode), Some(&dir));
-            assert_eq!(load_language(&dir), Language::English);
-            save_language(&dir, Language::Chinese).unwrap();
-            assert_eq!(load_appearance(&dir), mode);
-            assert_eq!(state.work.appearance, mode);
-            for dark in [true, false] {
-                assert_eq!(mode.resolve(dark), mode == Appearance::Dark || (mode == Appearance::System && dark));
-            }
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn the_language_choice_survives_a_restart() {
-        let dir = std::env::temp_dir().join(format!("arco-prefs-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(load_language(&dir), Language::System);
-        save_language(&dir, Language::English).unwrap();
-        assert_eq!(load_language(&dir), Language::English);
-        save_language(&dir, Language::Chinese).unwrap();
-        assert_eq!(load_language(&dir), Language::Chinese);
-        save_language(&dir, Language::System).unwrap();
-        assert_eq!(load_language(&dir), Language::System);
-        std::fs::write(dir.join(PREFS_FILE), "not json").unwrap();
-        assert_eq!(load_language(&dir), Language::System);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn an_unknown_saved_language_follows_the_system() {
-        let dir = std::env::temp_dir().join(format!("arco-prefs-unknown-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for text in [r#"{"language":"fr"}"#, r#"{"language":7}"#, "{}", "[]", ""] {
-            std::fs::write(dir.join(PREFS_FILE), text).unwrap();
-            assert_eq!(load_language(&dir), Language::System, "{text}");
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_language_that_could_not_be_saved_is_saved_when_chosen_again() {
-        let dir = std::env::temp_dir().join(format!("arco-prefs-retry-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let old = r#"{"language":"system"}"#;
-        std::fs::write(dir.join(PREFS_FILE), old).unwrap();
-        // A folder where the temporary file goes makes the save fail.
-        let blocker = dir.join(format!("{PREFS_FILE}.tmp"));
-        std::fs::create_dir_all(&blocker).unwrap();
-        // Chinese only: tests share the interface language and expect Chinese text.
-        let mut state = AppState::default();
-        dispatch(
-            &mut state,
-            WorkAction::SetLanguage(Language::Chinese),
-            Some(&dir),
-        );
-        assert_eq!(state.work.language, Language::Chinese, "it applies at once");
-        assert!(state.toast.as_ref().is_some_and(|toast| toast.error));
-        assert_eq!(
-            std::fs::read_to_string(dir.join(PREFS_FILE)).unwrap(),
-            old,
-            "the old file stays"
-        );
-        assert_eq!(load_language(&dir), Language::System);
-
-        // Once saving works again, the same choice saves it.
-        std::fs::remove_dir(&blocker).unwrap();
-        state.toast = None;
-        dispatch(
-            &mut state,
-            WorkAction::SetLanguage(Language::Chinese),
-            Some(&dir),
-        );
-        assert!(state.toast.is_none());
-        assert_eq!(load_language(&dir), Language::Chinese);
-        // Saved, the same choice writes nothing more.
-        std::fs::remove_file(dir.join(PREFS_FILE)).unwrap();
-        dispatch(
-            &mut state,
-            WorkAction::SetLanguage(Language::Chinese),
-            Some(&dir),
-        );
-        assert!(!dir.join(PREFS_FILE).exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn each_language_mode_speaks_its_language() {
-        fn unasked() -> Option<String> {
-            panic!("asked the phone")
-        }
-        // A chosen language never asks the phone.
-        assert!(!is_english_for(Language::Chinese, unasked));
-        assert!(is_english_for(Language::English, unasked));
-        // The system mode follows the phone: Chinese, or English for any other language.
-        let system = |tag: Option<&str>| is_english_for(Language::System, || tag.map(Into::into));
-        assert!(system(Some("en-US")));
-        assert!(system(Some("de_DE.UTF-8")));
-        assert!(!system(Some("zh-Hans-CN")));
-        assert!(!system(None));
     }
 
     #[test]
     fn menus_and_renames_open_and_close_over_the_screen() {
         let mut state = AppState::default();
         assert!(!has_overlay(&state));
-        dispatch(&mut state, WorkAction::ThreadMenu("t".into()), None);
+        dispatch(&mut state, WorkAction::ThreadMenu("t".into()));
         assert_eq!(state.work.menu, Some(Menu::Thread("t".into())));
         assert!(has_overlay(&state));
-        dispatch(&mut state, WorkAction::RenameThread("t".into()), None);
+        dispatch(&mut state, WorkAction::RenameThread("t".into()));
         assert!(state.work.menu.is_none(), "renaming closes the menu");
         assert_eq!(
             state.work.prompt.as_ref().map(|prompt| &prompt.renaming),
             Some(&Renaming::Thread("t".into()))
         );
-        dispatch(&mut state, WorkAction::CloseOverlay, None);
+        dispatch(&mut state, WorkAction::CloseOverlay);
         assert!(!has_overlay(&state));
-        dispatch(&mut state, WorkAction::AskDelete("t".into()), None);
+        dispatch(&mut state, WorkAction::AskDelete("t".into()));
         assert!(matches!(
             state.confirm,
             Some(Confirm::Work(WorkConfirm::DeleteThread { ref thread_id, .. })) if thread_id == "t"

@@ -2,7 +2,9 @@
 //! same list picks a host file to attach to a draft.
 
 use arco_mobile_core::{
+    media,
     proto::rpc::FilePreviewContent,
+    session::Session,
     tr, trf,
     workbench::{BLAME_LINES, Blame, short_id},
 };
@@ -10,6 +12,7 @@ use makepad_widgets::*;
 
 use crate::{
     images::Cache as ImageCache,
+    services,
     state::{AppAction, AppState, ImageKey},
     style,
     workbench::WorkAction,
@@ -22,63 +25,60 @@ live_design! {
     use link::widgets::*;
     use crate::style::*;
 
-    EntryRow = <ListRow> {
-        flow: Right, spacing: 10
-        align: {y: 0.5}
-        margin: {left: 14, right: 14, top: 3, bottom: 3}
-        padding: {left: 14, right: 14, top: 11, bottom: 11}
-        icon = <Icon> {
-            icon_walk: { width: 20, height: 20 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/file.svg"), color: (ARCO_FAINT) }
-        }
-        name = <ArcoText> { width: Fill, flow: Right }
-        tag = <SmallText> { draw_text: { color: (ARCO_ACCENT) } }
-    }
-
     pub FilesScreen = {{FilesScreen}} {
         width: Fill, height: Fill
         flow: Down
+        show_bg: true
+        draw_bg: { color: (ARCO_DESK) }
+        // The folder on screen with the branch under it, and beside it the way up and the
+        // project's history.
         <View> {
             width: Fill, height: Fit
             flow: Down, spacing: 6
-            padding: {left: 18, right: 16, top: 4, bottom: 6}
+            padding: {left: 20, right: 16, top: 4, bottom: 11}
+            <View> {
+                width: Fill, height: Fit
+                spacing: 8
+                align: {y: 0.5}
+                <View> {
+                    width: Fill, height: Fit
+                    flow: Down, spacing: 2
+                    path = <LineText> { draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_TITLE) } } }
+                    git_box = <View> {
+                        visible: false
+                        width: Fill, height: Fit
+                        git = <LineText> { draw_text: { color: (ARCO_MUTED), text_style: { font_size: (ARCO_SIZE_FACTS) } } }
+                    }
+                }
+                up = <MiniButton> {
+                    visible: false
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/chevron_up.svg") }
+                }
+                history = <MiniButton> {
+                    visible: false
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/clock.svg") }
+                }
+            }
             mode_box = <View> {
                 visible: false
                 width: Fill, height: Fit
-                mode = <ArcoText> {width: Fill, draw_text: {color: (ARCO_PRIMARY), text_style: {font_size: 10.0}}}
-            }
-            git_box = <View> {
-                visible: false
-                width: Fill, height: Fit
-                spacing: 8, align: {y: 0.5}
-                git = <MutedText> { width: Fill }
-                history = <ChipButton> {
-                    visible: false
-                    draw_icon: { svg_file: dep("crate://self/resources/icons/branch.svg") }
-                }
-            }
-            location = <View> {
-                width: Fill, height: Fit
-                spacing: 8, align: {y: 0.5}
-                up = <ChipButton> {
-                    draw_icon: { svg_file: dep("crate://self/resources/icons/back.svg") }
-                }
-                path = <StrongText> { width: Fill, flow: Right }
+                mode = <MutedText> { width: Fill, draw_text: { color: (ARCO_PRIMARY) } }
             }
             error_box = <View> {
                 visible: false
                 width: Fill, height: Fit
-                error = <ErrorText> {width: Fill}
+                error = <MutedText> { width: Fill }
             }
         }
         list = <PortalList> {
             width: Fill, height: Fill
+            scroll_bar: { bar_size: 0.0 }
             Section = <SectionTitle> {}
             Change = <EntryRow> {}
-            Folder = <EntryRow> {
-                icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: (ARCO_MUTED) } }
-            }
+            Folder = <FolderEntryRow> {}
             File = <EntryRow> {}
+            Picture = <EntryRow> { icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/image.svg") } } }
+            Tail = <View> { width: Fill, height: 28 }
         }
     }
 
@@ -86,7 +86,7 @@ live_design! {
         width: Fill, height: Fit
         padding: {left: 10, right: 10, top: 1, bottom: 1}
         show_bg: true
-        draw_bg: { color: (ARCO_SURFACE) }
+        draw_bg: { color: (ARCO_BG) }
         // Which commit last changed the line, on the first line of each run.
         who_box = <View> {
             visible: false
@@ -101,7 +101,7 @@ live_design! {
         number = <Label> {
             width: 40
             padding: 0
-            draw_text: { text_style: <THEME_FONT_CODE> { font_size: 8.5 }, color: (ARCO_MUTED) }
+            draw_text: { text_style: <ARCO_FONT_CODE> { font_size: 8.25 }, color: (ARCO_FAINT) }
         }
         text = <Label> {
             width: Fill
@@ -115,16 +115,21 @@ live_design! {
         flow: Down
         <View> {
             width: Fill, height: Fit
-            flow: Down, spacing: 4
-            padding: {left: 18, right: 16, top: 2, bottom: 8}
+            spacing: 10
+            align: {y: 0.5}
+            padding: {left: 20, right: 16, top: 2, bottom: 10}
             <View> {
                 width: Fill, height: Fit
-                spacing: 8, align: {y: 0.5}
-                path = <StrongText> { width: Fill }
-                blame = <ChipButton> { visible: false }
+                flow: Down, spacing: 2
+                path_box = <View> {
+                    width: Fill, height: Fit
+                    path = <ArcoText> { width: Fill, draw_text: { text_style: { font_size: (ARCO_SIZE_SUB) } } }
+                }
+                note = <MutedText> { width: Fill }
             }
-            note = <MutedText> { width: Fill }
+            blame = <MiniButton> { visible: false }
         }
+        <Hairline> {}
         // An image file: the picture as wide as the screen, scrolling when it is tall; a tap
         // opens it full screen.
         picture_box = <ScrollYView> {
@@ -137,8 +142,10 @@ live_design! {
         }
         text_box = <View> {
             width: Fill, height: Fill
+            padding: {top: 5}
             lines = <PortalList> {
                 width: Fill, height: Fill
+                scroll_bar: { bar_size: 0.0 }
                 Line = <LineRow> {}
             }
         }
@@ -242,6 +249,22 @@ impl Widget for FilesScreen {
                 Some(Row::Section(_)) | None => {}
             }
         }
+        let cwd = state
+            .session()
+            .and_then(|session| session.files.cwd.clone());
+        for (index, _) in super::menu::held_rows(&list, actions) {
+            let path = match rows.get(index) {
+                Some(Row::Change { path, status }) if *status != "deleted" => path,
+                Some(Row::File { path, .. }) => path,
+                _ => continue,
+            };
+            if let Some(cwd) = cwd.clone().filter(|_| services::offered().exchange) {
+                intents.push(AppAction::Work(WorkAction::FileMenu {
+                    cwd,
+                    path: (*path).to_owned(),
+                }));
+            }
+        }
         for intent in intents {
             cx.widget_action(self.widget_uid(), &scope.path, intent);
         }
@@ -262,9 +285,8 @@ impl Widget for FilesScreen {
             self.view(ids!(mode_box)).set_visible(cx, !mode.is_empty());
             style::set_label(cx, &self.label(ids!(mode)), mode);
             let git = match &files.status {
-                Some(status) if status.is_repo => trf!(
-                    "分支 {} · {}",
-                    "Branch {} · {}",
+                Some(status) if status.is_repo => format!(
+                    "{} · {}",
                     status
                         .branch
                         .as_deref()
@@ -284,12 +306,13 @@ impl Widget for FilesScreen {
             let repo = files.status.as_ref().is_some_and(|status| status.is_repo);
             history.set_visible(cx, repo && state.attach_to.is_none());
             style::set_button(cx, &history, tr!("历史", "History"));
+            // The project's name stands for its root.
             let path = if files.dir.is_empty() {
-                "/"
+                crate::app::project_name(files.cwd.as_deref().unwrap_or_default())
             } else {
                 files.dir.as_str()
             };
-            self.label(ids!(path)).set_text(cx, path);
+            style::set_label(cx, &self.label(ids!(path)), path);
             let up = self.button(ids!(up));
             up.set_visible(cx, !files.dir.is_empty());
             style::set_button(cx, &up, tr!("上一级", "Up"));
@@ -311,40 +334,49 @@ impl Widget for FilesScreen {
             };
             let rows = rows(state);
             let list = widget.as_portal_list();
+            super::keep_in_range(&list, rows.len() + 1);
             let Some(mut list) = list.borrow_mut() else {
                 continue;
             };
-            list.set_item_range(cx, 0, rows.len());
+            list.set_item_range(cx, 0, rows.len() + 1);
             while let Some(index) = list.next_visible_item(cx) {
                 let Some(row) = rows.get(index) else {
+                    list.item(cx, index, live_id!(Tail))
+                        .draw_all(cx, &mut Scope::empty());
                     continue;
                 };
                 let item = match row {
                     Row::Section(text) => {
                         let item = list.item(cx, index, live_id!(Section));
-                        item.label(ids!(text)).set_text(cx, text);
-                        item.label(ids!(count)).set_text(cx, "");
+                        style::set_label(cx, &item.label(ids!(text)), text);
                         item
                     }
                     Row::Change { path, status } => {
                         let item = list.item(cx, index, live_id!(Change));
-                        item.label(ids!(name)).set_text(cx, path);
-                        item.label(ids!(tag)).set_text(cx, change_label(status));
+                        fill_change(cx, &item, path, status);
                         item
                     }
                     Row::Folder { name, .. } => {
                         let item = list.item(cx, index, live_id!(Folder));
-                        item.label(ids!(name)).set_text(cx, name);
-                        item.label(ids!(tag)).set_text(cx, "");
+                        style::fill_entry(cx, &item, name, "");
                         item
                     }
                     Row::File { name, .. } => {
-                        let item = list.item(cx, index, live_id!(File));
-                        item.label(ids!(name)).set_text(cx, name);
-                        item.label(ids!(tag)).set_text(cx, "");
+                        let template = if is_picture(name) {
+                            live_id!(Picture)
+                        } else {
+                            live_id!(File)
+                        };
+                        let item = list.item(cx, index, template);
+                        style::fill_entry(cx, &item, name, "");
                         item
                     }
                 };
+                if !matches!(row, Row::Section(_)) {
+                    let (first, last) =
+                        super::run_ends(&rows, index, |row| !matches!(row, Row::Section(_)));
+                    style::place_in_group(cx, &item, first, last);
+                }
                 item.draw_all(cx, &mut Scope::empty());
             }
         }
@@ -358,6 +390,36 @@ fn is_picture(path: &str) -> bool {
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
         .iter()
         .any(|extension| path.ends_with(extension))
+}
+
+/// The text of the file at `path`, when the preview shows it.
+pub(crate) fn shown_text<'a>(session: &'a Session, path: &str) -> Option<&'a str> {
+    let preview = session.files.preview.as_ref()?;
+    match &preview.file.as_ref()?.content {
+        FilePreviewContent::Text { text, .. } if preview.path == path && !text.is_empty() => {
+            Some(text.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// A changed file: its name over its folder, and what happened to it in that change's color.
+pub(crate) fn fill_change(cx: &mut Cx, row: &WidgetRef, path: &str, status: &str) {
+    let (place, name) = path.rsplit_once('/').unwrap_or(("", path));
+    style::fill_entry(cx, row, name, place);
+    let tag = row.label(ids!(tag));
+    style::set_label(cx, &tag, change_label(status));
+    let ink = style::rgb(change_tone(status));
+    tag.apply_over(cx, live! { draw_text: { color: (ink) } });
+}
+
+fn change_tone(status: &str) -> u32 {
+    match status {
+        "added" | "copied" | "untracked" => style::GREEN_INK,
+        "deleted" => style::RED_INK,
+        "conflicted" | "unmerged" => style::PURPLE,
+        _ => style::ORANGE_INK,
+    }
 }
 
 /// A Git change status as the host reports it, in the interface language when it is a known one.
@@ -457,14 +519,14 @@ impl Widget for PreviewScreen {
                 let row = list.item(cx, index, live_id!(Line));
                 let (number, color) = if self.lines.diff {
                     let color = match text.as_bytes().first() {
-                        Some(b'+') if !text.starts_with("+++") => crate::style::rgb(0xDCFAE6),
-                        Some(b'-') if !text.starts_with("---") => crate::style::rgb(0xFFE8E8),
-                        Some(b'@') => crate::style::rgb(0xEDF2FF),
-                        _ => crate::style::rgb(0xFFFFFF),
+                        Some(b'+') if !text.starts_with("+++") => style::rgb(style::GREEN_SOFT),
+                        Some(b'-') if !text.starts_with("---") => style::rgb(style::RED_SOFT),
+                        Some(b'@') => style::rgb(style::BLUE_SOFT),
+                        _ => style::rgb(style::BG),
                     };
                     (String::new(), color)
                 } else {
-                    ((index + 1).to_string(), crate::style::rgb(0xFFFFFF))
+                    ((index + 1).to_string(), style::rgb(style::BG))
                 };
                 row.apply_over(cx, live! { draw_bg: { color: (color) } });
                 row.label(ids!(number)).set_text(cx, &number);
@@ -488,6 +550,9 @@ impl PreviewScreen {
         else {
             return;
         };
+        // The title has the name already.
+        let nested = preview.path.contains(['/', '\\']);
+        self.view(ids!(path_box)).set_visible(cx, nested);
         self.label(ids!(path)).set_text(cx, &preview.path);
         let (note, text, diff) = if preview.loading {
             (
@@ -520,24 +585,25 @@ impl PreviewScreen {
                 } => {
                     let note = if *truncated {
                         trf!(
-                            "{} 字节，只显示前一部分。",
-                            "{} bytes, showing the first part.",
-                            file.size_bytes
+                            "{}，只显示前一部分。",
+                            "{}, showing the first part.",
+                            crate::text::file_size(file.size_bytes)
                         )
                     } else {
-                        trf!("{} 字节", "{} bytes", file.size_bytes)
+                        crate::text::file_size(file.size_bytes)
                     };
                     (note, text.clone(), false)
                 }
-                FilePreviewContent::Image { mime_type, .. } => (
-                    trf!(
-                        "{mime_type} 图片，{} 字节。点按图片可全屏查看。",
-                        "{mime_type} image, {} bytes. Tap it to see it full screen.",
-                        file.size_bytes
-                    ),
-                    String::new(),
-                    false,
-                ),
+                FilePreviewContent::Image { mime_type, .. } => {
+                    // The host may send a smaller copy of another type.
+                    let mime_type = media::image_mime(&preview.path).unwrap_or(mime_type);
+                    let note = trf!(
+                        "{mime_type} 图片，{}。点按图片可全屏查看。",
+                        "{mime_type} image, {}. Tap it to see it full screen.",
+                        crate::text::file_size(file.size_bytes)
+                    );
+                    (note, String::new(), false)
+                }
                 FilePreviewContent::Unsupported { reason } => {
                     (reason.clone(), String::new(), false)
                 }

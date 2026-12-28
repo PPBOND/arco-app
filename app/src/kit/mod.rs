@@ -10,15 +10,29 @@
 
 use makepad_widgets::*;
 
+pub mod agent_mark;
+pub mod charts;
 pub mod chat_line;
+pub mod composer_tray;
+mod control_row;
+pub mod controls;
+pub mod keyboard_space;
 pub mod message_markdown;
 pub mod messages;
 mod motion;
 pub mod prompt_input;
+pub mod swipe_row;
 pub mod theme;
+pub mod touch_scroll;
 
 pub fn live_design(cx: &mut Cx) {
     theme::live_design(cx);
+    keyboard_space::live_design(cx);
+    controls::live_design(cx);
+    agent_mark::live_design(cx);
+    charts::live_design(cx);
+    touch_scroll::live_design(cx);
+    swipe_row::live_design(cx);
     // Moly Kit widgets read their theme through this link.
     cx.link(live_id!(moly_kit_theme), live_id!(theme_moly_kit_light));
     makepad_code_editor::live_design(cx);
@@ -26,4 +40,5 @@ pub fn live_design(cx: &mut Cx) {
     chat_line::live_design(cx);
     messages::live_design(cx);
     prompt_input::live_design(cx);
+    composer_tray::live_design(cx);
 }

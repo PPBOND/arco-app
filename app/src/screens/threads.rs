@@ -1,7 +1,6 @@
-//! A project's page, laid out like Kettu's: its conversations in time groups (pinned, today,
-//! yesterday, earlier this week, then by month), each row with the agent's mark, the title and
-//! its state or time, and a floating "New session" bar at the bottom. More pages load as the
-//! list reaches its end. The row templates here are shared with the home's project tree.
+//! A project's page: its conversations in time groups (pinned, today, yesterday, earlier this
+//! week, then by month), each group a card, and a floating button that starts another one. More
+//! pages load as the list reaches its end. The other lists of conversations use the same rows.
 
 use std::collections::HashMap;
 
@@ -12,8 +11,12 @@ use arco_mobile_core::{
 use makepad_widgets::*;
 
 use crate::{
+    kit::{
+        agent_mark::AgentMarkWidgetRefExt,
+        swipe_row::{self, SwipeRowAction, SwipeRowWidgetRefExt},
+    },
     state::{AppAction, AppState},
-    style::set_label,
+    style::{self, set_label},
     text,
     workbench::WorkAction,
 };
@@ -24,54 +27,12 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
-
-    // The agent of a conversation: a small colored square with its initial.
-    pub AgentMark = <View> {
-        width: 18, height: 18
-        align: {x: 0.5, y: 0.5}
-        show_bg: true
-        draw_bg: {
-            color: (ARCO_TEXT)
-            fn pixel(self) -> vec4 {
-                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 2.5);
-                sdf.fill(self.color);
-                return sdf.result;
-            }
-        }
-        letter = <Label> {
-            padding: 0
-            draw_text: { color: #FFFFFF, text_style: <THEME_FONT_BOLD> { font_size: 7.5 } }
-        }
-    }
-
-    // A running conversation: Kettu's dot matrix in orange.
-    pub RunningMark = <View> {
-        width: 13, height: 13
-        show_bg: true
-        draw_bg: {
-            color: (ARCO_ACCENT)
-            fn pixel(self) -> vec4 {
-                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                let step = self.rect_size.x / 3.0;
-                let r = step * 0.32;
-                for i in 0..3 {
-                    for j in 0..3 {
-                        let x = step * (float(i) + 0.5);
-                        let y = step * (float(j) + 0.5);
-                        sdf.circle(x, y, r);
-                        let near = 1.0 - (abs(float(i) - 1.0) + abs(float(j) - 1.0)) * 0.28;
-                        sdf.fill(vec4(self.color.xyz, self.color.w * near));
-                    }
-                }
-                return sdf.result;
-            }
-        }
-    }
+    use crate::kit::agent_mark::*;
+    use crate::kit::swipe_row::*;
 
     // A small filled circle of a given color.
     pub StateDot = <View> {
-        width: 7, height: 7
+        width: 8, height: 8
         show_bg: true
         draw_bg: {
             color: (ARCO_ATT_DOT)
@@ -84,165 +45,218 @@ live_design! {
         }
     }
 
-    // Kettu's section bar: "Projects 3", 15sp semibold with a faint count.
-    pub KettuSection = <View> {
+    // What goes on in a conversation: a dot and a word, hidden while nothing does.
+    pub StateBox = <View> {
+        visible: false
+        width: Fit, height: Fit
+        spacing: 5
+        align: {y: 0.5}
+        state_dot = <StateDot> {}
+        state = <Label> {
+            padding: 0
+            draw_text: { color: (ARCO_ATT), text_style: <ArcoStrong> { font_size: (ARCO_SIZE_META) } }
+        }
+    }
+
+    // In front of the title of a pinned conversation, closer to it than the row's spacing.
+    PinBox = <View> {
+        visible: false
+        width: Fit, height: Fit
+        margin: {right: -4}
+        <Symbol> {
+            icon_walk: { width: 13, height: 13 }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/pinned.svg"), color: (ARCO_ORANGE) }
+        }
+    }
+
+    // The heading over a group of rows, with how many it holds.
+    pub GroupHeading = <View> {
         width: Fill, height: Fit
-        padding: {left: 18, right: 18, top: 14, bottom: 5}
+        padding: {left: 32, right: 32, top: 18, bottom: 7}
         spacing: 6
         align: {y: 0.5}
         text = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_TEXT2), text_style: <ConversationStrong> { font_size: 11.25 } }
+            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SECTION) } }
         }
         count = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 9.75 } }
+            draw_text: { color: (ARCO_FAINT), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SECTION) } }
         }
     }
 
-    // One conversation: the agent's mark in a 20 wide slot, the title, and its state or time.
-    pub SessionRow = <View> {
-        width: Fill, height: Fit
-        padding: {left: 18, right: 18, top: 9, bottom: 9}
-        spacing: 10
-        align: {y: 0.5}
-        cursor: Hand
-        <RoundedView> {
-            width: 28, height: 28
-            align: {x: 0.5, y: 0.5}
-            draw_bg: {color: (ARCO_SURFACE_MUTED), border_radius: 5.0}
-            <Icon> {
-                icon_walk: {width: 16, height: Fit}
-                draw_icon: {svg_file: dep("crate://self/resources/icons/nav-chats.svg"), color: (ARCO_ICON)}
+    // One conversation, like a mail in its list: the title with its time, and under it what was
+    // said last with its state.
+    pub ChatRow = <TapGroupRow> {
+        padding: {left: 14, right: 14, top: 11, bottom: 12}
+        spacing: 12
+        align: {y: 0.0}
+        draw_bg: { inset: 64.0 }
+        <View> {
+            width: 38, height: 39
+            flow: Overlay
+            align: {x: 0.5, y: 1.0}
+            mark_box = <View> {
+                width: Fit, height: Fit
+                mark = <AgentMark> {}
+            }
+            // While the user chooses several conversations.
+            pick = <View> {
+                visible: false
+                width: Fill, height: Fill
+                align: {x: 0.5, y: 0.5}
+                pick_icon = <Symbol> { icon_walk: { width: 27, height: 27 } }
             }
         }
         <View> {
             width: Fill, height: Fit
             flow: Down, spacing: 2
-            title = <Label> {
-                width: Fill
-                padding: 0
-                flow: Right
-                draw_text: {color: (ARCO_TEXT), text_style: <ConversationStrong> {font_size: 11.25, line_spacing: 1.22}}
-            }
-            preview_box = <View> {
-                visible: false
+            <View> {
                 width: Fill, height: Fit
-                preview = <Label> {
-                    width: Fill
+                spacing: 8
+                align: {y: 0.5}
+                pin_box = <PinBox> {}
+                title = <LineText> { draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_BODY) } } }
+                when = <Label> {
                     padding: 0
-                    flow: Right
-                    draw_text: {color: (ARCO_MUTED), text_style: <ConversationBody> {font_size: 9.25, line_spacing: 1.22}}
+                    draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
                 }
             }
-        }
-        waiting = <View> {
-            visible: false
-            width: Fit, height: Fit
-            spacing: 5
-            align: {y: 0.5}
-            <StateDot> {}
-            waiting_text = <Label> {
-                padding: 0
-                draw_text: { color: (ARCO_ATT), text_style: <ConversationStrong> { font_size: 9.4 } }
-            }
-        }
-        running = <View> {
-            visible: false
-            width: Fit, height: Fit
-            <RunningMark> {}
-        }
-        failed = <View> {
-            visible: false
-            width: Fit, height: Fit
-            failed_text = <Label> {
-                padding: 0
-                draw_text: { color: (ARCO_DANGER), text_style: <ConversationStrong> { font_size: 9.4 } }
-            }
-        }
-        when_box = <View> {
-            width: Fit, height: Fit
-            when = <Label> {
-                padding: 0
-                draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 9.4 } }
+            <View> {
+                width: Fill, height: Fit
+                spacing: 8
+                align: {y: 0.5}
+                preview = <LineText> { draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SUB) } } }
+                state_box = <StateBox> {}
             }
         }
     }
 
-    // "Archived conversations" under a list: a quiet row that opens them.
-    pub ArchivedFoot = <View> {
-        width: Fill, height: Fit
-        padding: {left: 20, right: 20, top: 14, bottom: 10}
-        spacing: 10
-        align: {y: 0.5}
-        cursor: Hand
+    // A conversation inside its project's card: one plain line with a small logo, in the columns of
+    // the project's folder and name, so that the two are told apart at a glance.
+    pub ChatLine = <TapGroupRow> {
+        height: 44
+        padding: {left: 14, right: 14, top: 0, bottom: 0}
+        draw_bg: { inset: 64.0 }
         <View> {
-            width: 20, height: 20
-            align: {x: 0.5, y: 0.5}
-            <Icon> {
-                icon_walk: { width: 16, height: 16 }
-                draw_icon: { svg_file: dep("crate://self/resources/icons/archive.svg"), color: (ARCO_FAINT) }
+            width: 38, height: Fit
+            align: {x: 0.5}
+            mark = <AgentLogo> { width: 22, height: 22 }
+        }
+        pin_box = <PinBox> {}
+        title = <LineText> { draw_text: { color: (ARCO_TEXT2), text_style: { font_size: (ARCO_SIZE_PILL) } } }
+        state_box = <StateBox> {}
+        when_box = <View> {
+            width: Fit, height: Fit
+            when = <Label> {
+                padding: 0
+                draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_META) } }
             }
         }
-        text = <Label> {
-            width: Fill
-            padding: 0
-            flow: Right, draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 10.1 } }
+    }
+
+    // The same two with buttons a finger uncovers.
+    pub SwipeChatRow = <SwipeRow> { row = <ChatRow> {} }
+    pub SwipeChatLine = <SwipeRow> { row = <ChatLine> {} }
+
+    // A quiet row that opens another list, such as the archived conversations.
+    pub LinkRow = <TapGroupRow> {
+        padding: {left: 14, right: 12, top: 12, bottom: 12}
+        draw_bg: { inset: 64.0 }
+        icon_box = <View> {
+            width: 38, height: Fit
+            align: {x: 0.5, y: 0.5}
+            link_icon = <Symbol> {
+                draw_icon: { svg_file: dep("crate://self/resources/icons/archive.svg"), color: (ARCO_PRIMARY) }
+            }
         }
-        <Icon> {
-            icon_walk: { width: 10, height: 10 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/next.svg"), color: (ARCO_FAINT) }
+        text = <LineText> {}
+        value = <Label> {
+            padding: 0
+            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_PILL) } }
+        }
+        <ChevronMark> {}
+    }
+
+    // The page fades out under what floats over its end.
+    pub BottomFade = <View> {
+        width: Fill, height: 116
+        show_bg: true
+        draw_bg: {
+            color: (ARCO_DESK)
+            fn pixel(self) -> vec4 {
+                let a = smoothstep(0.0, 0.85, self.pos.y) * 0.94;
+                return vec4(self.color.xyz * a, a);
+            }
+        }
+    }
+
+    // Starts a conversation, floating at the end of a list.
+    pub ComposeButton = <Button> {
+        width: 68, height: 68
+        padding: 0, margin: 0, spacing: 0
+        text: ""
+        align: {x: 0.5, y: 0.5}
+        icon_walk: { width: 27, height: 27, margin: {left: 1, bottom: 2} }
+        draw_icon: {
+            svg_file: dep("crate://self/resources/icons/write.svg")
+            color: #FFFFFF
+            color_hover: #FFFFFF
+            color_down: #FFFFFF
+            color_focus: #FFFFFF
+        }
+        draw_bg: {
+            uniform base: (ARCO_ACCENT)
+            uniform pressed: (ARCO_ACCENT_DOWN)
+            uniform shadow: (ARCO_SHADOW)
+            fn pixel(self) -> vec4 {
+                let p = self.pos * self.rect_size;
+                let c = self.rect_size * 0.5;
+                let r = c.x - 5.0;
+                let fall = clamp(1.0 - (length(p - c - vec2(0.0, 1.5)) - r + 1.5) / 5.0, 0.0, 1.0);
+                let sdf = Sdf2d::viewport(p);
+                sdf.clear(vec4(0.0, 0.0, 0.0, self.shadow.w * 1.3 * fall * fall));
+                sdf.circle(c.x, c.y, r);
+                sdf.fill(mix(self.base, self.pressed, self.down));
+                return sdf.result;
+            }
         }
     }
 
     pub ThreadsScreen = {{ThreadsScreen}} {
         width: Fill, height: Fill
         flow: Overlay
+        show_bg: true, draw_bg: { color: (ARCO_DESK) }
         <View> {
             width: Fill, height: Fill
             flow: Down
             status = <View> {
                 width: Fill, height: Fit
-                padding: {left: 20, right: 20, top: 10, bottom: 6}
+                padding: {left: 32, right: 32, top: 14, bottom: 6}
                 text = <MutedText> { width: Fill }
             }
             list = <PortalList> {
                 width: Fill, height: Fill
-                Header = <KettuSection> { padding: {top: 14, bottom: 4} }
-                Row = <SessionRow> {}
+                reuse_items: true
+                scroll_bar: { bar_size: 0.0 }
+                Header = <GroupHeading> {}
+                Row = <SwipeChatRow> {}
                 More = <View> {
                     width: Fill, height: Fit
                     padding: 14
                     align: {x: 0.5}
                     text = <MutedText> {}
                 }
-                Archived = <ArchivedFoot> {}
-                // Room under the last row for the floating bar.
-                Tail = <View> { width: Fill, height: 84 }
+                Archived = <LinkRow> { margin: {top: 18} }
+                // Room under the last row for the floating button.
+                Tail = <View> { width: Fill, height: 100 }
             }
         }
-        // Kettu's floating "New session" bar.
         new_bar = <View> {
             width: Fill, height: Fill
-            align: {y: 1.0}
-            padding: {left: 12, right: 12, bottom: 14}
-            bar = <RoundedView> {
-                width: Fill, height: 54
-                padding: {left: 18, right: 18}
-                spacing: 10
-                align: {y: 0.5}
-                cursor: Hand
-                draw_bg: { color: (ARCO_TRAY), border_radius: 13.5, border_size: 1.0, border_color: (ARCO_HAIRLINE_SOFT) }
-                <Icon> {
-                    icon_walk: { width: 18, height: 18 }
-                    draw_icon: { svg_file: dep("crate://self/resources/icons/edit.svg"), color: (ARCO_TEXT2) }
-                }
-                label = <Label> {
-                    width: Fill
-                    padding: 0
-                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 11.6 } }
-                }
-            }
+            align: {x: 1.0, y: 1.0}
+            padding: {right: 14, bottom: 12}
+            compose = <ComposeButton> {}
         }
     }
 }
@@ -397,7 +411,9 @@ pub(crate) fn lines(
 
 impl Widget for ThreadsScreen {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        self.view.handle_event(cx, event, scope);
+        let steady = swipe_row::steady(cx, event);
+        self.view
+            .handle_event(cx, steady.as_ref().unwrap_or(event), scope);
         let uid = self.widget_uid();
         if std::mem::take(&mut self.want_more) {
             cx.widget_action(uid, &scope.path, AppAction::MoreThreads);
@@ -405,18 +421,14 @@ impl Widget for ThreadsScreen {
         let Event::Actions(actions) = event else {
             return;
         };
-        if self
-            .view(ids!(new_bar.bar))
-            .finger_up(actions)
-            .is_some_and(|up| up.was_tap())
-        {
+        if self.button(ids!(compose)).clicked(actions) {
             cx.widget_action(uid, &scope.path, AppAction::NewThread);
         }
         let list = self.portal_list(ids!(list));
         let mut intents = Vec::new();
         for (row, _) in super::tapped_rows(&list, actions) {
             if let Some(thread_id) = self.drawn.get(&row) {
-                intents.push(AppAction::OpenThread(thread_id.clone()));
+                intents.push(tap_action(thread_id, scope.data.get::<AppState>()));
             } else if Some(row) == self.archived_row {
                 let project = scope
                     .data
@@ -428,7 +440,13 @@ impl Widget for ThreadsScreen {
         }
         for (row, _) in super::menu::held_rows(&list, actions) {
             if let Some(thread_id) = self.drawn.get(&row) {
-                intents.push(AppAction::Work(WorkAction::ThreadMenu(thread_id.clone())));
+                intents.push(hold_action(thread_id, scope.data.get::<AppState>()));
+            }
+        }
+        for (row, action) in swipe_row::chosen(&list, actions) {
+            if let Some(thread_id) = self.drawn.get(&row) {
+                let state = scope.data.get::<AppState>();
+                intents.extend(swipe_action(thread_id, action, state));
             }
         }
         for intent in intents {
@@ -455,12 +473,7 @@ impl Widget for ThreadsScreen {
             set_label(cx, &self.label(ids!(status.text)), text);
             self.view(ids!(status)).set_visible(cx, !text.is_empty());
             self.view(ids!(new_bar))
-                .set_visible(cx, list.project.is_some());
-            set_label(
-                cx,
-                &self.label(ids!(new_bar.label)),
-                tr!("新建会话…", "New session…"),
-            );
+                .set_visible(cx, list.project.is_some() && state.work.selection.is_none());
         }
         while let Some(widget) = self.view.draw_walk(cx, scope, walk).step() {
             if widget.widget_uid() != list_uid {
@@ -471,7 +484,10 @@ impl Widget for ThreadsScreen {
                 .get::<AppState>()
                 .and_then(|state| state.active.as_ref())
                 .map_or_else(String::new, |active| active.record.id.clone());
-            let Some(session) = scope.data.get::<AppState>().and_then(AppState::session) else {
+            let Some(state) = scope.data.get::<AppState>() else {
+                continue;
+            };
+            let Some(session) = state.session() else {
                 continue;
             };
             let now = arco_mobile_core::now_ms();
@@ -487,10 +503,10 @@ impl Widget for ThreadsScreen {
                 list_ref.set_first_id_and_scroll(0, 0.0);
                 self.shown_for = shown_for;
             }
+            super::keep_in_range(&list_ref, lines.len());
             let Some(mut list) = list_ref.borrow_mut() else {
                 continue;
             };
-            let width = cx.turtle().inner_rect().size.x;
             self.drawn.clear();
             self.archived_row = None;
             list.set_item_range(cx, 0, lines.len());
@@ -506,7 +522,12 @@ impl Widget for ThreadsScreen {
                             continue;
                         };
                         let row = list.item(cx, index, live_id!(Row));
-                        fill_session_row(cx, &row, thread, width - 80.0);
+                        let (first, last) =
+                            super::run_ends(&lines, index, |line| matches!(line, Line::Thread(_)));
+                        style::place_in_group(cx, &row, first, last);
+                        fill_chat_row(cx, &row, thread, false);
+                        show_pick(cx, &row, &thread.id, state);
+                        bind_swipe(cx, &row, thread, state);
                         self.drawn.insert(index, thread.id.clone());
                         row.draw_all(cx, &mut Scope::empty());
                     }
@@ -552,90 +573,184 @@ pub fn fill_section(cx: &mut Cx2d, row: &WidgetRef, title: &str, count: Option<u
     );
 }
 
-/// The color of an agent's mark: Claude's clay, Codex's black, Gemini's blue, and for other
-/// agents one of a few calm colors picked by the name.
-pub fn agent_color(agent_id: &str) -> Vec4 {
-    let id = agent_id.to_ascii_lowercase();
-    let hex: u32 = if id.contains("claude") {
-        0xD97757
-    } else if id.contains("codex") {
-        0x1F1F1F
-    } else if id.contains("gemini") {
-        0x4285F4
-    } else {
-        const CALM: [u32; 6] = [0x0060E2, 0x22A06B, 0x7C3AED, 0xF2581B, 0x0891B2, 0xDB2777];
-        let sum = id.bytes().fold(0usize, |sum, byte| sum + usize::from(byte));
-        CALM[sum % CALM.len()]
-    };
-    // These are brand backgrounds beneath a fixed white monogram, not text ink.
-    crate::style::fixed_color(hex, 1.0)
-}
-
-/// Fills an agent mark with the agent's color and initial.
-pub fn fill_agent_mark(cx: &mut Cx2d, mark: &ViewRef, agent_id: &str) {
-    let color = agent_color(agent_id);
-    mark.apply_over(cx, live! { draw_bg: { color: (color) } });
-    let letter = agent_id
-        .chars()
-        .next()
-        .unwrap_or('A')
-        .to_uppercase()
-        .to_string();
-    set_label(cx, &mark.label(ids!(letter)), &letter);
-}
-
-/// The caller accounts for insets, icon and gaps in the row template. Keep
-/// room for the trailing time or state without applying layout on every bind.
-pub fn fill_session_row(
-    cx: &mut Cx2d,
-    row: &WidgetRef,
-    thread: &ThreadSummary,
-    content_width: f64,
-) {
-    let trailing = if thread.archived { 0.0 } else { 68.0 };
-    let text_width = content_width - trailing;
-    let columns = text::columns(text_width, 11.25);
-    let title = text::one_line(&thread.title, columns);
-    let title = if title.is_empty() {
+/// The title of a conversation on one line.
+fn title_of(thread: &ThreadSummary) -> String {
+    let title = text::flat(&thread.title);
+    if title.is_empty() {
         tr!("未命名会话", "Untitled").to_owned()
     } else {
         title
+    }
+}
+
+/// Its agent, title and pin, the same in every list.
+fn fill_chat(cx: &mut Cx2d, row: &WidgetRef, thread: &ThreadSummary, title: &str) {
+    row.agent_mark(ids!(mark)).set(cx, &thread.agent_id);
+    row.view(ids!(pin_box))
+        .set_visible(cx, thread.pinned && !thread.archived);
+    set_label(cx, &row.label(ids!(title)), title);
+}
+
+/// Shows `state` in a `StateBox`: of one conversation, or of `count` in a folded project.
+pub fn fill_state(cx: &mut Cx2d, row: &WidgetRef, state: Option<ChatState>, count: Option<usize>) {
+    row.view(ids!(state_box)).set_visible(cx, state.is_some());
+    let Some((name, dot, ink)) = state.map(ChatState::look) else {
+        return;
     };
-    set_label(cx, &row.label(ids!(title)), &title);
-    let when = super::short_ago(thread.updated_at);
-    let preview = if thread.archived {
-        (!when.is_empty()).then_some(when.as_str())
+    let name = count.map_or_else(|| name.to_owned(), |count| format!("{name} {count}"));
+    set_label(cx, &row.label(ids!(state)), &name);
+    let (dot, ink) = (style::rgb(dot), style::rgb(ink));
+    row.view(ids!(state_dot))
+        .apply_over(cx, live! { draw_bg: { color: (dot) } });
+    row.label(ids!(state))
+        .apply_over(cx, live! { draw_text: { color: (ink) } });
+}
+
+/// A conversation in a list. `project` also says which project it works in, for lists across
+/// projects.
+pub fn fill_chat_row(cx: &mut Cx2d, row: &WidgetRef, thread: &ThreadSummary, project: bool) {
+    let title = title_of(thread);
+    fill_chat(cx, row, thread, &title);
+    set_label(
+        cx,
+        &row.label(ids!(when)),
+        &super::short_ago(thread.updated_at),
+    );
+    let said = thread
+        .preview
+        .as_deref()
+        .map(crate::render::first_line)
+        .map(text::flat)
+        .filter(|said| !said.is_empty() && *said != title);
+    let project = thread
+        .cwd
+        .as_deref()
+        .filter(|_| project)
+        .map(crate::app::project_name);
+    let preview = match (project, said) {
+        (Some(project), Some(said)) => format!("{project} · {said}"),
+        (Some(project), None) => project.to_owned(),
+        (None, Some(said)) => said,
+        (None, None) => thread
+            .model
+            .clone()
+            .unwrap_or_else(|| thread.agent_id.clone()),
+    };
+    set_label(cx, &row.label(ids!(preview)), &preview);
+    fill_state(cx, row, ChatState::of(thread), None);
+}
+
+/// Shows on a [`ChatRow`](fill_chat_row) whether it is chosen, while the user chooses several.
+pub fn show_pick(cx: &mut Cx2d, row: &WidgetRef, thread_id: &str, state: &AppState) {
+    let selection = state.work.selection.as_ref();
+    row.view(ids!(mark_box))
+        .set_visible(cx, selection.is_none());
+    row.view(ids!(pick)).set_visible(cx, selection.is_some());
+    let Some(selection) = selection else {
+        return;
+    };
+    let (symbol, color) = if selection.contains(thread_id) {
+        (live_id!(done), style::BLUE)
     } else {
-        thread
-            .preview
-            .as_deref()
-            .map(crate::render::first_line)
-            .map(str::trim)
-            .filter(|preview| !preview.is_empty() && *preview != thread.title.trim())
+        (live_id!(pending), style::DISABLED)
     };
-    row.view(ids!(preview_box)).set_visible(cx, preview.is_some());
-    if let Some(preview) = preview {
-        let preview = text::one_line(preview, text::columns(text_width, 9.25));
-        set_label(cx, &row.label(ids!(preview)), &preview);
+    let icon = row.widget(ids!(pick_icon));
+    style::set_symbol(cx, &icon, symbol, style::rgb(color));
+}
+
+/// What a tap on a conversation does: opens it, or chooses it while the user chooses several.
+pub fn tap_action(thread_id: &str, state: Option<&AppState>) -> AppAction {
+    if state.is_some_and(|state| state.work.selection.is_some()) {
+        AppAction::Work(WorkAction::ToggleSelected(thread_id.to_owned()))
+    } else {
+        AppAction::OpenThread(thread_id.to_owned())
+    }
+}
+
+/// What holding it does: its menu, or the same as a tap while the user chooses several.
+pub fn hold_action(thread_id: &str, state: Option<&AppState>) -> AppAction {
+    if state.is_some_and(|state| state.work.selection.is_some()) {
+        tap_action(thread_id, state)
+    } else {
+        AppAction::Work(WorkAction::ThreadMenu(thread_id.to_owned()))
+    }
+}
+
+/// What a button a finger uncovered beside a conversation does.
+pub fn swipe_action(
+    thread_id: &str,
+    action: SwipeRowAction,
+    state: Option<&AppState>,
+) -> Option<AppAction> {
+    let thread = state?.session()?.find_summary(thread_id)?;
+    let thread_id = thread_id.to_owned();
+    Some(AppAction::Work(match action {
+        SwipeRowAction::None => return None,
+        SwipeRowAction::Pin => WorkAction::Pin {
+            thread_id,
+            pinned: !thread.pinned,
+        },
+        SwipeRowAction::Archive => WorkAction::Archive {
+            thread_id,
+            archived: true,
+        },
+        SwipeRowAction::Delete => WorkAction::AskDelete(thread_id),
+    }))
+}
+
+/// Readies the buttons beside the conversation a row shows. There are none while the user chooses
+/// several, or has none to change.
+pub fn bind_swipe(cx: &mut Cx2d, row: &WidgetRef, thread: &ThreadSummary, state: &AppState) {
+    let locked = state.work.selection.is_some() || !state.is_ready();
+    row.as_swipe_row()
+        .bind(cx, &thread.id, thread.pinned, locked);
+}
+
+/// A conversation under its project, a `ChatLine`: what goes on in it takes the place of its time.
+pub fn fill_chat_line(cx: &mut Cx2d, row: &WidgetRef, thread: &ThreadSummary) {
+    fill_chat(cx, row, thread, &title_of(thread));
+    let state = ChatState::of(thread);
+    fill_state(cx, row, state, None);
+    row.view(ids!(when_box)).set_visible(cx, state.is_none());
+    set_label(
+        cx,
+        &row.label(ids!(when)),
+        &super::short_ago(thread.updated_at),
+    );
+}
+
+/// What a list marks about a conversation besides its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatState {
+    Waiting,
+    Running,
+    /// Its last turn failed and nobody has looked at it since.
+    Failed,
+}
+
+impl ChatState {
+    pub fn of(thread: &ThreadSummary) -> Option<Self> {
+        match thread.status {
+            _ if thread.archived => None,
+            ThreadStatus::AwaitingInput => Some(Self::Waiting),
+            ThreadStatus::Running => Some(Self::Running),
+            _ if super::menu::has_unseen_failure(thread) => Some(Self::Failed),
+            ThreadStatus::Idle | ThreadStatus::Error => None,
+        }
     }
 
-    let waiting = !thread.archived && thread.status == ThreadStatus::AwaitingInput;
-    let running = !thread.archived && thread.status == ThreadStatus::Running;
-    // Like the desktop's sidebar: a failure is marked until it was viewed.
-    let failed = !thread.archived && super::menu::has_unseen_failure(thread);
-    row.view(ids!(waiting)).set_visible(cx, waiting);
-    if waiting {
-        set_label(cx, &row.label(ids!(waiting_text)), tr!("等待中", "Waiting"));
+    /// Its name, and the colors of its dot and its text.
+    pub fn look(self) -> (&'static str, u32, u32) {
+        match self {
+            Self::Waiting => (
+                tr!("等你处理", "Needs you"),
+                style::ORANGE,
+                style::ORANGE_INK,
+            ),
+            Self::Running => (tr!("运行中", "Running"), style::GREEN, style::GREEN_INK),
+            Self::Failed => (tr!("失败", "Failed"), style::RED, style::RED_INK),
+        }
     }
-    row.view(ids!(running)).set_visible(cx, running);
-    row.view(ids!(failed)).set_visible(cx, failed);
-    if failed {
-        set_label(cx, &row.label(ids!(failed_text)), tr!("失败", "Failed"));
-    }
-    row.view(ids!(when_box)).set_visible(
-        cx, !thread.archived && !waiting && !running && !failed && !when.is_empty(),
-    );
-    set_label(cx, &row.label(ids!(when)), &when);
 }
 
 #[cfg(unix)]

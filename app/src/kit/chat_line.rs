@@ -14,6 +14,7 @@ use makepad_widgets::*;
 live_design! {
     use link::theme::*;
     use link::arco_palette::*;
+    use link::arco_text::*;
     use link::widgets::*;
     use link::moly_kit_theme::*;
     use link::shaders::*;
@@ -29,32 +30,32 @@ live_design! {
         width: Fit, height: Fit
         flow: Overlay
         cursor: Hand
-        image = <RoundImage> { width: 120, height: 120, draw_bg: { radius: 5.0 } }
+        image = <RoundImage> { width: 120, height: 120, draw_bg: { radius: 7.0 } }
         more = <RoundedView> {
             visible: false
             width: Fill, height: Fill
             align: {x: 0.5, y: 0.5}
-            draw_bg: { color: #0000008C, border_radius: 5.0 }
+            draw_bg: { color: #0000008C, border_radius: 7.0 }
             count = <Label> {
                 padding: 0
-                draw_text: { color: #FFFFFF, text_style: <THEME_FONT_BOLD> { font_size: 12.0 } }
+                draw_text: { color: #FFFFFF, text_style: <ArcoStrong> { font_size: 12.0 } }
             }
         }
     }
 
     // The user's text in the bubble: on its own a rounded bubble; a long message is several of
     // these, square where they meet (see `fill_user_part`).
-    pub UserBubbleFont = <ConversationBody> {}
+    pub UserBubbleFont = <ConversationBody> { font_size: (12.0 * ARCO_CHAT_SCALE) }
 
     UserBubble = <View> {
         width: Fit, height: Fit
         bubble = <View> {
             width: Fit, height: Fit,
-            padding: {left: 13, right: 13, top: 9, bottom: 9}
+            padding: {left: 14, right: 14, top: 9, bottom: 9}
             show_bg: true
             draw_bg: {
                 color: (ARCO_BUBBLE)
-                uniform radius: 9.0
+                uniform radius: 9.5
                 // 1.0 where this part of a long message meets the part above or below.
                 instance joined_top: 0.0
                 instance joined_bottom: 0.0
@@ -98,7 +99,7 @@ live_design! {
     pub UserLine = {{ChatLine}} <View> {
         width: Fill, height: Fit,
         flow: Down, spacing: 6
-        padding: {left: 54, right: 18, top: 10, bottom: 7},
+        padding: {left: 54, right: 16, top: 10, bottom: 7},
         align: {x: 1.0}
         images = <View> {
             visible: false
@@ -116,9 +117,9 @@ live_design! {
             width: Fit, height: Fit
             spacing: 4
             align: {y: 0.5}
-            <Icon> {
-                icon_walk: { width: 11, height: 11 }
-                draw_icon: { svg_file: dep("crate://self/resources/icons/attach.svg"), color: (ARCO_FAINT) }
+            <Symbol> {
+                icon_walk: { width: 15, height: 15 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/attach.svg") }
             }
             files = <SmallText> { draw_text: { color: (ARCO_MUTED) } }
         }
@@ -129,7 +130,7 @@ live_design! {
     pub UserPart = {{ChatLine}} <View> {
         width: Fill, height: Fit,
         flow: Down, spacing: 6
-        padding: {left: 54, right: 18, top: 0, bottom: 0},
+        padding: {left: 54, right: 16, top: 0, bottom: 0},
         align: {x: 1.0}
         bubble_box = <UserBubble> {}
         files_box = <View> {
@@ -137,9 +138,9 @@ live_design! {
             width: Fit, height: Fit
             spacing: 4
             align: {y: 0.5}
-            <Icon> {
-                icon_walk: { width: 11, height: 11 }
-                draw_icon: { svg_file: dep("crate://self/resources/icons/attach.svg"), color: (ARCO_FAINT) }
+            <Symbol> {
+                icon_walk: { width: 15, height: 15 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/attach.svg") }
             }
             files = <SmallText> { draw_text: { color: (ARCO_MUTED) } }
         }
@@ -183,19 +184,38 @@ live_design! {
         }
     }
 
-    StepBadge = <RoundedView> {
-        width: 23, height: 23
+    StepBadge = <SmoothView> {
+        width: 26, height: 26
         align: {x: 0.5, y: 0.5}
-        draw_bg: { color: (ARCO_SURFACE_MUTED), border_radius: 3.0 }
-        icon = <Icon> {
-            icon_walk: { width: 12, height: 12, margin: 0 }
+        draw_bg: { color: (ARCO_FILL), corner: 8.0 }
+        icon = <Symbol> {
+            icon_walk: { width: 17, height: 17 }
             draw_icon: { svg_file: dep("crate://self/resources/icons/tool.svg"), color: (ARCO_MUTED) }
         }
     }
 
-    Chevron = <Icon> {
-        icon_walk: { width: 9, height: 9 }
+    Chevron = <Symbol> {
+        icon_walk: { width: 13, height: 13 }
         draw_icon: { svg_file: dep("crate://self/resources/icons/next.svg"), color: (ARCO_FAINT) }
+    }
+
+    // What a step printed.
+    StepCode = <SmoothView> {
+        width: Fill, height: Fit
+        padding: {left: 13, right: 13, top: 10, bottom: 10}
+        draw_bg: { color: (ARCO_CODE_BG), corner: 13.0 }
+        text = <Label> {
+            width: Fill
+            padding: 0
+            draw_text: {
+                color: (ARCO_TEXT2)
+                text_style: <ARCO_FONT_CODE> { font_size: (8.75 * ARCO_CHAT_SCALE), line_spacing: 1.38 }
+            }
+        }
+    }
+
+    StepTitle = <LineText> {
+        draw_text: { color: (ARCO_MUTED), text_style: { font_size: (10.5 * ARCO_CHAT_SCALE) } }
     }
 
     // Several reasoning and tool steps in a row, folded into what they did.
@@ -203,19 +223,15 @@ live_design! {
         width: Fill, height: Fit,
         padding: {left: 14, right: 18, top: 3, bottom: 3},
         toggle = <View> {
-            width: Fill, height: 32
+            width: Fill, height: 36
             cursor: Hand
             spacing: 9
             align: {y: 0.5}
             padding: {left: 4, right: 4}
-            chevron = <Chevron> {}
             badge = <StepBadge> {}
-            summary = <Label> {
-                width: Fill
-                padding: 0
-                flow: Right, draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 10.0 } }
-            }
+            summary = <StepTitle> {}
             live = <Dot> { visible: false, width: 7, height: 7, draw_bg: { color: (ARCO_PRIMARY) } }
+            chevron = <Chevron> {}
         }
     }
 
@@ -225,23 +241,19 @@ live_design! {
         flow: Down,
         padding: {left: 14, right: 18, top: 2, bottom: 2},
         toggle = <View> {
-            width: Fill, height: 32
+            width: Fill, height: 36
             cursor: Hand
             spacing: 9
             align: {y: 0.5}
             padding: {left: 4, right: 4}
             badge = <StepBadge> {}
-            title = <Label> {
-                width: Fill
-                padding: 0
-                flow: Right, draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 10.0 } }
-            }
+            title = <StepTitle> {}
             state_box = <View> {
                 visible: false
                 width: Fit, height: Fit
                 state = <Label> {
                     padding: 0
-                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.0 } }
+                    draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: 9.0 } }
                 }
             }
             chevron = <Chevron> {}
@@ -251,19 +263,7 @@ live_design! {
             width: Fill, height: Fit,
             flow: Down, spacing: 6
             padding: {left: 26, right: 0, top: 2, bottom: 8}
-            code = <RoundedView> {
-                width: Fill, height: Fit
-                padding: {left: 11, right: 11, top: 9, bottom: 9}
-                draw_bg: { color: (ARCO_CODE_BG), border_radius: 5.0 }
-                text = <Label> {
-                    width: Fill
-                    padding: 0
-                    draw_text: {
-                        color: (ARCO_TEXT2)
-                        text_style: <ARCO_FONT_CODE> { font_size: 8.5, line_spacing: 1.35 }
-                    }
-                }
-            }
+            code = <StepCode> {}
             thought = <View> {
                 width: Fill, height: Fit
                 text = <MutedMarkdown> {}
@@ -285,19 +285,7 @@ live_design! {
         width: Fill, height: Fit,
         flow: Down,
         padding: {left: 38, right: 18, top: 0, bottom: 8},
-        code = <RoundedView> {
-            width: Fill, height: Fit
-            padding: {left: 11, right: 11, top: 9, bottom: 9}
-            draw_bg: { color: (ARCO_CODE_BG), border_radius: 5.0 }
-            text = <Label> {
-                width: Fill
-                padding: 0
-                draw_text: {
-                    color: (ARCO_TEXT2)
-                    text_style: <ARCO_FONT_CODE> { font_size: 8.5, line_spacing: 1.35 }
-                }
-            }
-        }
+        code = <StepCode> {}
         thought = <View> {
             width: Fill, height: Fit
             text = <MutedMarkdown> {}
@@ -312,60 +300,62 @@ live_design! {
         }
     }
 
-    pub PlanLine = <View> {
-        width: Fill, height: Fit,
-        flow: Down,
-        padding: {left: 14, right: 14, top: 6, bottom: 6},
-        <RoundedView> {
+    // One step of a plan with its state; the first also has the title. The steps join as one card.
+    pub PlanLine = <GroupRow> {
+        flow: Down
+        padding: {left: 14, right: 14, top: 5, bottom: 5}
+        draw_bg: { color: (ARCO_SUBTLE), corner: 18.0, line: #00000000 }
+        head = <View> {
             width: Fill, height: Fit
-            flow: Down, spacing: 8
-            padding: {left: 13, right: 13, top: 11, bottom: 12}
-            draw_bg: { color: (ARCO_SURFACE), border_radius: 7.0, border_size: 1.0, border_color: (ARCO_BORDER) }
-            <View> {
-                width: Fill, height: Fit
-                spacing: 8
-                align: {y: 0.5}
-                title = <Label> {
-                    padding: 0
-                    draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 9.5 } }
-                }
-                progress = <SmallText> {}
+            padding: {left: 2, right: 2, top: 8, bottom: 6}
+            align: {y: 0.5}
+            title = <LineText> { draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_PILL) } } }
+            progress = <Label> {
+                padding: 0
+                draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
             }
+        }
+        <View> {
+            width: Fill, height: Fit
+            spacing: 9
+            mark = <Symbol> { icon_walk: { width: 21, height: 21 } }
             text = <Label> {
                 width: Fill
-                padding: 0
+                padding: {top: 1}
                 draw_text: {
-                    color: (ARCO_TEXT2)
-                    text_style: <THEME_FONT_REGULAR> { font_size: 10.0, line_spacing: 1.6 }
+                    color: (ARCO_TEXT)
+                    text_style: <ArcoRegular> { font_size: (10.5 * ARCO_CHAT_SCALE), line_spacing: 1.36 }
                 }
             }
         }
+        // Room under the last step.
+        foot = <View> { width: Fill, height: 8 }
     }
 
-    // A full-width answer button. `base`, `line` and the text color come from the request.
+    // A full-width answer button. `base` and the text color come from the request.
     ApprovalButton = <Button> {
         enable_long_press: true
-        width: Fill, height: 44
-        padding: {left: 14, right: 14, top: 0, bottom: 0},
+        width: Fill, height: 46
+        padding: {left: 16, right: 16, top: 0, bottom: 0},
+        align: {x: 0.5, y: 0.5}
         draw_text: {
-            text_style: <THEME_FONT_BOLD> { font_size: 10.5 },
-            color: (ARCO_PRIMARY)
-            color_hover: (ARCO_PRIMARY)
-            color_down: (ARCO_PRIMARY)
-            color_focus: (ARCO_PRIMARY)
+            text_style: <ArcoStrong> { font_size: (ARCO_SIZE_PILL) },
+            color: #FFFFFF
+            color_hover: #FFFFFF
+            color_down: #FFFFFF
+            color_focus: #FFFFFF
             color_disabled: (ARCO_FAINT)
         }
         draw_bg: {
             instance enabled: 1.0
-            uniform base: (ARCO_PRIMARY_SOFT)
-            uniform line: #00000000
-            uniform theme_surface_muted: (ARCO_SURFACE_MUTED)
+            uniform base: (ARCO_ACCENT)
+            uniform off: (ARCO_FILL)
+            uniform pressed: (ARCO_PRESS)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 6.0);
-                let fill = mix(self.base, self.base * 0.94, self.down);
-                sdf.fill_keep(mix(self.theme_surface_muted, fill, self.enabled));
-                sdf.stroke(self.line, 1.0);
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25);
+                sdf.fill_keep(mix(self.off, self.base, self.enabled));
+                sdf.fill(mix(#00000000, self.pressed, self.down));
                 return sdf.result;
             }
         }
@@ -378,53 +368,56 @@ live_design! {
             color_down: (ARCO_DANGER)
             color_focus: (ARCO_DANGER)
         }
-        draw_bg: { base: (ARCO_SURFACE), line: (ARCO_BORDER) }
+        draw_bg: { base: (ARCO_SURFACE) }
     }
 
     // A permission request or questions the agent is waiting on, as a card.
     pub RequestLine = {{ChatLine}} <View> {
         width: Fill, height: Fit,
         flow: Down,
-        padding: {left: 14, right: 14, top: 8, bottom: 8},
-        card = <RoundedView> {
+        padding: {left: 16, right: 16, top: 8, bottom: 8},
+        card = <SmoothView> {
             width: Fill, height: Fit,
-            flow: Down, spacing: 10
-            padding: 15
-            draw_bg: { color: (ARCO_SURFACE), border_radius: 9.0, border_size: 1.0, border_color: (ARCO_ATT_RING) }
+            flow: Down, spacing: 11
+            padding: 16
+            draw_bg: { color: (ARCO_SUBTLE), corner: 22.0 }
             <View> {
                 width: Fill, height: Fit
-                spacing: 7
+                spacing: 6
                 align: {y: 0.5}
-                badge = <Dot> { draw_bg: { color: (ARCO_ACCENT) } }
+                badge = <Symbol> {
+                    icon_walk: { width: 19, height: 19 }
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/hand.svg"), color: (ARCO_ORANGE) }
+                }
                 name = <Label> {
                     padding: 0
-                    draw_text: { text_style: <THEME_FONT_BOLD> { font_size: 9.5 }, color: (ARCO_ACCENT) }
+                    draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_FACTS) }, color: (ARCO_ATT) }
                 }
             }
             title = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { text_style: <THEME_FONT_BOLD> { font_size: 11.0, line_spacing: 1.4 }, color: (ARCO_TEXT) }
+                draw_text: { text_style: <ArcoStrong> { font_size: (12.0 * ARCO_CHAT_SCALE), line_spacing: 1.36 }, color: (ARCO_TEXT) }
             }
-            detail = <RoundedView> {
-                width: Fill, height: Fit,
-                padding: 10
-                draw_bg: { color: (ARCO_CODE_BG), border_radius: 5.0 }
-                text = <Label> {
-                    width: Fill
-                    padding: 0
-                    draw_text: { text_style: <ARCO_FONT_CODE> { font_size: 8.5, line_spacing: 1.35 }, color: (ARCO_TEXT2) }
-                }
-            }
+            detail = <StepCode> { draw_bg: { color: (ARCO_SURFACE) } }
             actions = <View> {
                 width: Fill, height: Fit,
                 flow: Down, spacing: 8,
-                opt0 = <ApprovalButton> {}
-                opt1 = <ApprovalButton> {}
+                // Side by side when they are "no" and "yes", else one above the other.
+                pair = <View> {
+                    width: Fill, height: Fit
+                    flow: Down, spacing: 8
+                    opt0 = <ApprovalButton> {}
+                    opt1 = <ApprovalButton> {}
+                }
                 opt2 = <ApprovalButton> {}
                 opt3 = <ApprovalButton> {}
-                answer = <ApprovalButton> {}
-                dismiss = <RejectButton> {}
+                ask = <View> {
+                    width: Fill, height: Fit
+                    spacing: 8
+                    dismiss = <RejectButton> {}
+                    answer = <ApprovalButton> {}
+                }
             }
             status_box = <View> {
                 visible: false
@@ -432,7 +425,7 @@ live_design! {
                 status = <Label> {
                     width: Fill
                     padding: 0
-                    draw_text: { text_style: <THEME_FONT_REGULAR> { font_size: 9.5 }, color: (ARCO_MUTED) }
+                    draw_text: { text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS), line_spacing: 1.32 }, color: (ARCO_MUTED) }
                 }
             }
         }
@@ -440,31 +433,30 @@ live_design! {
 
     pub NoticeLine = <View> {
         width: Fill, height: Fit,
-        padding: {left: 14, right: 14, top: 4, bottom: 4},
-        box = <RoundedView> {
+        padding: {left: 16, right: 16, top: 4, bottom: 4},
+        box = <SmoothView> {
             width: Fill, height: Fit
-            padding: {left: 11, right: 11, top: 8, bottom: 8}
-            draw_bg: { color: (ARCO_SURFACE_MUTED), border_radius: 5.0 }
+            padding: {left: 13, right: 13, top: 9, bottom: 9}
+            draw_bg: { color: (ARCO_SURFACE_MUTED), corner: 13.0 }
             text = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { text_style: <THEME_FONT_REGULAR> { font_size: 9.5, line_spacing: 1.4 }, color: (ARCO_TEXT2) }
+                draw_text: { text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS), line_spacing: 1.4 }, color: (ARCO_TEXT2) }
             }
         }
     }
 
     pub TurnLine = <View> {
         width: Fill, height: Fit,
-        padding: {left: 16, right: 16, top: 2, bottom: 16},
-        spacing: 6
+        padding: {left: 18, right: 18, top: 2, bottom: 14},
+        spacing: 5
         align: {y: 0.5}
-        icon = <Icon> {
-            icon_walk: { width: 11, height: 11 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/check.svg"), color: (ARCO_SUCCESS) }
+        icon = <Symbol> {
+            icon_walk: { width: 15, height: 15 }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/done.svg"), color: (ARCO_SUCCESS) }
         }
-        text = <Label> {
-            padding: 0
-            draw_text: { text_style: <THEME_FONT_REGULAR> { font_size: 8.5 }, color: (ARCO_FAINT) }
+        text = <LineText> {
+            draw_text: { text_style: { font_size: (ARCO_SIZE_META) }, color: (ARCO_FAINT) }
         }
     }
 
@@ -472,16 +464,16 @@ live_design! {
     // needs no timer or per-frame redraw while the agent is quiet.
     pub WorkingLine = <View> {
         width: Fill, height: 36
-        padding: {left: 16, right: 16}
+        padding: {left: 18, right: 18}
         align: {y: 0.5}
         spacing: 7
-        <Icon> {
-            icon_walk: {width: 14, height: 14}
+        <Symbol> {
+            icon_walk: {width: 19, height: 19}
             draw_icon: {svg_file: dep("crate://self/resources/icons/spark.svg"), color: (ARCO_PRIMARY)}
         }
         status = <Label> {
             padding: 0
-            draw_text: {color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> {font_size: 10.5}}
+            draw_text: {color: (ARCO_MUTED), text_style: <ArcoRegular> {font_size: 10.5}}
         }
     }
 
@@ -491,7 +483,7 @@ live_design! {
         align: {x: 0.5}
         text = <Label> {
             padding: 0
-            draw_text: { text_style: <THEME_FONT_REGULAR> { font_size: 9.0 }, color: (ARCO_MUTED) }
+            draw_text: { text_style: <ArcoRegular> { font_size: 9.0 }, color: (ARCO_MUTED) }
         }
     }
 }

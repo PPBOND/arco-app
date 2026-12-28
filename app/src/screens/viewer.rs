@@ -1,16 +1,18 @@
 //! A picture full screen, above every screen: from a message, a tool result, a draft or a file
-//! preview. The pictures of one message page with the arrows. A tap anywhere or Back closes it.
+//! preview. The pictures of one message page with a swipe or the arrows. A tap anywhere or Back
+//! closes it.
 
 use arco_mobile_core::{
     media::{self, InlineImage},
     proto::rpc::FilePreviewContent,
-    session::Session,
+    session::{ChatPicture, Session},
     tr, trf,
 };
 use makepad_widgets::*;
 
 use crate::{
     images::{self, Cache as ImageCache},
+    services::{self, Take},
     state::{AppAction, AppState, ImageKey},
     style::set_label,
 };
@@ -24,9 +26,9 @@ live_design! {
     PageButton = <Button> {
         width: 44, height: 44
         padding: 0, margin: 0
-        text: ""
+        spacing: 0, text: ""
         align: {x: 0.5, y: 0.5}
-        icon_walk: { width: 14, height: 14, margin: 0 }
+        icon_walk: { width: 22, height: 22, margin: 0 }
         draw_icon: {
             svg_file: dep("crate://self/resources/icons/next.svg")
             color: #FFFFFF
@@ -38,7 +40,8 @@ live_design! {
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
                 sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, min(self.rect_size.x, self.rect_size.y) * 0.5);
-                sdf.fill(mix(#FFFFFF26, #FFFFFF40, self.down));
+                // Seen on a white picture as well as on the black around it.
+                sdf.fill(mix(#x48484ACC, #x6C6C70CC, self.down));
                 return sdf.result;
             }
         }
@@ -83,18 +86,27 @@ live_design! {
         <View> {
             width: Fill, height: Fit
             align: {y: 0.5}
+            spacing: 10
             padding: {top: 12, left: 16, right: 12}
             page = <Label> {
                 width: Fill
                 padding: 0
                 draw_text: { color: #FFFFFFCC, text_style: <ConversationBody> { font_size: 10.0 } }
             }
+            save = <PageButton> {
+                visible: false
+                draw_icon: { svg_file: dep("crate://self/resources/icons/download.svg") }
+            }
+            share = <PageButton> {
+                visible: false
+                draw_icon: { svg_file: dep("crate://self/resources/icons/share.svg") }
+            }
             close = <Button> {
-                width: 40, height: 40
+                width: 44, height: 44
                 padding: 0, margin: 0
-                text: ""
+                spacing: 0, text: ""
                 align: {x: 0.5, y: 0.5}
-                icon_walk: { width: 14, height: 14, margin: 0 }
+                icon_walk: { width: 22, height: 22, margin: 0 }
                 draw_icon: {
                     svg_file: dep("crate://self/resources/icons/close.svg")
                     color: #FFFFFF
@@ -115,6 +127,33 @@ live_design! {
     }
 }
 
+/// What the picture leaves free around it: the padding of its parent in the design above.
+const MARGINS: Vec2d = Vec2d { x: 12.0, y: 100.0 };
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Turn {
+    Back,
+    Forward,
+}
+
+/// The page a finger that moved by `way` turns to. The pictures follow it: to the left is on.
+fn page_turn(way: Vec2d) -> Option<Turn> {
+    const REACH: f64 = 40.0;
+    if way.x.abs() < REACH || way.x.abs() < way.y.abs() * 1.5 {
+        None
+    } else if way.x < 0.0 {
+        Some(Turn::Forward)
+    } else {
+        Some(Turn::Back)
+    }
+}
+
+/// The largest size with the proportions of `picture` that `room` takes whole.
+fn fitted(picture: Vec2d, room: Vec2d) -> Vec2d {
+    let scale = (room.x / picture.x.max(1.0)).min(room.y / picture.y.max(1.0));
+    picture * scale.max(0.0)
+}
+
 #[derive(Live, LiveHook, Widget)]
 pub struct ImageViewer {
     #[deref]
@@ -127,6 +166,9 @@ pub struct ImageViewer {
     /// The pictures the open message carries, for paging.
     #[rust]
     pages: usize,
+    /// The size the picture is laid out at.
+    #[rust]
+    fitted: Vec2d,
 }
 
 impl Widget for ImageViewer {
@@ -141,20 +183,26 @@ impl Widget for ImageViewer {
             return;
         };
         let uid = self.widget_uid();
-        let tapped = self
-            .view(ids!(backdrop))
-            .finger_up(actions)
-            .is_some_and(|up| up.was_tap());
+        let released = self.view(ids!(backdrop)).finger_up(actions);
+        let tapped = released.as_ref().is_some_and(|up| up.was_tap());
+        let turn = released.and_then(|up| page_turn(up.abs - up.abs_start));
         if tapped || self.button(ids!(close)).clicked(actions) {
             cx.widget_action(uid, &scope.path, AppAction::CloseViewer);
             return;
         }
+        for (button, how) in [(ids!(save), Take::Save), (ids!(share), Take::Share)] {
+            if self.button(button).clicked(actions)
+                && let Some(key) = self.shown.clone()
+            {
+                cx.widget_action(uid, &scope.path, AppAction::TakePicture { key, how });
+            }
+        }
         let Some(ImageKey::Item { item_id, index }) = self.shown.clone() else {
             return;
         };
-        let step = if self.button(ids!(previous)).clicked(actions) {
+        let step = if self.button(ids!(previous)).clicked(actions) || turn == Some(Turn::Back) {
             index.checked_sub(1)
-        } else if self.button(ids!(next)).clicked(actions) {
+        } else if self.button(ids!(next)).clicked(actions) || turn == Some(Turn::Forward) {
             Some(index + 1).filter(|next| *next < self.pages)
         } else {
             None
@@ -171,6 +219,7 @@ impl Widget for ImageViewer {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         if let Some(state) = scope.data.get::<AppState>() {
             self.fill(cx, state);
+            self.place(cx, walk);
         }
         self.view.draw_walk(cx, scope, walk)
     }
@@ -213,24 +262,30 @@ impl ImageViewer {
         let thread = session
             .and_then(|session| session.thread.as_ref())
             .map_or("", |thread| thread.id.as_str());
-        let image = session.and_then(|session| source(session, &key));
-        let cache_key = image.map(|image| {
-            images::content_key(
-                &format!("viewer/{host}/{thread}/{}", scope_of(&key)),
-                image.data,
-            )
-        });
-        let decoded = match (&cache_key, image) {
-            (Some(cache_key), Some(image)) => self
-                .cache
-                .get(cache_key, images::FULL_SIDE, || Some(image.data)),
-            _ => None,
+        let requested = session.and_then(|session| requested(session, &key));
+        let mut opening = matches!(requested, Some(Requested { reading: true, .. }));
+        let sources = match (requested, session) {
+            (Some(requested), _) => [requested.whole, requested.copy],
+            (None, session) => [session.and_then(|session| source(session, &key)), None],
         };
-        let opening = cache_key
-            .as_ref()
-            .is_some_and(|cache_key| self.cache.pending(cache_key));
+        // The small copy is on screen until the whole picture is here and decoded.
+        let mut decoded = None;
+        for image in sources.into_iter().flatten() {
+            let cache_key =
+                images::content_key(&format!("viewer/{host}/{thread}/{}", scope_of(&key)), image);
+            decoded = self
+                .cache
+                .get(&cache_key, images::FULL_SIDE, || Some(image));
+            opening |= self.cache.pending(&cache_key);
+            if decoded.is_some() {
+                break;
+            }
+        }
         let picture = self.view.image(ids!(picture));
         self.view(ids!(missing)).set_visible(cx, decoded.is_none());
+        let takes = decoded.is_some() && services::offered().exchange;
+        self.button(ids!(save)).set_visible(cx, takes);
+        self.button(ids!(share)).set_visible(cx, takes);
         match decoded {
             Some(decoded) => picture.set_texture(cx, Some(decoded.texture)),
             None => {
@@ -242,6 +297,21 @@ impl ImageViewer {
                 };
                 set_label(cx, &self.label(ids!(missing.text)), text);
             }
+        }
+    }
+
+    /// Gives the picture the size it is shown at. One that fills its parent instead would keep to
+    /// the top left corner.
+    fn place(&mut self, cx: &mut Cx2d, walk: Walk) {
+        let picture = self.view.image(ids!(picture));
+        let Some((width, height)) = picture.size_in_pixels(cx) else {
+            return;
+        };
+        let room = cx.peek_walk_turtle(walk).size - MARGINS;
+        let size = fitted(dvec2(width as f64, height as f64), room);
+        if size != self.fitted {
+            self.fitted = size;
+            picture.apply_over(cx, live! { width: (size.x), height: (size.y) });
         }
     }
 
@@ -283,42 +353,83 @@ fn item_pictures(session: &Session, item_id: &str) -> usize {
         .map_or(0, |item| media::item_images(item).len())
 }
 
-/// The data of the picture a key names, while it is still there.
-fn source<'a>(session: &'a Session, key: &ImageKey) -> Option<InlineImage<'a>> {
+/// The data of the picture a key names, when the phone has it all.
+fn source<'a>(session: &'a Session, key: &ImageKey) -> Option<&'a str> {
     match key {
         ImageKey::Item { item_id, index } => {
             let item = session.thread.as_ref()?.timeline.as_ref()?.item(item_id)?;
-            media::item_images(item).get(*index).copied()
+            let image = *media::item_images(item).get(*index)?;
+            Some(image.data).filter(|data| !data.is_empty())
         }
         ImageKey::Draft { key, image_id } => {
-            let image = session
-                .draft(key)?
-                .images
-                .iter()
-                .find(|image| &image.id == image_id)?;
-            Some(InlineImage {
-                mime_type: &image.mime_type,
-                data: &image.data,
-            })
+            let images = &session.draft(key)?.images;
+            let image = images.iter().find(|image| &image.id == image_id)?;
+            Some(&image.data)
         }
-        ImageKey::Project(path) => match session.thread.as_ref()?.picture(path)? {
-            arco_mobile_core::session::ChatPicture::Ready { data, .. } => Some(InlineImage {
-                mime_type: media::image_mime(path)?,
-                data,
-            }),
-            _ => None,
-        },
-        ImageKey::Preview => preview_image(session),
+        ImageKey::Project(_) => None,
+        ImageKey::Preview => preview_image(session).map(|image| image.data),
     }
+}
+
+/// A picture that the host sends on request.
+struct Requested<'a> {
+    whole: Option<&'a str>,
+    copy: Option<&'a str>,
+    reading: bool,
+}
+
+fn requested<'a>(session: &'a Session, key: &ImageKey) -> Option<Requested<'a>> {
+    if source(session, key).is_some() {
+        return None;
+    }
+    let picture = key.picture()?;
+    let thread = session.thread.as_ref()?;
+    let data = |picture: Option<&'a ChatPicture>| match picture {
+        Some(ChatPicture::Ready { data, .. }) => Some(&**data),
+        _ => None,
+    };
+    let viewed = thread.viewed_picture(&picture);
+    Some(Requested {
+        whole: data(viewed),
+        copy: data(thread.picture(&picture)),
+        reading: matches!(viewed, Some(ChatPicture::Loading)),
+    })
+}
+
+/// All the data of the picture a key names, as soon as it is on the phone.
+pub fn whole<'a>(session: &'a Session, key: &ImageKey) -> Option<&'a str> {
+    source(session, key).or_else(|| requested(session, key)?.whole)
 }
 
 /// The picture of the file preview, when the previewed file is one.
 pub fn preview_image(session: &Session) -> Option<InlineImage<'_>> {
     match &session.files.preview.as_ref()?.file.as_ref()?.content {
-        FilePreviewContent::Image { mime_type, base64 } => Some(InlineImage {
+        FilePreviewContent::Image { mime_type, base64, .. } => Some(InlineImage {
             mime_type,
             data: base64,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_keeps_its_proportions_and_fits() {
+        let room = dvec2(400.0, 800.0);
+        assert_eq!(fitted(dvec2(1000.0, 4000.0), room), dvec2(200.0, 800.0));
+        assert_eq!(fitted(dvec2(2000.0, 1000.0), room), dvec2(400.0, 200.0));
+        assert_eq!(fitted(dvec2(100.0, 100.0), room), dvec2(400.0, 400.0));
+        assert_eq!(fitted(dvec2(100.0, 100.0), dvec2(-12.0, 0.0)), dvec2(0.0, 0.0));
+    }
+
+    #[test]
+    fn a_sideways_swipe_turns_the_page() {
+        assert_eq!(page_turn(dvec2(-120.0, 20.0)), Some(Turn::Forward));
+        assert_eq!(page_turn(dvec2(90.0, -30.0)), Some(Turn::Back));
+        assert_eq!(page_turn(dvec2(12.0, 0.0)), None);
+        assert_eq!(page_turn(dvec2(-60.0, 200.0)), None);
     }
 }

@@ -8,9 +8,11 @@ use arco_mobile_core::{
     pairing::{self, HostOrigin},
     proto::{ConfigOption, RequestResolution},
     relay,
-    session::{Link, SendMode, Session},
+    session::{Link, PictureKey, SendMode, Session},
 };
 use makepad_widgets::*;
+
+use crate::services::Take;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Screen {
@@ -40,6 +42,11 @@ pub enum Screen {
     ThreadUsage,
     /// Each project's branch and uncommitted changes, see `crate::screens::changes`.
     Changes,
+    /// The computer's workflow runs, one of them, and the form that starts one, see
+    /// `crate::screens::workflows`.
+    Workflows,
+    Workflow,
+    NewWorkflow,
     /// Active and recent conversations across projects, see
     /// `crate::screens::overview`.
     Overview,
@@ -50,18 +57,18 @@ pub enum Screen {
 pub enum Tab {
     Sessions,
     Projects,
-    Archived,
+    Workflows,
     Usage,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Sessions, Tab::Projects, Tab::Archived, Tab::Usage];
+    pub const ALL: [Tab; 4] = [Tab::Sessions, Tab::Projects, Tab::Workflows, Tab::Usage];
 
     pub fn screen(self) -> Screen {
         match self {
             Tab::Sessions => Screen::Overview,
             Tab::Projects => Screen::Projects,
-            Tab::Archived => Screen::Archived,
+            Tab::Workflows => Screen::Workflows,
             Tab::Usage => Screen::Usage,
         }
     }
@@ -249,6 +256,20 @@ pub enum ImageKey {
     Preview,
 }
 
+impl ImageKey {
+    /// The picture of the conversation it names, which the host may have to send first.
+    pub fn picture(&self) -> Option<PictureKey> {
+        match self {
+            Self::Project(path) => Some(PictureKey::Project(path.clone())),
+            Self::Item { item_id, index } => Some(PictureKey::Item {
+                item_id: item_id.clone(),
+                index: *index,
+            }),
+            Self::Draft { .. } | Self::Preview => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AppState {
     pub hosts: Vec<HostRecord>,
@@ -282,12 +303,18 @@ pub struct AppState {
     pub revision: u64,
     /// Menus, the rename field, the language and the Git tab, see `crate::workbench`.
     pub work: crate::workbench::WorkUi,
+    /// The app lock covers everything until the phone's owner opens it.
+    pub locked: bool,
+    /// Why the app last ended by itself, for the settings page.
+    pub exit_report: Option<crate::diagnostics::Report>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Toast {
     pub text: String,
     pub error: bool,
+    /// Something goes on, rather than being done.
+    pub under_way: bool,
     /// Distinguishes a new toast with the same text from the one on screen.
     pub serial: u64,
 }
@@ -322,6 +349,18 @@ impl AppState {
                 .thread
                 .as_ref()
                 .map_or(&[][..], |thread| &thread.options)
+        }
+    }
+
+    /// The option the agent is still changing and the value the user asked for.
+    pub fn option_change(&self, new_thread: bool) -> Option<(&str, &str)> {
+        let session = self.session()?;
+        if new_thread {
+            let (id, value) = session.new_thread.model_change.as_ref()?;
+            Some((id, value))
+        } else {
+            let change = session.thread.as_ref()?.option_change.as_ref()?;
+            Some((&change.option_id, &change.value))
         }
     }
 
@@ -375,8 +414,17 @@ impl AppState {
         self.toast = Some(Toast {
             text: text.into(),
             error,
+            under_way: false,
             serial: self.revision,
         });
+    }
+
+    /// A toast about something that goes on.
+    pub fn progress(&mut self, text: impl Into<String>) {
+        self.toast(text, false);
+        if let Some(toast) = self.toast.as_mut() {
+            toast.under_way = true;
+        }
     }
 }
 
@@ -425,11 +473,28 @@ pub enum AppAction {
     LoadPictures {
         host: String,
         thread: String,
-        cwd: String,
-        paths: Vec<String>,
+        cwd: Option<String>,
+        in_view: Vec<PictureKey>,
     },
     ToggleItem(String),
     CopyText(String),
+    /// Offers a text to other apps.
+    ShareText(String),
+    /// Shows a text where a part of it can be chosen, in the font of code if it is some.
+    SelectText {
+        text: String,
+        code: bool,
+    },
+    /// Saves a file of a project on the phone, or offers it to other apps.
+    TakeFile {
+        cwd: String,
+        path: String,
+        how: Take,
+    },
+    TakePicture {
+        key: ImageKey,
+        how: Take,
+    },
     Respond {
         request_id: String,
         resolution: RequestResolution,
@@ -476,6 +541,8 @@ pub enum AppAction {
     DismissToast,
     /// Search, management, Git history and settings, see `crate::workbench`.
     Work(crate::workbench::WorkAction),
+    /// A choice about this phone, see `crate::prefs`.
+    Set(crate::prefs::Pref),
 }
 
 #[cfg(test)]

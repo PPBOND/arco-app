@@ -1,4 +1,5 @@
-//! The app shell: screens, navigation, pairing, the host connection and persistence.
+//! The app: its events, navigation and what each action does. The modules below it hold the
+//! computers, the drafts, the phone's devices and the frame around the screens.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -22,43 +23,34 @@ use arco_mobile_core::{
 };
 use makepad_widgets::*;
 
+#[cfg(debug_assertions)]
+mod demo;
+mod devices;
+mod drafts;
+mod exchange;
+mod hosts;
+mod phone;
+mod shell;
+mod widget;
+
 use crate::{
     kit::{messages::MessagesWidgetRefExt, prompt_input::PromptInputWidgetRefExt},
-    platform::{self, CameraAccess, Lifecycle, Picked},
+    platform::{self, Bars, CameraAccess, Lifecycle, Picked},
+    prefs::{Pref, Prefs},
     scan::Scanner,
     screens::{
         chat_actions::{self, ChatAction},
         sheet,
         viewer::ImageViewerWidgetRefExt,
     },
+    services,
     state::{
         Active, AppAction, AppState, Confirm, PairForm, Picker, ProjectSort, QuestionsDraft,
         Screen, Tab,
     },
-    style,
+    style::{self, SymbolSet},
     workbench::WorkAction,
 };
-
-fn scan_aim() -> &'static str {
-    tr!(
-        "把摄像头对准电脑上「远程访问」里显示的二维码。",
-        "Point the camera at the QR code in the desktop app's remote access settings."
-    )
-}
-
-fn scan_ask() -> &'static str {
-    tr!(
-        "扫码需要摄像头权限。如果没有弹出授权提示，请在系统设置里为 Arco Mobile 打开摄像头，或改为粘贴邀请。",
-        "Allow camera access to scan the code. If no prompt appears, turn the camera on for Arco Mobile in the system settings, or paste the invitation instead."
-    )
-}
-
-fn scan_denied() -> &'static str {
-    tr!(
-        "Arco Mobile 的摄像头权限已关闭。请在系统设置里打开，或改为粘贴邀请。",
-        "Camera access is off for Arco Mobile. Turn it on in the system settings, or paste the invitation instead."
-    )
-}
 
 /// Coalesce network bursts independently of input and scrolling.
 const NET_REDRAW_SECONDS: f64 = 0.016;
@@ -70,6 +62,7 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
+    use crate::kit::keyboard_space::*;
     use crate::screens::hosts::*;
     use crate::screens::pair::*;
     use crate::screens::projects::*;
@@ -88,9 +81,12 @@ live_design! {
     use crate::screens::usage::*;
     use crate::screens::changes::*;
     use crate::screens::chrome::*;
+    use crate::screens::select::*;
     use crate::screens::overview::*;
+    use crate::screens::workflows::*;
 
     App = {{App}} {
+        symbols: <SymbolSet> {}
         ui: <Root> {
             main_window = <Window> {
                 window: { title: "Arco", inner_size: vec2(420, 860) }
@@ -98,27 +94,22 @@ live_design! {
                 pass: { clear_color: (ARCO_BG) }
                 show_bg: true
                 draw_bg: { color: (ARCO_BG) }
-                // Keep the window's KeyboardView: it lifts the composer above the soft keyboard.
-                body = {
-                    width: Fill, height: Fill
+                body = <KeyboardSpace> {
                     flow: Overlay
-                    keyboard_min_shift: 30
                     shell = <View> {
                         width: Fill, height: Fill
                         flow: Down
-                        // Like Kettu: a round back button, the title and its context centred, and
-                        // at most one action on the right.
-                        // Kettu's top bar: a glass back button, the title and its context
-                        // centred on two lines, and one glass button or action on the right.
+                        // The bar of a page: back, the title over its context in the middle, and
+                        // the page's tools.
                         header = <View> {
                             width: Fill, height: Fit
-                            flow: Down
-                            // Settings tints it like its grey page, as Kettu's top bar does.
+                            flow: Overlay
+                            // Tinted like the page under it.
                             show_bg: true
                             draw_bg: { color: (ARCO_BG) }
                             <View> {
                                 width: Fill, height: 52
-                                padding: {left: 8, right: 8}
+                                padding: {left: 10, right: 10}
                                 spacing: 4
                                 align: {y: 0.5}
                                 back = <GlassButton> {
@@ -128,72 +119,61 @@ live_design! {
                                 title_box = <View> {
                                     width: Fill, height: Fit
                                     flow: Down, spacing: 1
-                                    padding: {left: 6, right: 6}
+                                    padding: {left: 4, right: 4}
+                                    align: {x: 0.5}
                                     cursor: Hand
                                     <View> {
-                                        width: Fill, height: Fit
-                                        spacing: 5
-                                        align: {x: 0.5, y: 0.5}
+                                        width: Fit, height: Fit
+                                        spacing: 4
+                                        align: {y: 0.5}
                                         title = <Label> {
                                             width: Fit
                                             padding: 0
-                                            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 11.6 } }
+                                            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ArcoStrong> { font_size: (ARCO_SIZE_HEAD) } }
                                         }
                                         title_mark = <View> {
                                             visible: false
-                                            width: 16, height: 16
-                                            align: {x: 0.5, y: 0.5}
-                                            show_bg: true
-                                            draw_bg: {
-                                                fn pixel(self) -> vec4 {
-                                                    let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                                                    sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, self.rect_size.x * 0.5);
-                                                    sdf.fill(#00000000);
-                                                    return sdf.result;
-                                                }
-                                            }
-                                            <Icon> {
-                                                icon_walk: { width: 9, height: Fit }
+                                            width: Fit, height: Fit
+                                            <Symbol> {
+                                                icon_walk: { width: 13, height: 13 }
                                                 draw_icon: { svg_file: dep("crate://self/resources/icons/down.svg"), color: (ARCO_MUTED) }
                                             }
                                         }
                                     }
                                     subtitle = <Label> {
-                                        width: Fill
+                                        width: Fit
                                         padding: 0
-                                        align: {x: 0.5}
-                                        flow: Right, draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 8.6 } }
+                                        flow: Right, draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_META) } }
                                     }
                                 }
                                 action = <ChipButton> {}
                                 // Search, settings and the project menu, see `crate::workbench`.
-                                search = <ToolbarButton> {
+                                search = <GlassButton> {
                                     visible: false
-                                    icon_walk: { width: Fit, height: 15 }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/search.svg") }
                                 }
-                                settings = <ToolbarButton> {
+                                settings = <GlassButton> {
                                     visible: false
-                                    icon_walk: { width: 16, height: Fit }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/settings.svg") }
                                 }
-                                more = <ToolbarButton> {
+                                more = <GlassButton> {
                                     visible: false
-                                    icon_walk: { width: 15, height: Fit }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/more.svg") }
                                 }
-                                files = <ToolbarButton> {
+                                files = <GlassButton> {
                                     visible: false
-                                    icon_walk: { width: 16, height: Fit }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg") }
                                 }
-                                balance = <View> { width: 42, height: 42 }
+                                balance = <View> { width: 44, height: 44 }
                             }
-                            rule = <View> {
+                            rule = <Hairline> { visible: false, margin: {top: 51} }
+                            // Under the scrim of a sheet the page opened; a tap closes it.
+                            dim = <View> {
                                 visible: false
-                                width: Fill, height: 1
+                                width: Fill, height: 52
+                                cursor: Default
                                 show_bg: true
-                                draw_bg: { color: (ARCO_HAIRLINE_SOFT) }
+                                draw_bg: { color: (ARCO_SCRIM) }
                             }
                         }
                         screens = <View> {
@@ -219,29 +199,51 @@ live_design! {
                             thread_usage = <UsageScreen> { visible: false, thread: true }
                             changes = <ChangesScreen> { visible: false }
                             overview = <OverviewScreen> { visible: false }
+                            workflows = <WorkflowsScreen> { visible: false }
+                            workflow = <WorkflowScreen> { visible: false }
+                            new_workflow = <NewWorkflowScreen> { visible: false }
                         }
                     }
                     // The top bar and the dock of a computer's tabs, over the tab on screen.
                     chrome = <MainChrome> { visible: false }
+                    select_bar = <SelectBar> {}
                     // Menus and the rename field over any screen.
                     work_layer = <WorkLayer> {}
+                    // A short message that comes from above and goes by itself.
                     toast = <View> {
                         visible: false
                         width: Fill, height: Fill
-                        align: {x: 0.5, y: 1.0}
-                        padding: {left: 16, right: 16, bottom: 110}
-                        card = <RoundedView> {
-                            width: Fill, height: Fit
-                            padding: {left: 16, right: 16, top: 13, bottom: 13}
+                        align: {x: 0.5}
+                        padding: {left: 12, right: 12, top: 54}
+                        card = <SmoothView> {
+                            width: Fit, height: Fit
+                            padding: {left: 12, right: 18, top: 11, bottom: 11}
+                            spacing: 9
+                            align: {y: 0.5}
                             cursor: Hand
-                            draw_bg: { color: #x1F1F1FEE, border_radius: 7.0 }
+                            draw_bg: {
+                                color: (ARCO_TOAST)
+                                corner: 21.0
+                                uniform shadow: (ARCO_SHADOW)
+                                fn pixel(self) -> vec4 {
+                                    let p = self.pos * self.rect_size;
+                                    let inner = self.rect_size - vec2(10.0, 10.0);
+                                    let edge = self.shape(p - vec2(5.0, 4.0), inner, self.corner);
+                                    let a = clamp(0.5 - edge / self.px_size(p), 0.0, 1.0) * self.color.w;
+                                    let fall = clamp(1.0 - (edge + 1.0) / 6.0, 0.0, 1.0);
+                                    let shade = self.shadow.w * fall * fall * (1.0 - a);
+                                    return vec4(self.color.xyz * a, a + shade);
+                                }
+                            }
+                            mark = <Symbol> { icon_walk: { width: 22, height: 22, margin: {left: 6} } }
                             text = <Label> {
-                                width: Fill
-                                padding: 0
-                                draw_text: { color: #FFFFFF, text_style: <THEME_FONT_REGULAR> { font_size: 10.0, line_spacing: 1.35 } }
+                                width: Fit { max: 300 }
+                                padding: {top: 5, bottom: 5}
+                                draw_text: { color: (ARCO_TEXT), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SUB), line_spacing: 1.3 } }
                             }
                         }
                     }
+                    // A question that has to be answered before anything else.
                     dialog = <View> {
                         visible: false
                         width: Fill, height: Fill
@@ -254,21 +256,61 @@ live_design! {
                         <View> {
                             width: Fill, height: Fill
                             align: {x: 0.5, y: 0.5}
-                            padding: 22
+                            padding: 36
                             <Card> {
-                                padding: 20, spacing: 16
-                                draw_bg: { border_radius: 10.0 }
-                                text = <ArcoText> { width: Fill }
+                                width: Fill
+                                padding: {left: 18, right: 18, top: 24, bottom: 18}
+                                spacing: 22
+                                draw_bg: { color: (ARCO_RAISED_CARD) }
+                                <View> {
+                                    width: Fill, height: Fit
+                                    flow: Down, spacing: 8
+                                    padding: {left: 8, right: 8}
+                                    question_box = <View> {
+                                        width: Fill, height: Fit
+                                        question = <TitleText> { width: Fill }
+                                    }
+                                    text_box = <View> {
+                                        width: Fill, height: Fit
+                                        text = <ArcoText> {
+                                            width: Fill
+                                            draw_text: { color: (ARCO_TEXT2), text_style: { font_size: (ARCO_SIZE_PILL), line_spacing: 1.4 } }
+                                        }
+                                    }
+                                }
                                 <View> {
                                     width: Fill, height: Fit
                                     spacing: 10
-                                    cancel = <QuietButton> { width: Fill, height: 46 }
-                                    confirm = <DangerButton> { width: Fill, height: 46 }
+                                    cancel = <QuietButton> { width: Fill, height: 48 }
+                                    confirm = <DangerButton> { width: Fill, height: 48 }
                                 }
                             }
                         }
                     }
                     viewer = <ImageViewer> {}
+                    // In front of everything while the app is locked.
+                    lock = <View> {
+                        visible: false
+                        width: Fill, height: Fill
+                        flow: Down, spacing: 8
+                        align: {x: 0.5, y: 0.5}
+                        padding: {left: 32, right: 32, bottom: 56}
+                        show_bg: true
+                        draw_bg: { color: (ARCO_DESK) }
+                        <RoundImage> {
+                            width: 84, height: 84
+                            margin: {bottom: 14}
+                            source: dep("crate://self/resources/arco.png")
+                            draw_bg: { radius: 10.0 }
+                        }
+                        title = <ArcoText> { draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_TITLE) } } }
+                        note = <MutedText> { draw_text: { text_style: { font_size: (ARCO_SIZE_SUB) } } }
+                        unlock = <ArcoButton> {
+                            margin: {top: 22}
+                            padding: {left: 30, right: 32}
+                            draw_icon: { svg_file: dep("crate://self/resources/icons/lock.svg") }
+                        }
+                    }
                 }
             }
         }
@@ -327,6 +369,9 @@ struct Runtime {
 
 #[derive(Live, LiveHook)]
 pub struct App {
+    // Before the widgets, which may ask for a symbol while they are made.
+    #[live]
+    symbols: SymbolSet,
     #[live]
     ui: WidgetRef,
     #[rust]
@@ -361,9 +406,55 @@ pub struct App {
     /// The header is tinted for the grey settings page.
     #[rust]
     header_desk: Option<bool>,
+    /// What the phone is being asked its screen lock for.
+    #[rust]
+    unlocking: Option<phone::Unlocking>,
+    /// The app was locked while it was away and asks to be unlocked once it is back.
+    #[rust]
+    asks_unlock: bool,
+    /// Notifications are to be turned on once the phone allows them.
+    #[rust]
+    wants_notices: bool,
+    /// Connected in the background.
+    #[rust]
+    background: Option<phone::Background>,
+    /// The computer and the conversation of a notification the user opened.
+    #[rust]
+    noticed: Option<(String, String)>,
+    /// What another app shared, or the page of a shortcut, until a computer is connected.
+    #[rust]
+    wanted: Option<exchange::Wanted>,
+    /// What happens to the file on its way, and how much of it the user was told about.
+    #[rust]
+    taking: Option<(services::Take, u64)>,
+    /// The name of the file Android is saving.
+    #[rust]
+    saving: Option<String>,
+    /// The colors last given to the system's bars.
+    #[rust]
+    bars: Option<Bars>,
+    /// The size of the conversation's text the templates were expanded with.
+    #[rust(Prefs::default().text_size)]
+    text_size: usize,
     /// The frame of a computer's tabs is on screen.
     #[rust]
     chrome_on: Option<bool>,
+    /// The screen shown last.
+    #[rust]
+    page: Option<Screen>,
+    /// What the widget on the phone's home screen was given last.
+    #[rust]
+    widget: Option<String>,
+    #[rust]
+    has_drawn: bool,
+    #[rust]
+    first_frame: NextFrame,
+    #[cfg(debug_assertions)]
+    #[rust]
+    demo_timer: Timer,
+    #[cfg(debug_assertions)]
+    #[rust]
+    demo_scene: String,
 }
 
 impl LiveRegister for App {
@@ -373,6 +464,7 @@ impl LiveRegister for App {
         crate::palette_light::live_design(cx);
         crate::palette_dark::live_design(cx);
         cx.link(live_id!(arco_palette), live_id!(arco_light));
+        crate::text_scale::live_design(cx);
         crate::style::live_design(cx);
         crate::kit::live_design(cx);
         crate::screens::live_design(cx);
@@ -381,8 +473,15 @@ impl LiveRegister for App {
 
 impl AppMain for App {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
-        let modal = self.state.confirm.is_some();
+        let modal = self.state.confirm.is_some() || self.state.locked;
+        if self.first_frame.is_event(event).is_some() {
+            services::started();
+        }
         if matches!(event, Event::Draw(_)) {
+            if !std::mem::replace(&mut self.has_drawn, true) {
+                // Comes once this one is on the screen.
+                self.first_frame = cx.new_next_frame();
+            }
             let controls = self.state.session().map(|s| {
                 (self.runtime.as_ref().map_or(0, |r| r.generation), s.controls_revision())
             });
@@ -399,6 +498,9 @@ impl AppMain for App {
         self.match_event(cx, event);
         match event {
             Event::WindowGeomChange(_) => self.apply_safe_area(cx),
+            Event::Background => self.left_screen(cx),
+            Event::Foreground => self.came_back(),
+            Event::Resume => self.resumed(cx),
             Event::VideoInputs(inputs) => {
                 let waiting = self.state.screen == Screen::Scan
                     && platform::camera_access() == CameraAccess::Granted;
@@ -418,9 +520,16 @@ impl AppMain for App {
                         | Event::Actions(_)
                 ))
         {
-            self.ui
-                .view(ids!(dialog))
-                .handle_event(cx, event, &mut scope);
+            let front = if scope
+                .data
+                .get::<AppState>()
+                .is_some_and(|state| state.locked)
+            {
+                ids!(lock)
+            } else {
+                ids!(dialog)
+            };
+            self.ui.view(front).handle_event(cx, event, &mut scope);
             return;
         }
         self.ui.handle_event(cx, event, &mut scope);
@@ -442,11 +551,14 @@ impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
         let data_dir = data_dir(cx);
         let _ = fs::create_dir_all(&data_dir);
+        crate::diagnostics::install(&data_dir);
         // A language chosen in Settings, or else the phone's: Chinese unless it prefers another.
-        self.state.work.language = crate::workbench::load_language(&data_dir);
-        crate::workbench::apply_language(self.state.work.language);
-        self.state.work.appearance = crate::workbench::load_appearance(&data_dir);
-        self.apply_appearance(cx);
+        let prefs = Prefs::load(&data_dir);
+        crate::prefs::apply_language(prefs.language);
+        self.state.work.prefs = prefs;
+        self.state.work.saved_prefs = Some(prefs);
+        self.apply_look(cx);
+        self.check_last_exit(cx, &data_dir);
         let book = match HostBook::open(&data_dir) {
             Ok(book) => book,
             Err(error) => {
@@ -494,14 +606,21 @@ impl MatchEvent for App {
             }
         }
         self.state.phone = platform::is_phone();
+        #[cfg(debug_assertions)]
+        if crate::demo::enabled() {
+            self.start_demo(cx);
+        }
         platform::observe_lifecycle();
+        self.start_phone(cx);
         self.apply_safe_area(cx);
         self.refresh(cx);
     }
 
     fn handle_signal(&mut self, cx: &mut Cx) {
-        if platform::take_appearance_change() {
-            self.apply_appearance(cx);
+        if platform::take_system_change() {
+            crate::prefs::apply_language(self.state.work.prefs.language);
+            self.apply_look(cx);
+            self.state.revision += 1;
             self.refresh(cx);
         }
         let Some(runtime) = self.runtime.as_mut() else {
@@ -591,11 +710,20 @@ impl MatchEvent for App {
         }
         if platform || !text_only {
             self.settle(cx);
+            self.keep_watch();
+            self.open_noticed(cx);
+            self.open_wanted(cx);
         }
         self.redraw_soon(cx);
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if self.state.locked {
+            if self.ui.button(ids!(lock.unlock)).clicked(actions) {
+                self.ask_unlock();
+            }
+            return;
+        }
         if self.state.confirm.is_some() {
             if self.ui.button(ids!(dialog.cancel)).clicked(actions) {
                 self.dispatch(cx, AppAction::Cancelled);
@@ -606,6 +734,13 @@ impl MatchEvent for App {
             }
             self.refresh(cx);
             return;
+        }
+        if self.ui.view(ids!(header.dim)).visible()
+            && self.ui.view(ids!(header.dim)).finger_up(actions).is_some()
+        {
+            self.dispatch(cx, AppAction::Cancelled);
+            chat_actions::close_panel(&mut self.state);
+            self.refresh(cx);
         }
         let mut intents = Vec::new();
         for action in actions {
@@ -639,10 +774,12 @@ impl MatchEvent for App {
         if self.ui.button(ids!(header.settings)).clicked(actions) {
             intents.push(AppAction::Work(WorkAction::OpenSettings));
         }
-        if self.ui.button(ids!(header.more)).clicked(actions)
-            && let Some(project) = project
-        {
-            intents.push(AppAction::Work(WorkAction::ProjectMenu(project)));
+        if self.ui.button(ids!(header.more)).clicked(actions) {
+            if self.state.screen == Screen::Preview {
+                intents.extend(crate::workbench::previewed(&self.state).map(AppAction::Work));
+            } else if let Some(project) = project {
+                intents.push(AppAction::Work(WorkAction::ProjectMenu(project)));
+            }
         }
         if self.state.screen == Screen::Chat
             && self
@@ -714,10 +851,16 @@ impl MatchEvent for App {
         if self.scan_timer.is_timer(event).is_some() {
             self.poll_camera(cx);
         }
+        #[cfg(debug_assertions)]
+        if self.demo_timer.is_timer(event).is_some() {
+            self.poll_demo(cx);
+        }
     }
 
     fn handle_foreground(&mut self, cx: &mut Cx) {
-        self.apply_appearance(cx);
+        self.apply_look(cx);
+        // Android may have made another window meanwhile.
+        self.bars = None;
         if let Some(session) = self.state.session_mut() {
             session.set_visible(true);
         }
@@ -759,8 +902,13 @@ impl MatchEvent for App {
     }
 
     fn handle_back_pressed(&mut self, cx: &mut Cx) -> bool {
-        let handled = if self.state.viewer.is_some() {
+        let handled = if self.state.locked {
+            false
+        } else if self.state.viewer.is_some() {
             self.dispatch(cx, AppAction::CloseViewer);
+            true
+        } else if self.state.confirm.is_none() && self.state.work.selection.is_some() {
+            self.dispatch(cx, AppAction::Work(WorkAction::EndSelection));
             true
         } else if self.state.confirm.is_none() && crate::workbench::has_overlay(&self.state) {
             self.dispatch(cx, AppAction::Work(WorkAction::CloseOverlay));
@@ -790,31 +938,8 @@ impl MatchEvent for App {
 }
 
 impl App {
-    fn apply_appearance(&mut self, cx: &mut Cx) {
-        let dark = self.state.work.appearance.resolve(platform::system_dark());
-        platform::set_dark_bars(dark);
-        if style::is_dark() == dark {
-            return;
-        }
-        style::set_dark(dark);
-        self.state.revision += 1;
-        let (palette, theme) = if dark {
-            (live_id!(arco_dark), live_id!(theme_desktop_dark))
-        } else {
-            (live_id!(arco_light), live_id!(theme_desktop_light))
-        };
-        cx.link(live_id!(arco_palette), palette);
-        cx.link(live_id!(theme), theme);
-        // Reapply the live templates in place, including recycled PortalList rows.
-        cx.live_expand();
-        self.update_main(cx);
-        self.header_desk = None;
-        self.chrome_on = None;
-        self.apply_safe_area(cx);
-        cx.redraw_all();
-    }
-
     fn dispatch(&mut self, cx: &mut Cx, intent: AppAction) {
+        self.feel(&intent);
         match intent {
             AppAction::None => {}
             AppAction::Back => self.back(cx),
@@ -989,12 +1114,14 @@ impl App {
                 host,
                 thread,
                 cwd,
-                paths,
+                in_view,
             } => {
                 if self.state.screen == Screen::Chat
                     && let Some(active) = self.state.active.as_mut().filter(|a| a.record.id == host)
                 {
-                    active.session.load_chat_pictures(&thread, &cwd, &paths);
+                    active
+                        .session
+                        .load_pictures(&thread, cwd.as_deref(), &in_view);
                 }
             }
             AppAction::LoadOlder => {
@@ -1018,6 +1145,22 @@ impl App {
                 }
                 self.state.toast(tr!("已复制", "Copied"), false);
             }
+            AppAction::ShareText(text) => {
+                if matches!(self.state.picker, Some(Picker::Chat(_))) {
+                    self.state.picker = None;
+                }
+                services::share_text(tr!("分享", "Share"), &text);
+            }
+            AppAction::SelectText { text, code } => {
+                if matches!(self.state.picker, Some(Picker::Chat(_))) {
+                    self.state.picker = None;
+                }
+                self.state.work.menu = None;
+                let title = tr!("选择文字", "Select text");
+                services::select_text(title, tr!("完成", "Done"), &text, code);
+            }
+            AppAction::TakeFile { cwd, path, how } => self.take_file(&cwd, &path, how),
+            AppAction::TakePicture { key, how } => self.take_picture(&key, how),
             AppAction::Respond {
                 request_id,
                 resolution,
@@ -1052,7 +1195,14 @@ impl App {
                     self.report(result);
                 }
             }
-            AppAction::OpenPicker(picker) => self.state.picker = Some(picker),
+            AppAction::OpenPicker(picker) => {
+                if let Picker::Model { new_thread } = picker
+                    && let Some(session) = self.state.session_mut()
+                {
+                    session.list_models(new_thread);
+                }
+                self.state.picker = Some(picker);
+            }
             AppAction::PickOption {
                 new_thread,
                 option_id,
@@ -1130,11 +1280,13 @@ impl App {
                     session.set_draft_text(&key, &text);
                 }
             }
-            AppAction::ViewImage(key) => self.state.viewer = Some(key),
-            AppAction::CloseViewer => {
-                self.state.viewer = None;
-                self.ui.image_viewer(ids!(viewer)).release(cx);
+            AppAction::ViewImage(key) => {
+                if let (Some(picture), Some(session)) = (key.picture(), self.state.session_mut()) {
+                    session.view_picture(picture);
+                }
+                self.state.viewer = Some(key);
             }
+            AppAction::CloseViewer => self.close_viewer(cx),
             AppAction::CheckDelivery => {
                 if let Some(key) = self.draft_key() {
                     self.state.confirm = Some(Confirm::SendAsNew { key });
@@ -1186,21 +1338,30 @@ impl App {
                 if matches!(self.state.picker, Some(Picker::Chat(_))) {
                     self.state.picker = None;
                 }
-                let data_dir = self.runtime.as_ref().map(|runtime| runtime.data_dir.clone());
-                let apply_appearance = matches!(action, WorkAction::SetAppearance(_));
-                crate::workbench::dispatch(&mut self.state, action, data_dir.as_deref());
-                if apply_appearance {
-                    self.apply_appearance(cx);
+                crate::workbench::dispatch(&mut self.state, action);
+            }
+            AppAction::Set(change) => {
+                if self.consents(change) {
+                    self.choose(change);
                 }
+                self.apply_look(cx);
             }
         }
         self.state.revision += 1;
     }
 
-    fn back(&mut self, cx: &mut Cx) {
-        if self.state.viewer.take().is_some() {
-            self.ui.image_viewer(ids!(viewer)).release(cx);
+    fn close_viewer(&mut self, cx: &mut Cx) {
+        if self.state.viewer.take().is_none() {
+            return;
         }
+        self.ui.image_viewer(ids!(viewer)).release(cx);
+        if let Some(session) = self.state.session_mut() {
+            session.close_picture();
+        }
+    }
+
+    fn back(&mut self, cx: &mut Cx) {
+        self.close_viewer(cx);
         // As in Kettu, Back on another tab goes to the conversations first.
         if self.state.tab().is_some_and(|tab| tab != Tab::Sessions) {
             self.open_tab(Tab::Sessions);
@@ -1397,7 +1558,7 @@ impl App {
         }
     }
 
-    // --- hosts ------------------------------------------------------------------------------
+    // --- tabs and new conversations ---------------------------------------------------------
 
     /// Shows a tab of the dock, and what it reads when it opens.
     fn open_tab(&mut self, tab: Tab) {
@@ -1410,8 +1571,9 @@ impl App {
             return;
         };
         match tab {
-            Tab::Archived => session.show_archived(None),
-            Tab::Sessions | Tab::Projects | Tab::Usage => {}
+            Tab::Workflows => session.show_workflows(None),
+            Tab::Usage => crate::workbench::show_usage(&mut self.state),
+            Tab::Sessions | Tab::Projects => {}
         }
     }
 
@@ -1445,645 +1607,6 @@ impl App {
         }
     }
 
-    fn connect(&mut self, host_id: &str) {
-        self.disconnect();
-        let Some(runtime) = self.runtime.as_mut() else {
-            return;
-        };
-        let Some(record) = runtime.book.get(host_id).cloned() else {
-            return;
-        };
-        let credential = match runtime.secrets.load(&record.id) {
-            Ok(Some(credential)) => credential,
-            Ok(None) => {
-                if record.relay.is_none() {
-                    self.state.pair = PairForm {
-                        link: record.origin.to_string(),
-                        device_name: record.device_name.clone(),
-                        ..Default::default()
-                    };
-                }
-                self.state.toast(
-                    tr!(
-                        "这台手机没有与这台电脑的有效配对，请移除后重新配对。",
-                        "This phone has no valid pairing for that host. Remove it and pair again."
-                    ),
-                    true,
-                );
-                return;
-            }
-            Err(error) => {
-                self.state.toast(
-                    trf!(
-                        "无法读取保存的凭据：{error}",
-                        "Could not read the saved credential: {error}"
-                    ),
-                    true,
-                );
-                return;
-            }
-        };
-        let route = match route_for(&record, credential) {
-            Ok(route) => route,
-            Err(error) => {
-                self.state.toast(error, true);
-                return;
-            }
-        };
-        runtime.generation += 1;
-        let connection = Connection::start_buffered(
-            route,
-            format!("arco-mobile/{}", env!("CARGO_PKG_VERSION")),
-            runtime.device_model.clone(),
-            SignalToUI::set_ui_signal,
-        );
-        let connection = match connection {
-            Ok(connection) => connection,
-            Err(error) => {
-                self.state.toast(
-                    trf!(
-                        "无法建立连接：{error}",
-                        "Could not start the connection: {error}"
-                    ),
-                    true,
-                );
-                return;
-            }
-        };
-        let mut session = Session::new(&record.device_id);
-        let mut store = DraftStore::new(&runtime.data_dir, &record.id);
-        let (drafts, problem) = store.load();
-        // Drafts a failed write left in memory are all of this host's drafts as they were at
-        // that disconnect: the file is older and may still hold drafts cleared since. They are
-        // what the next save writes.
-        let unsaved = runtime.unsaved.remove(&record.id);
-        let leftover = unsaved.is_some();
-        // Saved drafts that cannot be read hold the session's drafts until a save reads them;
-        // what was read of them is not all of them, so none of it is used.
-        let held = unsaved.is_none() && store.is_held();
-        let drafts = unsaved.unwrap_or(drafts);
-        // Messages saved on their way back go into their drafts now; the next save writes them
-        // there.
-        let returned = drafts.values().any(|draft| !draft.returning.is_empty());
-        if held {
-            session.hold_drafts();
-        } else {
-            session.import_drafts(drafts);
-        }
-        runtime.saved_revision = (problem.is_none() && !leftover && !returned && !held)
-            .then(|| session.drafts_revision());
-        runtime.drafts = Some(store);
-        runtime.save_reported = false;
-        runtime.connection = Some(connection);
-        runtime.labeled = false;
-        runtime.rejection_handled = false;
-        self.state.active = Some(Active { record, session });
-        self.state.expanded = Default::default();
-        self.state.reset_to(Screen::Hosts);
-        self.state.show(Tab::Sessions.screen());
-        if let Some(problem) = problem {
-            self.state.toast(problem, true);
-        }
-    }
-
-    fn disconnect(&mut self) {
-        // What the host may already have done settles before the session goes: content of
-        // edits on their way returns to the drafts saved next, and the user is told to check.
-        if let Some(session) = self.state.session_mut() {
-            session.settle_unanswered();
-            let notices = session.take_notices();
-            self.show_notices(&notices);
-        }
-        if let Err(error) = self.save_drafts(false) {
-            self.keep_unsaved_drafts(error);
-        }
-        if let Some(runtime) = self.runtime.as_mut() {
-            // Dropping stops the thread without waiting for it.
-            runtime.connection = None;
-            runtime.generation += 1;
-            runtime.drafts = None;
-            runtime.saved_revision = None;
-        }
-        self.state.active = None;
-        self.state.confirm = None;
-        self.state.picker = None;
-        self.state.questions = None;
-        self.state.attach_to = None;
-        self.state.image_for = None;
-        self.state.work.menu = None;
-        self.state.work.prompt = None;
-    }
-
-    fn remove_host(&mut self, host_id: &str) {
-        // A relay pairing the computer never confirmed has no device to revoke there.
-        let ready_here = self.state.active.as_ref().is_some_and(|active| {
-            active.record.id == host_id
-                && active.session.link() == &Link::Ready
-                && !active.session.device_id().is_empty()
-        });
-        if ready_here {
-            // The host forgets the device first; the local copy goes once it confirms.
-            let result = self.state.session_mut().map(|session| session.revoke());
-            self.report(result);
-            return;
-        }
-        if self
-            .state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.record.id == host_id)
-        {
-            self.disconnect();
-        }
-        match self.forget_host(host_id) {
-            Ok(()) => self.state.toast(
-                tr!(
-                    "已从这台手机移除。在电脑的「远程访问」里撤销之前，电脑仍会列出这台设备。",
-                    "Removed from this phone. The host still lists the device until you revoke it there under Remote access."
-                ),
-                false,
-            ),
-            Err(error) => self.state.toast(error, true),
-        }
-    }
-
-    /// Deletes the host's credential, record and drafts on this phone. On failure the host
-    /// stays listed, so removing it again retries.
-    fn forget_host(&mut self, host_id: &str) -> Result<(), String> {
-        let Some(runtime) = self.runtime.as_mut() else {
-            return Ok(());
-        };
-        let removed = runtime.book.remove(host_id, runtime.secrets.as_ref());
-        self.state.hosts = runtime.book.hosts().to_vec();
-        if let Err(error) = removed {
-            return Err(trf!(
-                "没能从这台手机移除这台电脑：{error}。请重试。",
-                "Could not remove the host from this phone: {error}. Try again."
-            ));
-        }
-        self.state.reset_to(Screen::Hosts);
-        runtime.unsaved.remove(host_id);
-        DraftStore::new(&runtime.data_dir, host_id)
-            .remove()
-            .map_err(|error| {
-                trf!(
-                    "电脑已移除，但它保存的草稿没能删除：{error}",
-                    "The host was removed, but its saved drafts could not be deleted: {error}"
-                )
-            })
-    }
-
-    fn submit_pairing(&mut self) {
-        if self.state.pair.is_relay() {
-            self.submit_relay_pairing();
-            return;
-        }
-        let Some(runtime) = self.runtime.as_ref() else {
-            return;
-        };
-        let generation = self.state.pair_generation;
-        let form = &mut self.state.pair;
-        if form.busy {
-            return;
-        }
-        let link = match pairing::parse_link(&form.link) {
-            Ok(link) => link,
-            Err(error) => {
-                form.error = Some(error.to_string());
-                return;
-            }
-        };
-        if link.origin.is_insecure() && !form.trusts(&link.origin) {
-            form.error = Some(
-                tr!(
-                    "请先确认你信任这个网络。",
-                    "Confirm that you trust this network first."
-                )
-                .into(),
-            );
-            return;
-        }
-        let code = match pairing::normalize_code(&form.code) {
-            Ok(code) => code,
-            Err(error) => {
-                form.error = Some(error.to_string());
-                return;
-            }
-        };
-        let device_name = match pairing::normalize_device_name(&form.device_name) {
-            Ok(name) => name,
-            Err(error) => {
-                form.error = Some(error.to_string());
-                return;
-            }
-        };
-        let probe = HostRecord {
-            id: String::new(),
-            origin: link.origin.clone(),
-            relay: None,
-            label: String::new(),
-            device_name: String::new(),
-            device_id: String::new(),
-            paired_at: 0,
-            last_connected_at: None,
-        };
-        if runtime.book.find_same(&probe).is_some() {
-            form.error = Some(already_paired().into());
-            return;
-        }
-        let attempt = format!("{}|{code}|{device_name}", link.origin);
-        let proposal = match &form.proposal {
-            Some((key, proposal)) if *key == attempt => proposal.clone(),
-            _ => {
-                let proposal = random::proposed_session();
-                form.proposal = Some((attempt, proposal.clone()));
-                proposal
-            }
-        };
-        form.busy = true;
-        form.error = None;
-        let sender = runtime.sender.clone();
-        let origin = link.origin;
-        let request = PairRequest {
-            code,
-            device_name: device_name.clone(),
-            proposed_session: proposal,
-        };
-        std::thread::spawn(move || {
-            let result = net::pair(&Endpoint::new(origin.clone()), &request);
-            let _ = sender.send(Inbound::Paired {
-                origin,
-                device_name,
-                generation,
-                result,
-            });
-            SignalToUI::set_ui_signal();
-        });
-    }
-
-    /// A pairing answer. The host already lists the device when it succeeded, so the pairing is
-    /// always kept; only the form that asked, still on screen, connects to it.
-    fn on_paired(
-        &mut self,
-        cx: &mut Cx,
-        origin: HostOrigin,
-        device_name: String,
-        generation: u64,
-        result: Result<AuthSession, PairFailure>,
-    ) {
-        let current = generation == self.state.pair_generation && self.state.screen == Screen::Pair;
-        if current {
-            self.state.pair.busy = false;
-        }
-        let session = match result {
-            Ok(session) => session,
-            Err(failure) => {
-                if current {
-                    self.state.pair.error = Some(failure.to_string());
-                }
-                return;
-            }
-        };
-        let Some(runtime) = self.runtime.as_mut() else {
-            return;
-        };
-        let Some(device_id) = pairing::device_id(&session.session).map(str::to_owned) else {
-            return;
-        };
-        let record = HostRecord {
-            id: random::hex(8),
-            label: origin.host().to_owned(),
-            origin,
-            relay: None,
-            device_name,
-            device_id,
-            paired_at: now_ms(),
-            last_connected_at: None,
-        };
-        if let Err(error) =
-            runtime
-                .book
-                .add(record.clone(), &session.session, runtime.secrets.as_ref())
-        {
-            let text = trf!(
-                "电脑已与这台手机配对，但保存配对失败：{error}。请在电脑上撤销这台设备。",
-                "The host paired this phone, but saving the pairing failed: {error}. Revoke the device on the host."
-            );
-            if current {
-                self.state.pair.error = Some(text);
-            } else {
-                self.state.toast(text, true);
-            }
-            return;
-        }
-        self.state.hosts = runtime.book.hosts().to_vec();
-        if current {
-            self.state.pair = PairForm {
-                device_name: default_device_name(cx),
-                ..Default::default()
-            };
-            self.connect(&record.id);
-        } else {
-            self.state.toast(
-                trf!(
-                    "已与 {} 配对，可在电脑列表中找到。",
-                    "Paired with {}. It is in the list of hosts.",
-                    record.origin
-                ),
-                false,
-            );
-        }
-    }
-
-    /// Pairs through a relay: saves the new device key first, so a lost answer can be completed
-    /// by the next connection, then runs the handshake off the UI thread.
-    fn submit_relay_pairing(&mut self) {
-        let Some(runtime) = self.runtime.as_mut() else {
-            return;
-        };
-        let generation = self.state.pair_generation;
-        let form = &mut self.state.pair;
-        if form.busy {
-            return;
-        }
-        let invitation = match relay::parse_invitation(&form.link) {
-            Ok(invitation) => invitation,
-            Err(error) => {
-                form.error = Some(error.to_string());
-                return;
-            }
-        };
-        let target = invitation.target();
-        let Ok(origin) = HostOrigin::parse(&target.origin) else {
-            form.error = Some(relay::InvalidInvitation.to_string());
-            return;
-        };
-        let record = HostRecord {
-            id: random::hex(8),
-            // Replaced by the computer's host name on the first connection.
-            label: tr!("新电脑", "New computer").to_owned(),
-            origin,
-            relay: Some(RelayHost {
-                host_key: target.host_key.clone(),
-            }),
-            device_name: String::new(),
-            device_id: String::new(),
-            paired_at: now_ms(),
-            last_connected_at: None,
-        };
-        if runtime.book.find_same(&record).is_some() {
-            form.error = Some(already_paired().into());
-            return;
-        }
-        let secret = match RelaySecret::generate(&target.route) {
-            Ok(secret) => secret,
-            Err(error) => {
-                form.error = Some(trf!(
-                    "无法生成设备密钥：{error}",
-                    "Could not create the device key: {error}"
-                ));
-                return;
-            }
-        };
-        // Nothing is sent before the key and the record are stored.
-        if let Err(error) =
-            runtime
-                .book
-                .add(record.clone(), &secret.encode(), runtime.secrets.as_ref())
-        {
-            form.error = Some(trf!(
-                "无法保存配对：{error}",
-                "Could not save the pairing: {error}"
-            ));
-            return;
-        }
-        self.state.hosts = runtime.book.hosts().to_vec();
-        // The invitation is single-use and secret: it leaves the form now.
-        form.link.clear();
-        form.busy = true;
-        form.relaying = true;
-        form.error = None;
-        form.code_groups = None;
-        let sender = runtime.sender.clone();
-        let host_id = record.id;
-        std::thread::spawn(move || {
-            let code_sender = sender.clone();
-            let code_host = host_id.clone();
-            let result = relay::pair(invitation, &secret.key, move |code| {
-                let _ = code_sender.send(Inbound::RelayCode {
-                    host_id: code_host,
-                    generation,
-                    code,
-                });
-                SignalToUI::set_ui_signal();
-            });
-            let _ = sender.send(Inbound::RelayPaired {
-                host_id,
-                generation,
-                result,
-            });
-            SignalToUI::set_ui_signal();
-        });
-    }
-
-    /// The computer's answer to a relay pairing. An approval is always recorded; only the form
-    /// that asked, still on screen, connects to it.
-    fn on_relay_paired(
-        &mut self,
-        cx: &mut Cx,
-        host_id: &str,
-        generation: u64,
-        result: Result<String, RelayPairFailure>,
-    ) {
-        let current = generation == self.state.pair_generation && self.state.screen == Screen::Pair;
-        if current {
-            self.state.pair.busy = false;
-            self.state.pair.relaying = false;
-            self.state.pair.code_groups = None;
-        }
-        let Some(runtime) = self.runtime.as_mut() else {
-            return;
-        };
-        let device_id = match result {
-            Ok(device_id) => device_id,
-            Err(failure) => {
-                let mut text = failure.to_string();
-                if matches!(failure, RelayPairFailure::Unreachable(_)) {
-                    // Nothing reached the computer: no grant can exist, so the new key goes.
-                    let removed = runtime.book.remove(host_id, runtime.secrets.as_ref());
-                    self.state.hosts = runtime.book.hosts().to_vec();
-                    if let Err(error) = removed {
-                        text = trf!(
-                            "{text}（这条待确认记录没能删除：{error}）",
-                            "{text} (The waiting record could not be removed: {error})"
-                        );
-                    }
-                }
-                // Otherwise the record stays, marked as waiting: the computer may have approved.
-                if current {
-                    self.state.pair.error = Some(text);
-                } else {
-                    self.state.toast(text, true);
-                }
-                return;
-            }
-        };
-        let saved = runtime
-            .book
-            .update(host_id, |host| host.device_id = device_id);
-        self.state.hosts = runtime.book.hosts().to_vec();
-        if let Err(error) = saved {
-            self.state.toast(
-                trf!(
-                    "电脑已允许，但保存结果失败：{error}。点这台电脑即可完成连接。",
-                    "The computer allowed this phone, but saving that failed: {error}. Tap the computer to finish."
-                ),
-                true,
-            );
-        }
-        if current {
-            self.state.pair = PairForm {
-                device_name: default_device_name(cx),
-                ..Default::default()
-            };
-            self.connect(host_id);
-        } else {
-            self.state.toast(
-                tr!(
-                    "电脑已允许这台手机，可在电脑列表中连接。",
-                    "The computer allowed this phone. Connect from the list."
-                ),
-                false,
-            );
-        }
-    }
-
-    // --- camera, image picker and lifecycle ----------------------------------------------------
-
-    /// Opens the camera for the pairing QR code, asking for access first when needed.
-    fn begin_scan(&mut self, cx: &mut Cx) {
-        self.scanner.prepare(cx);
-        self.state.scan_status = scan_aim().into();
-        match platform::camera_access() {
-            CameraAccess::Granted => {
-                self.scanner.start(cx);
-            }
-            CameraAccess::Unknown => {
-                platform::request_camera();
-                self.state.scan_status = scan_ask().into();
-            }
-            CameraAccess::Denied => self.state.scan_status = scan_denied().into(),
-        }
-        cx.stop_timer(self.scan_timer);
-        self.scan_timer = cx.start_interval(0.5);
-    }
-
-    fn end_scan(&mut self, cx: &mut Cx) {
-        cx.stop_timer(self.scan_timer);
-        self.scan_timer = Timer::default();
-        self.scanner.stop(cx);
-    }
-
-    /// While the scan screen is open, starts the camera once access is granted and Makepad has
-    /// reported its cameras.
-    fn poll_camera(&mut self, cx: &mut Cx) {
-        if self.state.screen != Screen::Scan {
-            self.end_scan(cx);
-            return;
-        }
-        if self.scanner.is_running() {
-            return;
-        }
-        let status = match platform::camera_access() {
-            CameraAccess::Granted if self.scanner.start(cx) => scan_aim(),
-            CameraAccess::Granted => tr!("正在打开摄像头…", "Starting the camera…"),
-            CameraAccess::Unknown => scan_ask(),
-            CameraAccess::Denied => scan_denied(),
-        };
-        if self.state.scan_status != status {
-            self.state.scan_status = status.into();
-            self.ui.redraw(cx);
-        }
-    }
-
-    /// Results the camera, the image picker and iOS lifecycle notifications left behind.
-    fn collect_platform(&mut self, cx: &mut Cx) -> bool {
-        let mut changed = false;
-        if let Some(preview) = self.scanner.take_preview() {
-            changed = true;
-            self.show_preview(cx, preview);
-        }
-        if let Some(link) = self.scanner.take_found() {
-            changed = true;
-            self.end_scan(cx);
-            self.state.pair.set_link(link);
-            if self.state.screen == Screen::Scan {
-                self.back(cx);
-            }
-            self.state.toast(
-                tr!(
-                    "已识别二维码。请核对下方地址，再开始配对。",
-                    "Code scanned. Check the address below, then pair."
-                ),
-                false,
-            );
-        }
-        if let Some(picked) = platform::take_picked() {
-            changed = true;
-            self.on_picked(picked);
-        }
-        match platform::take_lifecycle() {
-            Some(Lifecycle::Background) => self.handle_background(cx),
-            Some(Lifecycle::Foreground) => self.handle_foreground(cx),
-            None => return changed,
-        }
-        true
-    }
-
-    fn show_preview(&mut self, cx: &mut Cx, preview: crate::scan::Preview) {
-        let size = (preview.width, preview.height);
-        let texture = match &self.scan_texture {
-            Some(texture) if texture.get_format(cx).vec_width_height() == Some(size) => {
-                texture.put_back_vec_u32(cx, preview.pixels, None);
-                texture.clone()
-            }
-            _ => {
-                let texture = Texture::new_with_format(
-                    cx,
-                    TextureFormat::VecBGRAu8_32 {
-                        width: preview.width,
-                        height: preview.height,
-                        data: Some(preview.pixels),
-                        updated: TextureUpdated::Full,
-                    },
-                );
-                self.scan_texture = Some(texture.clone());
-                texture
-            }
-        };
-        self.ui
-            .image(ids!(screens.scan.preview))
-            .set_texture(cx, Some(texture));
-    }
-
-    /// An image the system picker returned goes into the draft it was opened for.
-    fn on_picked(&mut self, picked: Picked) {
-        let key = self.state.image_for.take();
-        match picked {
-            Picked::Image { mime_type, bytes } => {
-                let result = match (key, self.state.session_mut()) {
-                    (Some(key), Some(session)) => {
-                        Some(session.attach_image(&key, mime_type, &bytes))
-                    }
-                    _ => None,
-                };
-                self.report(result);
-            }
-            Picked::Cancelled => {}
-            Picked::Failed(error) => self.state.toast(error, true),
-        }
-    }
-
     // --- after every change -----------------------------------------------------------------
 
     /// Applies session outcomes and redraws now. Used after user input.
@@ -2100,6 +1623,7 @@ impl App {
         self.leave_removed_chat(cx);
         self.commit();
         self.update_shell(cx);
+        self.update_widget();
     }
 
     /// Redraws after network events, at most every [`NET_REDRAW_SECONDS`].
@@ -2146,6 +1670,10 @@ impl App {
     }
 
     fn flush(&mut self) {
+        #[cfg(debug_assertions)]
+        if crate::demo::enabled() {
+            return self.answer_demo();
+        }
         let (Some(runtime), Some(active)) = (self.runtime.as_ref(), self.state.active.as_mut())
         else {
             return;
@@ -2192,6 +1720,8 @@ impl App {
             self.on_started(started);
         }
         chat_actions::apply_outcomes(&mut self.state);
+        crate::workbench::apply_outcomes(&mut self.state);
+        self.follow_download();
         self.close_settled_sheets();
         if revoked {
             self.disconnect();
@@ -2353,394 +1883,6 @@ impl App {
         self.state.confirm = None;
         self.back(cx);
     }
-
-    /// Writes the active host's drafts if they changed since the last write. `durable` makes
-    /// the data reach storage before the call returns. Saved drafts that could not be read when
-    /// the host connected are read again first; until they can be read, nothing is written over
-    /// them, and the session takes no input.
-    fn save_drafts(&mut self, durable: bool) -> Result<(), String> {
-        self.reload_held_drafts();
-        let (Some(runtime), Some(active)) = (self.runtime.as_mut(), self.state.active.as_ref())
-        else {
-            return Ok(());
-        };
-        let Some(store) = runtime.drafts.as_mut() else {
-            return Ok(());
-        };
-        let revision = active.session.drafts_revision();
-        if runtime.saved_revision == Some(revision) {
-            return Ok(());
-        }
-        store
-            .save(&active.session.export_drafts(), durable)
-            .map_err(|error| error.to_string())?;
-        runtime.saved_revision = Some(revision);
-        runtime.save_reported = false;
-        Ok(())
-    }
-
-    /// Reads the saved drafts again when they could not be read before, and gives a held
-    /// session its drafts.
-    fn reload_held_drafts(&mut self) {
-        let (Some(runtime), Some(active)) = (self.runtime.as_mut(), self.state.active.as_mut())
-        else {
-            return;
-        };
-        let Some((drafts, problem)) = runtime.drafts.as_mut().and_then(DraftStore::reload) else {
-            return;
-        };
-        // A held session had nothing in its drafts: they are the saved ones now. Drafts a
-        // disconnect left in memory are newer than the file, which only needed reading.
-        if active.session.drafts_held() {
-            active.session.import_drafts(drafts);
-        }
-        runtime.saved_revision = None;
-        if let Some(problem) = problem {
-            self.state.toast(problem, true);
-        }
-    }
-
-    /// Keeps the active host's drafts in memory when the write before a disconnect failed, so
-    /// the next connection to that host restores them and writes them again.
-    fn keep_unsaved_drafts(&mut self, error: String) {
-        let (Some(runtime), Some(active)) = (self.runtime.as_mut(), self.state.active.as_ref())
-        else {
-            return;
-        };
-        // Held drafts never took anything in: the saved ones are all there is.
-        if active.session.drafts_held() {
-            return;
-        }
-        runtime
-            .unsaved
-            .insert(active.record.id.clone(), active.session.export_drafts());
-        self.state.toast(
-            trf!(
-                "草稿没能写入这台手机：{error}。它们留在内存里，重新连接这台电脑时会再保存；在此之前别关闭应用。",
-                "Drafts could not be written on this phone: {error}. They stay in memory and are saved again when you reconnect to this host; keep the app open until then."
-            ),
-            true,
-        );
-    }
-
-    /// Saves typing as it happens. A failure is shown once until a write succeeds again.
-    fn save_typed_drafts(&mut self) {
-        if let Err(error) = self.save_drafts(false) {
-            self.report_save_error(error);
-        }
-    }
-
-    fn report_save_error(&mut self, error: String) {
-        if let Some(runtime) = self.runtime.as_mut()
-            && !runtime.save_reported
-        {
-            runtime.save_reported = true;
-            self.state.toast(
-                trf!(
-                    "无法在这台手机上保存草稿：{error}",
-                    "Could not save drafts on this phone: {error}"
-                ),
-                true,
-            );
-        }
-    }
-
-    fn update_shell(&mut self, cx: &mut Cx) {
-        let screen = self.state.screen;
-        let screens = [
-            (Screen::Hosts, ids!(screens.hosts)),
-            (Screen::Pair, ids!(screens.pair)),
-            (Screen::Projects, ids!(screens.projects)),
-            (Screen::Threads, ids!(screens.threads)),
-            (Screen::Chat, ids!(screens.chat)),
-            (Screen::NewThread, ids!(screens.new_thread)),
-            (Screen::Files, ids!(screens.files)),
-            (Screen::Preview, ids!(screens.preview)),
-            (Screen::Scan, ids!(screens.scan)),
-            (Screen::Search, ids!(screens.search)),
-            (Screen::Archived, ids!(screens.archived)),
-            (Screen::Settings, ids!(screens.settings)),
-            (Screen::GitLog, ids!(screens.git_log)),
-            (Screen::Commit, ids!(screens.commit)),
-            (Screen::CommitDiff, ids!(screens.commit_diff)),
-            (Screen::Folders, ids!(screens.folders)),
-            (Screen::Usage, ids!(screens.usage)),
-            (Screen::ThreadUsage, ids!(screens.thread_usage)),
-            (Screen::Changes, ids!(screens.changes)),
-            (Screen::Overview, ids!(screens.overview)),
-        ];
-        for (editor_screen, path) in [
-            (Screen::Chat, ids!(screens.chat.prompt)),
-            (Screen::NewThread, ids!(screens.new_thread.prompt)),
-        ] {
-            if editor_screen != screen {
-                self.ui.prompt_input(path).release_editor_focus(cx);
-            }
-        }
-        for (candidate, id) in screens {
-            self.ui.widget(id).set_visible(cx, candidate == screen);
-        }
-        let (title, subtitle) = self.titles();
-        let width = self.ui.view(ids!(header)).area().rect(cx).size.x;
-        let available = if width > 0. { width - 124. } else { 205. };
-        // The conversation's title opens its menu; the chevron takes room from the title.
-        let menu = screen == Screen::Chat
-            && self
-                .state
-                .session()
-                .is_some_and(|session| session.thread.is_some());
-        self.ui.view(ids!(header.title_mark)).set_visible(cx, menu);
-        let available = if menu { available - 21. } else { available };
-        let title = crate::text::one_line(&title, crate::text::columns(available, 12.));
-        let subtitle = crate::text::one_line(&subtitle, crate::text::columns(available, 10.));
-        // The computers list draws its own top bar, and a computer's tabs have the frame's.
-        let tab = self.state.tab();
-        self.ui
-            .view(ids!(header))
-            .set_visible(cx, screen != Screen::Hosts && tab.is_none());
-        self.ui.widget(ids!(chrome)).set_visible(cx, tab.is_some());
-        if self.chrome_on != Some(tab.is_some()) {
-            self.chrome_on = Some(tab.is_some());
-            // The tab starts under the frame's top bar.
-            let top = if tab.is_some() { 58.0 } else { 0.0 };
-            self.ui
-                .view(ids!(screens))
-                .apply_over(cx, live! { padding: { top: (top) } });
-        }
-        style::set_label(cx, &self.ui.label(ids!(header.title)), &title);
-        style::set_label(cx, &self.ui.label(ids!(header.subtitle)), &subtitle);
-        self.ui
-            .label(ids!(header.subtitle))
-            .set_visible(cx, !subtitle.is_empty());
-        let back = !self.state.back.is_empty();
-        self.ui.button(ids!(header.back)).set_visible(cx, back);
-        // The usage screens refresh from the right, like Kettu's; the home disconnects there.
-        let usage = matches!(screen, Screen::Usage | Screen::ThreadUsage);
-        let action = (screen == Screen::Projects && self.state.active.is_some())
-            || (usage && self.state.is_ready());
-        let button = self.ui.button(ids!(header.action));
-        button.set_visible(cx, action);
-        let refreshing = usage && self.state.session().is_some_and(Session::refreshing_agents);
-        let label = match (usage, refreshing) {
-            (true, true) => tr!("刷新中…", "Refreshing…"),
-            (true, false) => tr!("刷新", "Refresh"),
-            _ => tr!("断开", "Disconnect"),
-        };
-        style::set_button(cx, &button, label);
-        // Taps wait while the host detects; the label says so.
-        button.set_enabled(cx, !refreshing);
-        // Like Kettu's panel button: a conversation or project opens its files from the right.
-        let files = match screen {
-            Screen::Chat => self
-                .state
-                .session()
-                .and_then(|session| session.thread.as_ref())
-                .and_then(|thread| thread.summary.as_ref())
-                .is_some_and(|summary| summary.cwd.is_some()),
-            Screen::Threads => self
-                .state
-                .session()
-                .is_some_and(|session| session.list.project.is_some()),
-            _ => false,
-        };
-        self.ui.button(ids!(header.files)).set_visible(cx, files);
-        let (search, settings, more) = crate::workbench::header_buttons(&self.state);
-        self.ui.button(ids!(header.search)).set_visible(cx, search);
-        self.ui.button(ids!(header.settings)).set_visible(cx, settings);
-        self.ui.button(ids!(header.more)).set_visible(cx, more);
-        // Keeps the title centred when the right side has no action.
-        self.ui.view(ids!(header.balance)).set_visible(
-            cx,
-            back && !action && !files && !search && !settings && !more,
-        );
-        self.ui
-            .view(ids!(header.rule))
-            .set_visible(cx, screen == Screen::Chat);
-        let desk = screen == Screen::Settings;
-        if self.header_desk != Some(desk) {
-            self.header_desk = Some(desk);
-            let color = style::rgb(if desk {
-                style::ARCO_DESK
-            } else {
-                style::ARCO_BG
-            });
-            self.ui
-                .view(ids!(header))
-                .apply_over(cx, live! { draw_bg: { color: (color) } });
-        }
-
-        let toast = self.state.toast.clone();
-        self.ui.view(ids!(toast)).set_visible(cx, toast.is_some());
-        if let Some(toast) = toast {
-            self.ui.label(ids!(toast.text)).set_text(cx, &toast.text);
-            if toast.serial != self.toast_serial {
-                self.toast_serial = toast.serial;
-                cx.stop_timer(self.toast_timer);
-                self.toast_timer = cx.start_timeout(if toast.error { 6.0 } else { 3.0 });
-            }
-        }
-
-        self.ui
-            .widget(ids!(viewer))
-            .set_visible(cx, self.state.viewer.is_some());
-        let confirm = self.state.confirm.as_ref().map(confirm_text);
-        self.ui
-            .view(ids!(dialog))
-            .set_visible(cx, confirm.is_some());
-        if let Some((text, action)) = confirm {
-            style::set_label(cx, &self.ui.label(ids!(dialog.text)), &text);
-            style::set_button(cx, &self.ui.button(ids!(dialog.confirm)), action);
-            style::set_button(
-                cx,
-                &self.ui.button(ids!(dialog.cancel)),
-                tr!("取消", "Cancel"),
-            );
-        }
-    }
-
-    /// iOS only: keeps the header below the status bar and the composer above the Home
-    /// indicator. The pinned Makepad backend draws edge to edge and reports no insets.
-    fn apply_safe_area(&mut self, cx: &mut Cx) {
-        if let Some((top, bottom)) = platform::safe_area_insets() {
-            self.ui
-                .widget(ids!(main_window.body))
-                .apply_over(cx, live! { padding: { top: (top), bottom: (bottom) } });
-        }
-    }
-
-    fn titles(&self) -> (String, String) {
-        let session = self.state.session();
-        let relay = self
-            .state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.record.relay.is_some());
-        let link = session.map(|session| link_text(session.link(), relay));
-        let host = self
-            .state
-            .active
-            .as_ref()
-            .map_or_else(String::new, |active| active.record.label.clone());
-        match self.state.screen {
-            Screen::Hosts => ("Arco".to_owned(), String::new()),
-            Screen::Pair => (tr!("添加电脑", "Add a computer").to_owned(), String::new()),
-            // Like Kettu's home, the page greets with the computer's name itself.
-            Screen::Projects => (String::new(), String::new()),
-            Screen::Threads => {
-                let project = session
-                    .and_then(|session| session.list.project.as_deref())
-                    .map_or_else(
-                        || tr!("全部会话", "All conversations").to_owned(),
-                        |path| project_name(path).to_owned(),
-                    );
-                let subtitle = match link {
-                    Some(link) if !self.state.is_ready() => link,
-                    _ => host,
-                };
-                (project, subtitle)
-            }
-            Screen::Chat => {
-                let summary = session
-                    .and_then(|session| session.thread.as_ref())
-                    .and_then(|thread| thread.summary.as_ref());
-                let title = summary
-                    .map(|summary| summary.title.trim())
-                    .filter(|title| !title.is_empty())
-                    .unwrap_or(tr!("会话", "Conversation"))
-                    .to_owned();
-                // Kettu's subtitle: the project, then the computer.
-                let context = summary.map_or_else(String::new, |summary| {
-                    let project = summary.cwd.as_deref().map(project_name);
-                    [project, Some(host.as_str())]
-                        .into_iter()
-                        .flatten()
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                });
-                let subtitle = match link {
-                    Some(link) if !self.state.is_ready() => link,
-                    _ => context,
-                };
-                (title, subtitle)
-            }
-            Screen::NewThread => {
-                let project = session
-                    .and_then(|session| session.new_thread.cwd.as_deref())
-                    .map(project_name)
-                    .unwrap_or_default();
-                let subtitle = match link {
-                    Some(link) if !self.state.is_ready() => link,
-                    _ => [host.as_str(), project]
-                        .into_iter()
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                };
-                (tr!("新会话", "New conversation").to_owned(), subtitle)
-            }
-            Screen::Files => {
-                let cwd = session
-                    .and_then(|session| session.files.cwd.clone())
-                    .unwrap_or_default();
-                let dir = session.map_or_else(String::new, |session| session.files.dir.clone());
-                let title = if self.state.attach_to.is_some() {
-                    tr!("附加文件", "Attach a file")
-                } else {
-                    tr!("文件与改动", "Files and changes")
-                };
-                let place = if dir.is_empty() {
-                    project_name(&cwd).to_owned()
-                } else {
-                    format!("{} / {dir}", project_name(&cwd))
-                };
-                (title.to_owned(), place)
-            }
-            Screen::Preview => {
-                let path = session
-                    .and_then(|session| session.files.preview.as_ref())
-                    .map_or_else(String::new, |preview| preview.path.clone());
-                let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-                (name, tr!("只读预览", "Read-only").to_owned())
-            }
-            Screen::Scan => (
-                tr!("扫描二维码", "Scan the QR code").to_owned(),
-                String::new(),
-            ),
-            Screen::Search
-            | Screen::Archived
-            | Screen::Settings
-            | Screen::GitLog
-            | Screen::Commit
-            | Screen::CommitDiff
-            | Screen::Folders
-            | Screen::Usage
-            | Screen::ThreadUsage => crate::workbench::titles(&self.state, self.state.screen),
-            Screen::Changes => (tr!("变更", "Changes").to_owned(), host),
-            Screen::Overview => (tr!("总览", "Overview").to_owned(), host),
-        }
-    }
-}
-
-/// What the header says about the connection.
-fn link_text(link: &Link, relay: bool) -> String {
-    match link {
-        Link::Ready if relay => tr!("已通过中继连接", "Connected through the relay").to_owned(),
-        Link::Ready => tr!("已连接", "Connected").to_owned(),
-        Link::Connecting { attempt: 0 } => tr!("正在连接…", "Connecting…").to_owned(),
-        Link::Connecting { .. } => tr!("正在重新连接…", "Reconnecting…").to_owned(),
-        Link::Offline { reason } => trf!("离线：{reason}", "Offline: {reason}"),
-        Link::Rejected if relay => tr!(
-            "电脑拒绝了这台设备：可能尚未允许、已被撤销或身份已变化。请移除后重新配对。",
-            "The computer refused this device: not yet allowed, revoked or changed. Remove it and pair again."
-        )
-        .to_owned(),
-        Link::Rejected => tr!(
-            "电脑已移除这台设备，请重新配对。",
-            "This device was removed by the host. Pair again."
-        )
-        .to_owned(),
-    }
 }
 
 /// The last folder of a project path.
@@ -2750,38 +1892,6 @@ pub fn project_name(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// How to reach a saved computer with its stored credential.
-fn route_for(record: &HostRecord, credential: String) -> Result<Route, String> {
-    let Some(relay) = &record.relay else {
-        return Ok(Route::Direct {
-            endpoint: Endpoint::new(record.origin.clone()),
-            session: credential,
-        });
-    };
-    let damaged = || {
-        tr!(
-            "这台电脑的配对记录已损坏，请移除后重新配对。",
-            "The pairing record of this computer is damaged. Remove it and pair again."
-        )
-        .to_owned()
-    };
-    let secret = RelaySecret::decode(&credential).ok_or_else(damaged)?;
-    drop(credential);
-    let target = secret.target(&record.origin.to_string(), &relay.host_key)?;
-    Ok(Route::Relay(RelayRoute {
-        target,
-        key: secret.key,
-        device_id: (!record.device_id.is_empty()).then(|| record.device_id.clone()),
-    }))
-}
-
-fn already_paired() -> &'static str {
-    tr!(
-        "这台电脑已经在列表里了。要重新配对，请先移除它。",
-        "This computer is already in the list. Remove it first to pair again."
-    )
-}
-
 pub fn status_text(status: arco_mobile_core::proto::ThreadStatus) -> &'static str {
     use arco_mobile_core::proto::ThreadStatus;
     match status {
@@ -2789,46 +1899,6 @@ pub fn status_text(status: arco_mobile_core::proto::ThreadStatus) -> &'static st
         ThreadStatus::Running => tr!("进行中", "Working"),
         ThreadStatus::AwaitingInput => tr!("等待你处理", "Needs you"),
         ThreadStatus::Error => tr!("出错", "Error"),
-    }
-}
-
-fn confirm_text(confirm: &Confirm) -> (String, &'static str) {
-    match confirm {
-        Confirm::RemoveHost { label, .. } => (
-            trf!(
-                "移除“{label}”？如果正连着这台电脑，也会在电脑上撤销这台手机；否则之后请在电脑上撤销。",
-                "Remove {label}? If the host is connected it also revokes this phone there; otherwise revoke it on the host afterwards."
-            ),
-            tr!("移除", "Remove"),
-        ),
-        Confirm::DangerOption { label, .. } => (
-            trf!(
-                "“{label}”会放宽智能体在电脑上的审批或文件限制。只在你信任的工作中使用。",
-                "\"{label}\" relaxes the agent's approval or file safeguards on the host. Use it only for work you trust."
-            ),
-            tr!("仍要使用", "Use it"),
-        ),
-        Confirm::SendAsNew { .. } => (
-            tr!(
-                "电脑无法确认上一次是否收到。再次发送可能会重复，请先查看会话。",
-                "The host could not confirm the earlier attempt. Sending again may duplicate it. Check the conversation first."
-            )
-            .to_owned(),
-            tr!("再次发送", "Send again"),
-        ),
-        Confirm::Stop {queued:0} => (
-            tr!("刚发送的补充消息可能还在排队，停止会清空未送达的消息。仍要停止吗？","A follow-up may still be queued. Stopping may discard it. Stop anyway?").to_owned(),
-            tr!("停止","Stop"),
-        ),
-        Confirm::Stop { queued } => (
-            trf!(
-                "停止当前回合？队列中的 {queued} 条消息可能会被电脑清空：普通会话在停止时清空队列，托管会话会保留。若想保留其他消息，可以只取消队列里的单条消息。",
-                "Stop the current turn? {queued} queued message(s) may be cleared by the host: ordinary conversations clear the queue on Stop, managed ones keep it. Cancel single messages in the queue instead if you want to keep the others."
-            ),
-            tr!("停止", "Stop"),
-        ),
-        Confirm::Work(confirm) => crate::workbench::confirm_text(confirm),
-        Confirm::Chat(confirm) => chat_actions::confirm_text(confirm),
     }
 }
 

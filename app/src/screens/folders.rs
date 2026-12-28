@@ -3,6 +3,9 @@
 //! paired phone into the folders of its known projects only, so the picker starts at the
 //! project and goes no higher than a project's root. Creating a worktree is for the computer's
 //! own window.
+//!
+//! The same page chooses a folder that becomes a project. Then it goes through every drive of the
+//! computer, except the places the host keeps private.
 
 use std::collections::HashMap;
 
@@ -23,55 +26,26 @@ live_design! {
     use link::widgets::*;
     use crate::style::*;
 
-    FolderRow = <ListRow> {
-        flow: Right, spacing: 10
-        align: {y: 0.5}
-        margin: {left: 14, right: 14, top: 3, bottom: 3}
-        padding: {left: 14, right: 14, top: 11, bottom: 11}
-        icon = <Icon> {
-            icon_walk: { width: 18, height: 18 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: (ARCO_MUTED) }
-        }
-        <View> {
-            width: Fill, height: Fit
-            flow: Down, spacing: 2
-            name = <Label> {
-                width: Fill
-                padding: 0
-                flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 10.5 } }
-            }
-            detail_box = <View> {
-                width: Fill, height: Fit
-                detail = <Label> {
-                    width: Fill
-                    padding: 0
-                    flow: Right, draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 8.75 } }
-                }
-            }
-        }
-        <Icon> {
-            icon_walk: { width: 10, height: 10 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/next.svg"), color: (ARCO_FAINT) }
-        }
-    }
-
     pub FoldersScreen = {{FoldersScreen}} {
         width: Fill, height: Fill
         flow: Overlay
+        show_bg: true
+        draw_bg: { color: (ARCO_DESK) }
         <View> {
             width: Fill, height: Fill
             flow: Down
             <View> {
                 width: Fill, height: Fit
                 flow: Down, spacing: 6
-                padding: {left: 18, right: 16, top: 4, bottom: 6}
+                padding: {left: 20, right: 16, top: 4, bottom: 4}
                 <View> {
                     width: Fill, height: Fit
-                    spacing: 8, align: {y: 0.5}
-                    up = <ChipButton> {
-                        draw_icon: { svg_file: dep("crate://self/resources/icons/back.svg") }
+                    spacing: 8
+                    align: {y: 0.5}
+                    path = <LineText> { draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_TITLE) } } }
+                    up = <MiniButton> {
+                        draw_icon: { svg_file: dep("crate://self/resources/icons/chevron_up.svg") }
                     }
-                    path = <StrongText> { width: Fill, flow: Right }
                 }
                 status = <View> {
                     width: Fill, height: Fit
@@ -80,19 +54,22 @@ live_design! {
             }
             list = <PortalList> {
                 width: Fill, height: Fill
+                scroll_bar: { bar_size: 0.0 }
                 Section = <SectionTitle> {}
-                Folder = <FolderRow> {}
-                Worktree = <FolderRow> {
-                    icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/branch.svg") } }
+                Folder = <FolderEntryRow> {}
+                Worktree = <FolderEntryRow> {
+                    icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/branch.svg"), color: (ARCO_ORANGE) } }
                 }
                 // Room under the last row for the floating button.
-                Tail = <View> { width: Fill, height: 90 }
+                Tail = <View> { width: Fill, height: 96 }
             }
         }
         bar = <View> {
             width: Fill, height: Fill
             align: {y: 1.0}
-            padding: {left: 14, right: 14, bottom: 14}
+            padding: {left: 16, right: 16, bottom: 16}
+            spacing: 10
+            create = <SoftButton> { visible: false, width: Fit }
             pick = <ArcoButton> { width: Fill }
         }
     }
@@ -163,7 +140,7 @@ fn rows(state: &AppState) -> Vec<Row> {
     }
     let others: Vec<_> = session
         .visible_projects()
-        .filter(|project| project.path != here)
+        .filter(|project| project.path != here && !folders.adding)
         .collect();
     if !others.is_empty() {
         rows.push(Row::Section(tr!("其他项目", "Other projects").to_owned()));
@@ -205,10 +182,20 @@ impl Widget for FoldersScreen {
         {
             intents.push(WorkAction::BrowseFolder(parent));
         }
+        let here = folders.listing.as_ref().map(|listing| listing.path.clone());
         if self.button(ids!(pick)).clicked(actions)
-            && let Some(path) = folders.listing.as_ref().map(|listing| listing.path.clone())
+            && let Some(path) = here.clone()
         {
-            intents.push(WorkAction::PickFolder(path));
+            intents.push(if folders.adding {
+                WorkAction::AddProject(path)
+            } else {
+                WorkAction::PickFolder(path)
+            });
+        }
+        if self.button(ids!(create)).clicked(actions)
+            && let Some(path) = here
+        {
+            intents.push(WorkAction::AskNewProject(path));
         }
         let list = self.portal_list(ids!(list));
         for (row, _) in super::tapped_rows(&list, actions) {
@@ -235,10 +222,10 @@ impl Widget for FoldersScreen {
             };
             let rows = rows(state);
             let list = widget.as_portal_list();
+            super::keep_in_range(&list, rows.len() + 1);
             let Some(mut list) = list.borrow_mut() else {
                 continue;
             };
-            let width = cx.turtle().inner_rect().size.x;
             self.drawn.clear();
             list.set_item_range(cx, 0, rows.len() + 1);
             while let Some(index) = list.next_visible_item(cx) {
@@ -246,7 +233,6 @@ impl Widget for FoldersScreen {
                     Some(Row::Section(title)) => {
                         let item = list.item(cx, index, live_id!(Section));
                         set_label(cx, &item.label(ids!(text)), title);
-                        set_label(cx, &item.label(ids!(count)), "");
                         item
                     }
                     Some(Row::Folder {
@@ -255,7 +241,7 @@ impl Widget for FoldersScreen {
                         action,
                     }) => {
                         let item = list.item(cx, index, live_id!(Folder));
-                        fill_row(cx, &item, name, detail, width);
+                        style::fill_entry(cx, &item, name, detail);
                         self.drawn.insert(index, action.clone());
                         item
                     }
@@ -265,12 +251,17 @@ impl Widget for FoldersScreen {
                         action,
                     }) => {
                         let item = list.item(cx, index, live_id!(Worktree));
-                        fill_row(cx, &item, name, detail, width);
+                        style::fill_entry(cx, &item, name, detail);
                         self.drawn.insert(index, action.clone());
                         item
                     }
                     None => list.item(cx, index, live_id!(Tail)),
                 };
+                let entry = |row: &Row| !matches!(row, Row::Section(_));
+                if rows.get(index).is_some_and(entry) {
+                    let (first, last) = super::run_ends(&rows, index, entry);
+                    style::place_in_group(cx, &item, first, last);
+                }
                 item.draw_all(cx, &mut Scope::empty());
             }
         }
@@ -284,13 +275,12 @@ impl FoldersScreen {
             return;
         };
         let folders = &session.workbench.folders;
-        let width = cx.turtle().rect().size.x;
         let path = folders.shown_path().unwrap_or_default();
-        set_label(
-            cx,
-            &self.label(ids!(path)),
-            &super::tail(path, text::columns(width - 150.0, 12.0)),
-        );
+        let name = match crate::app::project_name(path) {
+            "" => tr!("这台电脑", "This computer"),
+            name => name,
+        };
+        set_label(cx, &self.label(ids!(path)), name);
         let up = self.button(ids!(up));
         up.set_visible(
             cx,
@@ -303,9 +293,11 @@ impl FoldersScreen {
         let text = match (&folders.error, folders.loading) {
             (Some(error), _) => error.clone(),
             (None, true) => tr!("正在读取文件夹…", "Reading the folder…").to_owned(),
+            // The whole path: on this page a folder can be anywhere.
+            (None, false) if folders.adding => super::tail(path, 48),
             (None, false) => tr!(
-                "新会话会在下方按钮所示的文件夹里开始。只能选择电脑上已有项目里的文件夹。",
-                "The new conversation starts in the folder the button names. Only folders inside the computer's projects can be chosen."
+                "只能选择电脑上已有项目里的文件夹。",
+                "Only folders inside the computer's projects can be chosen."
             )
             .to_owned(),
         };
@@ -315,7 +307,15 @@ impl FoldersScreen {
             .listing
             .as_ref()
             .map(|listing| listing.path.as_str());
+        let create = self.button(ids!(create));
+        // The list of the drives is no folder.
+        let open = chosen.is_some_and(|path| !path.is_empty());
+        create.set_visible(cx, folders.adding);
+        style::set_button(cx, &create, tr!("新建文件夹", "New folder"));
+        let idle = !folders.loading && !session.workbench.adding_project;
+        style::set_enabled(cx, &create, open && idle);
         let label = match chosen {
+            _ if folders.adding => tr!("添加这个文件夹", "Add this folder").to_owned(),
             Some(path) if Some(path) == session.new_thread.cwd.as_deref() => {
                 tr!("继续使用这个文件夹", "Keep this folder").to_owned()
             }
@@ -327,23 +327,8 @@ impl FoldersScreen {
             None => tr!("在这里开始", "Start here").to_owned(),
         };
         style::set_button(cx, &pick, &label);
-        style::set_enabled(cx, &pick, chosen.is_some() && !folders.loading);
+        style::set_enabled(cx, &pick, open && idle);
     }
-}
-
-fn fill_row(cx: &mut Cx2d, item: &WidgetRef, name: &str, detail: &str, width: f64) {
-    set_label(
-        cx,
-        &item.label(ids!(name)),
-        &text::one_line(name, text::columns(width - 110.0, 10.5)),
-    );
-    item.view(ids!(detail_box))
-        .set_visible(cx, !detail.is_empty());
-    set_label(
-        cx,
-        &item.label(ids!(detail)),
-        &text::one_line(detail, text::columns(width - 110.0, 8.75)),
-    );
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Searching the computer's conversations, like Kettu's search: the field takes the keyboard,
+//! Searching the computer's conversations: the field takes the keyboard,
 //! the host searches titles and messages a moment after the typing stops, and each hit shows
 //! its title, the matching words in context and its project. A search opened on a project's
 //! page keeps to that project until widened. A tap opens the conversation, a long press its
@@ -14,7 +14,8 @@ use arco_mobile_core::{
 use makepad_widgets::*;
 
 use crate::{
-    screens::{menu, threads::fill_agent_mark},
+    kit::agent_mark::AgentMarkWidgetRefExt,
+    screens::menu,
     state::{AppAction, AppState, Screen},
     style::{self, set_label},
     text,
@@ -27,62 +28,50 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
+    use crate::kit::agent_mark::*;
     use crate::screens::threads::*;
 
-    HitRow = <View> {
-        width: Fill, height: Fit
-        flow: Down, spacing: 3
-        padding: {left: 20, right: 20, top: 11, bottom: 11}
-        cursor: Hand
+    // A hit: its title and time, the matching words in context, and where it is.
+    HitRow = <TapGroupRow> {
+        padding: {left: 14, right: 14, top: 11, bottom: 12}
+        align: {y: 0.0}
+        draw_bg: { inset: 64.0 }
+        mark = <AgentMark> { margin: {top: 1} }
         <View> {
             width: Fill, height: Fit
-            spacing: 10
-            align: {y: 0.5}
+            flow: Down, spacing: 2
             <View> {
-                width: 20, height: 20
-                align: {x: 0.5, y: 0.5}
-                mark = <AgentMark> {}
-            }
-            title = <Label> {
-                width: Fill
-                padding: 0
-                flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 11.0 } }
-            }
-            archived = <View> {
-                width: Fit, height: Fit
-                <Tag> {}
-            }
-            when = <Label> {
-                padding: 0
-                draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 9.0 } }
-            }
-        }
-        snippet = <View> {
-            width: Fill, height: Fit
-            padding: {left: 30}
-            before_box = <View> {
-                width: Fit, height: Fit
-                before = <Label> {
+                width: Fill, height: Fit
+                spacing: 8
+                align: {y: 0.5}
+                title = <LineText> { draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_BODY) } } }
+                archived = <View> {
+                    width: Fit, height: Fit
+                    <Tag> {}
+                }
+                when = <Label> {
                     padding: 0
-                    flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: 9.75 } }
+                    draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
                 }
             }
-            marked = <Label> {
-                padding: 0
-                flow: Right, draw_text: { color: (ARCO_PRIMARY), text_style: <ConversationStrong> { font_size: 9.75 } }
+            snippet = <View> {
+                width: Fill, height: Fit
+                before_box = <View> {
+                    width: Fit, height: Fit
+                    before = <Label> {
+                        padding: 0
+                        flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SUB) } }
+                    }
+                }
+                marked = <Label> {
+                    padding: 0
+                    flow: Right, draw_text: { color: (ARCO_PRIMARY), text_style: <ArcoStrong> { font_size: (ARCO_SIZE_SUB) } }
+                }
+                after = <LineText> { draw_text: { color: (ARCO_TEXT2), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SUB) } } }
             }
-            after = <Label> {
-                padding: 0
-                flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: 9.75 } }
-            }
-        }
-        place = <View> {
-            width: Fill, height: Fit
-            padding: {left: 30}
-            text = <Label> {
-                width: Fill
-                padding: 0
-                flow: Right, draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 8.75 } }
+            place = <View> {
+                width: Fill, height: Fit
+                text = <LineText> { draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } } }
             }
         }
     }
@@ -90,44 +79,47 @@ live_design! {
     pub SearchScreen = {{SearchScreen}} {
         width: Fill, height: Fill
         flow: Down
+        show_bg: true, draw_bg: { color: (ARCO_DESK) }
         <View> {
             width: Fill, height: Fit
-            flow: Down, spacing: 8
-            padding: {left: 14, right: 14, top: 4, bottom: 6}
-            field = <Field> {
-                draw_text: {text_style: <ConversationBody> {font_size: 11.0}}
-                draw_bg: {
-                    color: (ARCO_SURFACE_MUTED)
-                    color_hover: (ARCO_SURFACE_MUTED)
-                    color_focus: (ARCO_SURFACE_MUTED)
-                    color_down: (ARCO_SURFACE_MUTED)
-                    color_empty: (ARCO_SURFACE_MUTED)
-                    border_radius: 8.0
+            flow: Down, spacing: 10
+            padding: {left: 16, right: 16, top: 4, bottom: 8}
+            // The field with its magnifier.
+            <SmoothView> {
+                width: Fill, height: Fit
+                align: {y: 0.5}
+                padding: {left: 12}
+                draw_bg: { color: (ARCO_FILL), corner: (ARCO_CORNER_FIELD) }
+                <Symbol> {
+                    icon_walk: { width: 20, height: 20 }
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/search.svg") }
+                }
+                field = <Field> {
+                    padding: {left: 8, right: 12, top: 10, bottom: 10}
+                    draw_bg: { fill_color: #00000000 }
                 }
             }
             scope = <View> {
                 visible: false
                 width: Fill, height: Fit
+                padding: {left: 4}
                 spacing: 8
                 align: {y: 0.5}
-                scope_label = <Label> {
-                    padding: 0
-                    flow: Right, draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: 9.5 } }
-                }
-                widen = <ChipButton> {
-                    icon_walk: { width: 10, height: 10 }
-                    draw_icon: { svg_file: dep("crate://self/resources/icons/close.svg") }
-                }
+                scope_label = <LineText> { draw_text: { color: (ARCO_TEXT2), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SUB) } } }
+                widen = <ChipButton> {}
             }
             status = <View> {
                 width: Fill, height: Fit
+                padding: {left: 16, right: 16, top: 2}
                 text = <MutedText> { width: Fill }
             }
         }
         list = <PortalList> {
             width: Fill, height: Fill
+            reuse_items: true
+            scroll_bar: { bar_size: 0.0 }
             Hit = <HitRow> {}
-            Tail = <View> { width: Fill, height: 24 }
+            Tail = <View> { width: Fill, height: 32 }
         }
     }
 }
@@ -229,6 +221,7 @@ impl Widget for SearchScreen {
             };
             let hits: Vec<&SearchHit> = session.workbench.search.shown().collect();
             let list = widget.as_portal_list();
+            super::keep_in_range(&list, hits.len() + 1);
             let Some(mut list) = list.borrow_mut() else {
                 continue;
             };
@@ -242,6 +235,7 @@ impl Widget for SearchScreen {
                     continue;
                 };
                 let row = list.item(cx, index, live_id!(Hit));
+                style::place_in_group(cx, &row, index == 0, index + 1 == hits.len());
                 fill_hit(cx, &row, hit, width);
                 self.drawn.insert(index, hit.thread.id.clone());
                 row.draw_all(cx, &mut Scope::empty());
@@ -318,6 +312,8 @@ impl SearchScreen {
             )
         } else if shown == 0 {
             trf!("没有找到“{}”。", "Nothing matches \"{}\".", search.query)
+        } else if shown == 1 {
+            tr!("1 个会话", "1 conversation").to_owned()
         } else {
             trf!("{shown} 个会话", "{shown} conversations")
         };
@@ -327,7 +323,7 @@ impl SearchScreen {
 
 fn fill_hit(cx: &mut Cx2d, row: &WidgetRef, hit: &SearchHit, width: f64) {
     let thread = &hit.thread;
-    let title = text::one_line(&thread.title, text::columns(width - 150.0, 11.0));
+    let title = text::flat(&thread.title);
     set_label(
         cx,
         &row.label(ids!(title)),
@@ -337,7 +333,7 @@ fn fill_hit(cx: &mut Cx2d, row: &WidgetRef, hit: &SearchHit, width: f64) {
             &title
         },
     );
-    fill_agent_mark(cx, &row.view(ids!(mark)), &thread.agent_id);
+    row.agent_mark(ids!(mark)).set(cx, &thread.agent_id);
     row.view(ids!(archived)).set_visible(cx, thread.archived);
     if thread.archived {
         set_label(
@@ -357,7 +353,7 @@ fn fill_hit(cx: &mut Cx2d, row: &WidgetRef, hit: &SearchHit, width: f64) {
     } else {
         Vec::new()
     };
-    let (before, marked, after) = snippet_line(&runs, text::columns(width - 70.0, 9.75));
+    let (before, marked, after) = snippet_line(&runs, text::columns(width - 110.0, 10.5));
     row.view(ids!(snippet)).set_visible(
         cx,
         !(before.is_empty() && marked.is_empty() && after.is_empty()),

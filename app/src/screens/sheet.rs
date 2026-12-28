@@ -1,7 +1,7 @@
-//! The bottom sheet of the conversation screens, Kettu's floating composer menu: a white card
-//! with 20dp corners and a soft shadow over a light scrim, 12 units from the screen's edges. It
-//! lists option values, the model sheet (the first models, the reasoning effort and short
-//! selects as segments, every other option as a row, and a line about the choice), request
+//! The bottom sheet of the conversation screens: rows in cards, like a grouped page, on a panel
+//! that floats over a light scrim. It lists option values, the model sheet (the first models,
+//! the reasoning effort and short selects as segments, every other option as a row, and a line
+//! about the choice), request
 //! choices, agents with their plan limits, the send modes of a running turn, the attachment
 //! sources, and the menus of [`chat_actions`](super::chat_actions): a line's, the
 //! conversation's and its sub-conversations. Screens with room for a few controls open it for
@@ -10,7 +10,8 @@
 use arco_mobile_core::{
     options::{self, Roles},
     proto::{
-        AuthState, ConfigOption, PermissionOptionKind, RequestBody, RequestResolution, SlashCommand,
+        AuthState, ConfigCategory, ConfigOption, PermissionOptionKind, RequestBody,
+        RequestResolution, SlashCommand,
     },
     session::SendMode,
     tr, trf,
@@ -18,7 +19,8 @@ use arco_mobile_core::{
 use makepad_widgets::*;
 
 use crate::{
-    kit::prompt_input,
+    kit::agent_mark::AgentMarkWidgetRefExt,
+    plan_limits,
     state::{AppAction, AppState, Picker},
     style::{self, rgb},
 };
@@ -29,123 +31,42 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
+    use crate::kit::agent_mark::*;
 
-    // A row of the menu: transparent, with 12dp corners, and Kettu's 6% fill while pressed.
-    SheetRowBase = <View> {
-        width: Fill, height: Fit
-        padding: {left: 12, right: 12, top: 10, bottom: 10}
-        cursor: Hand
-        show_bg: true
-        draw_bg: {
-            color: #00000000
-            instance hover: 0.0
-            instance down: 0.0
-            uniform press: (ARCO_PRESS)
-            uniform radius: (ARCO_RADIUS_ROW)
-            fn pixel(self) -> vec4 {
-                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.radius);
-                sdf.fill(mix(self.color, self.press, self.down));
-                return sdf.result;
-            }
-        }
-        animator: {
-            hover = {
-                default: off
-                off = { from: {all: Forward {duration: 0.0}}, apply: { draw_bg: { hover: 0.0 } } }
-                on = { from: {all: Forward {duration: 0.0}}, apply: { draw_bg: { hover: 1.0 } } }
-            }
-            down = {
-                default: off
-                off = { from: {all: Forward {duration: 0.14}}, apply: { draw_bg: { down: 0.0 } } }
-                on = { from: {all: Forward {duration: 0.0}}, apply: { draw_bg: { down: 1.0 } } }
-            }
-        }
+    // A row of a card in the sheet.
+    SheetRowBase = <TapGroupRow> {
+        padding: {left: 16, right: 14, top: 12, bottom: 12}
+        spacing: 12
+        draw_bg: { color: (ARCO_RAISED_CARD), corner: 16.0 }
     }
 
     // The title of a row and, muted under it, what it means.
     RowText = <View> {
         width: Fill, height: Fit
-        flow: Down, spacing: 1
+        flow: Down, spacing: 2
         name = <Label> {
             width: Fill
             padding: 0
-            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_ROW) } }
+            draw_text: { color: (ARCO_TEXT), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_ROW) } }
         }
         detail_box = <View> {
             width: Fill, height: Fit
             description = <Label> {
                 width: Fill
                 padding: 0
-                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META), line_spacing: 1.3 } }
+                draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS), line_spacing: 1.3 } }
             }
         }
     }
 
-    // Kettu's blue check of the chosen row.
-    RowCheck = <View> {
-        width: 16, height: Fit
-        align: {x: 0.5, y: 0.5}
-        <Icon> {
-            icon_walk: { width: 13, height: 10 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/check.svg"), color: (ARCO_PRIMARY) }
-        }
-    }
-
-    // One stop of a segmented control. The chosen one is Kettu's raised white thumb: 9dp
-    // corners, a hairline and a soft shadow, all inside its own rectangle.
-    Segment = <Button> {
-        width: Fill, height: 32
-        padding: {left: 4, right: 4, top: 0, bottom: 0}
-        margin: 0
-        align: {x: 0.5, y: 0.5}
-        draw_text: {
-            color: (ARCO_TEXT2)
-            color_hover: (ARCO_TEXT2)
-            color_down: (ARCO_TEXT2)
-            color_focus: (ARCO_TEXT2)
-            color_disabled: (ARCO_FAINT)
-            text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_SECTION) }
-        }
-        draw_bg: {
-            instance chosen: 0.0
-            uniform theme_hairline_soft: (ARCO_HAIRLINE_SOFT)
-            uniform theme_raised: (ARCO_RAISED)
-            uniform theme_hover: (ARCO_HOVER)
-            fn pixel(self) -> vec4 {
-                let size = self.rect_size;
-                let p = self.pos * size;
-                let shade = Sdf2d::viewport(p);
-                shade.box(0.5, 1.0, size.x - 1.0, size.y - 1.5, 4.5);
-                let k = clamp(1.0 - shade.shape * 0.8, 0.0, 1.0) * self.chosen;
-                let sdf = Sdf2d::viewport(p);
-                sdf.clear(vec4(0.0, 0.0, 0.0, 0.08 * k * k));
-                sdf.box(0.5, 0.5, size.x - 1.0, size.y - 1.5, 4.5);
-                sdf.fill_keep(mix(mix(#FFFFFF00, self.theme_hover, self.down), self.theme_raised, self.chosen));
-                sdf.stroke(mix(#00000000, self.theme_hairline_soft, self.chosen), 0.4);
-                return sdf.result;
-            }
-        }
-    }
-
-    // Kettu's action row: a 34-unit tile with the icon, the title and a line about it.
+    // A source or a way to send: a symbol, the title and a line about it.
     ActionRow = <SheetRowBase> {
-        flow: Right, spacing: 12
-        align: {y: 0.5}
-        tile = <RoundedView> {
-            width: 34, height: 34
-            align: {x: 0.5, y: 0.5}
-            draw_bg: { color: (ARCO_SUBTLE), border_radius: 5.0 }
-            icon = <Icon> {
-                icon_walk: { width: 18, height: 18 }
-                draw_icon: { color: (ARCO_ICON) }
-            }
-        }
-        <RowText> {
-            name = { draw_text: { text_style: <THEME_FONT_BOLD> { font_size: (ARCO_SIZE_ROW) } } }
-        }
+        draw_bg: { inset: 56.0 }
+        mark = <Symbol> { icon_walk: { width: 26, height: 26 }, draw_icon: { color: (ARCO_PRIMARY) } }
+        <RowText> {}
     }
 
+    // The panel floats 8 units from the screen's edges, as on a phone with round corners.
     pub Sheet = <View> {
         visible: false
         width: Fill, height: Fill
@@ -159,236 +80,149 @@ live_design! {
         holder = <View> {
             width: Fill, height: Fill
             align: {y: 1.0}
-            padding: {left: 2, right: 2, bottom: 2}
-            // The card sits 10 units inside the panel; its soft shadow fills that band, so one
-            // quad draws both. With the holder's 2 units the card is 12 from the screen's edges.
-            panel = <View> {
+            padding: 8
+            panel = <SmoothView> {
                 width: Fill, height: Fit
                 flow: Down
-                padding: {left: 16, right: 16, top: 16, bottom: 16}
-                show_bg: true
-                draw_bg: {
-                    color: (ARCO_SURFACE)
-                    uniform radius: (ARCO_RADIUS_MENU)
-                    uniform rim: (ARCO_HAIRLINE)
-                    fn pixel(self) -> vec4 {
-                        let size = self.rect_size;
-                        let p = self.pos * size;
-                        let shade = Sdf2d::viewport(p);
-                        shade.box(10.0, 13.0, size.x - 20.0, size.y - 20.0, self.radius);
-                        let k = clamp(1.0 - shade.shape / 10.0, 0.0, 1.0);
-                        let sdf = Sdf2d::viewport(p);
-                        sdf.clear(vec4(0.0, 0.0, 0.0, 0.11 * k * k));
-                        sdf.box(10.0, 10.0, size.x - 20.0, size.y - 20.0, self.radius);
-                        sdf.fill_keep(self.color);
-                        sdf.stroke(self.rim, 0.4);
-                        return sdf.result;
+                padding: {bottom: 16}
+                draw_bg: { color: (ARCO_SHEET), corner: (ARCO_CORNER_SHEET) }
+                // The handle of a sheet.
+                <View> {
+                    width: Fill, height: 21
+                    align: {x: 0.5, y: 0.5}
+                    <RoundedView> {
+                        width: 36, height: 5
+                        draw_bg: { color: (ARCO_HAIRLINE_STRONG), border_radius: 1.25 }
                     }
                 }
-                // Kettu's menus open with a small muted heading, or none.
                 title_box = <View> {
                     width: Fill, height: Fit
-                    padding: {left: 12, right: 12, top: 6, bottom: 6}
-                    title = <Label> {
-                        width: Fill
-                        padding: 0
-                        draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_SECTION) } }
+                    padding: {left: 48, right: 48, top: 3, bottom: 14}
+                    title = <LineText> {
+                        align: {x: 0.5}
+                        draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_HEAD) } }
                     }
                 }
                 list = <PortalList> {
                     width: Fill, height: 300
+                    scroll_bar: { bar_size: 0.0 }
                     Header = <View> {
                         width: Fill, height: Fit
-                        padding: {left: 12, right: 12, top: 10, bottom: 4}
+                        padding: {left: 32, right: 32, top: 6, bottom: 7}
                         text = <Label> {
                             width: Fill
                             padding: 0
-                            draw_text: { color: (ARCO_FAINT), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG) } }
+                            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SECTION) } }
                         }
                     }
                     Choice = <SheetRowBase> {
-                        flow: Right, spacing: 10
-                        align: {y: 0.5}
                         <RowText> {}
-                        check = <RowCheck> {}
+                        check = <View> { width: Fit, height: Fit, <CheckMark> {} }
                     }
-                    // Kettu's model row: a mark, the name with the check right after it, and
-                    // the model's qualifier or description under it.
                     Model = <SheetRowBase> {
-                        height: Fit { min: 46 }
-                        flow: Right, spacing: 10
-                        align: {y: 0.5}
-                        padding: {left: 12, right: 12, top: 7, bottom: 7}
-                        <View> {
-                            width: 20, height: Fit
-                            align: {x: 0.5}
-                            <Icon> {
-                                icon_walk: { width: 16, height: 16 }
-                                draw_icon: { svg_file: dep("crate://self/resources/icons/spark.svg"), color: (ARCO_TEXT2) }
-                            }
-                        }
-                        <View> {
-                            width: Fill, height: Fit
-                            flow: Down, spacing: 1
-                            <View> {
-                                width: Fill, height: Fit
-                                spacing: 4
-                                align: {y: 0.5}
-                                name = <Label> {
-                                    padding: 0
-                                    draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: (ARCO_SIZE_ROW) } }
-                                }
-                                check = <View> {
-                                    width: Fit, height: Fit
-                                    <Icon> {
-                                        icon_walk: { width: 12, height: 9 }
-                                        draw_icon: { svg_file: dep("crate://self/resources/icons/check.svg"), color: (ARCO_PRIMARY) }
-                                    }
-                                }
-                            }
-                            detail_box = <View> {
-                                width: Fill, height: Fit
-                                description = <Label> {
-                                    width: Fill
-                                    padding: 0
-                                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META), line_spacing: 1.3 } }
-                                }
-                            }
-                        }
+                        <RowText> { name = { draw_text: { text_style: <ArcoStrong> {} } } }
+                        check = <View> { width: Fit, height: Fit, <CheckMark> {} }
                     }
-                    // Another list: Kettu's "More models", or an option with its value.
+                    // Another list: "More models", or an option with its value.
                     Link = <SheetRowBase> {
-                        flow: Right, spacing: 8
-                        align: {y: 0.5}
-                        name = <Label> {
-                            width: Fill
-                            padding: 0
-                            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_ROW) } }
-                        }
+                        padding: {top: 15, bottom: 15}
+                        spacing: 8
+                        name = <LineText> { draw_text: { text_style: <ArcoRegular> { font_size: (ARCO_SIZE_ROW) } } }
                         value = <Label> {
                             padding: 0
-                            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_PILL) } }
                         }
-                        <Icon> {
-                            icon_walk: { width: 7, height: 12 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/next.svg"), color: (ARCO_FAINT) }
-                        }
+                        <ChevronMark> {}
                     }
-                    // Kettu's segmented control: the option's name, then a soft track with the
-                    // chosen stop raised.
-                    Segments = <View> {
-                        width: Fill, height: Fit
-                        flow: Down, spacing: 6
-                        padding: {left: 12, right: 12, top: 8, bottom: 6}
+                    // A segmented control under the option's name.
+                    Segments = <GroupRow> {
+                        flow: Down, spacing: 8
+                        padding: {left: 14, right: 14, top: 12, bottom: 14}
+                        draw_bg: { color: (ARCO_RAISED_CARD), corner: 16.0 }
                         name = <Label> {
                             width: Fill
-                            padding: 0
-                            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                            padding: {left: 2}
+                            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
                         }
-                        <RoundedView> {
-                            width: Fill, height: Fit
-                            flow: Right
-                            padding: 2
-                            draw_bg: { color: (ARCO_SUBTLE), border_radius: 5.5 }
-                            seg0 = <Segment> {}
-                            seg1 = <Segment> {}
-                            seg2 = <Segment> {}
-                            seg3 = <Segment> {}
-                            seg4 = <Segment> {}
-                            seg5 = <Segment> {}
+                        <SegmentTrack> {
+                            seg0 = <SegmentButton> {}
+                            seg1 = <SegmentButton> {}
+                            seg2 = <SegmentButton> {}
+                            seg3 = <SegmentButton> {}
+                            seg4 = <SegmentButton> {}
+                            seg5 = <SegmentButton> {}
                         }
                     }
                     Note = <View> {
                         width: Fill, height: Fit
-                        padding: {left: 12, right: 12, top: 8, bottom: 6}
+                        padding: {left: 32, right: 32, top: 6, bottom: 6}
                         text = <Label> {
                             width: Fill
                             padding: 0
-                            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META), line_spacing: 1.3 } }
+                            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS), line_spacing: 1.3 } }
                         }
                     }
-                    // Kettu's footer line: a hairline, then one muted line about the choice.
+                    // One muted line about the choice, under the last card.
                     Footer = <View> {
                         width: Fill, height: Fit
-                        flow: Down
-                        padding: {top: 4}
-                        <Hairline> {}
-                        <View> {
-                            width: Fill, height: Fit
-                            padding: {left: 12, right: 12, top: 9, bottom: 5}
-                            text = <Label> {
-                                width: Fill
-                                padding: 0
-                                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META), line_spacing: 1.3 } }
-                            }
+                        padding: {left: 32, right: 32, top: 9, bottom: 2}
+                        text = <Label> {
+                            width: Fill
+                            padding: 0
+                            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS), line_spacing: 1.3 } }
                         }
                     }
-                    Divider = <View> {
-                        width: Fill, height: Fit
-                        padding: {top: 4, bottom: 4}
-                        <Hairline> {}
+                    Divider = <View> { width: Fill, height: 14 }
+                    // A symbol and what a tap does.
+                    Command = <SheetRowBase> {
+                        padding: {top: 14, bottom: 14}
+                        draw_bg: { inset: 52.0 }
+                        mark = <Symbol> { icon_walk: { width: 24, height: 24 } }
+                        <RowText> {}
                     }
                     ActionFile = <ActionRow> {
-                        tile = { icon = {
-                            icon_walk: { width: 13, height: 18 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/file.svg") }
-                        } }
+                        mark = { draw_icon: { svg_file: dep("crate://self/resources/icons/file.svg") } }
                     }
                     ActionPhoto = <ActionRow> {
-                        tile = { icon = {
-                            icon_walk: { width: 18, height: 16 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/image.svg") }
-                        } }
+                        mark = { draw_icon: { svg_file: dep("crate://self/resources/icons/image.svg") } }
                     }
                     ActionSteer = <ActionRow> {
-                        tile = {
-                            draw_bg: { color: (ARCO_PRIMARY_SOFT) }
-                            icon = {
-                                icon_walk: { width: 13, height: 16 }
-                                draw_icon: { svg_file: dep("crate://self/resources/icons/bolt.svg"), color: (ARCO_PRIMARY_INK) }
-                            }
-                        }
+                        mark = { draw_icon: { svg_file: dep("crate://self/resources/icons/bolt.svg") } }
                     }
                     ActionQueue = <ActionRow> {
-                        tile = { icon = {
-                            icon_walk: { width: 16, height: 12 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/queue.svg") }
-                        } }
+                        mark = { draw_icon: { svg_file: dep("crate://self/resources/icons/queue.svg") } }
                     }
                     ActionCommand = <ActionRow> {
-                        tile = { icon = {
-                            icon_walk: { width: 11, height: 18 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/slash.svg") }
-                        } }
+                        mark = { draw_icon: { svg_file: dep("crate://self/resources/icons/slash.svg") } }
                     }
-                    // An agent: its name and version, and Kettu's tag when a plan limit is
-                    // nearly or wholly used.
+                    // An agent: its name and version, and a tag when a plan limit is nearly or
+                    // wholly used.
                     Agent = <SheetRowBase> {
-                        flow: Right, spacing: 10
-                        align: {y: 0.5}
+                        draw_bg: { inset: 68.0 }
+                        agent_mark = <AgentMark> {}
                         <RowText> {}
                         tag_box = <View> {
                             visible: false
                             width: Fit, height: Fit
                             tag = <Label> {
                                 padding: 0
-                                draw_text: { color: (ARCO_WARNING), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_META) } }
+                                draw_text: { color: (ARCO_WARNING), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
                             }
                         }
-                        check = <RowCheck> {}
+                        check = <View> { width: Fit, height: Fit, <CheckMark> {} }
                     }
                     Free = <View> {
                         width: Fill, height: Fit
-                        padding: {left: 6, right: 6, top: 4, bottom: 8}
-                        input = <Field> {}
+                        padding: {left: 16, right: 16, top: 8, bottom: 8}
+                        input = <Field> { draw_bg: { fill_color: (ARCO_SURFACE) } }
                     }
                 }
                 buttons = <View> {
                     width: Fill, height: Fit
                     spacing: 10
-                    padding: {left: 6, right: 6, top: 8, bottom: 2}
+                    padding: {left: 16, right: 16, top: 12, bottom: 0}
+                    secondary = <QuietButton> { width: Fill, height: 50 }
                     primary = <ArcoButton> { width: Fill }
-                    secondary = <QuietButton> { width: Fill, height: 48 }
                 }
             }
         }
@@ -403,7 +237,7 @@ const SELECT_COLUMNS: usize = 10;
 /// Models the model sheet lists before "More models".
 const SHOWN_MODELS: usize = 4;
 /// The tallest the list grows before it scrolls.
-const LIST_MAX: f64 = 440.0;
+const LIST_MAX: f64 = 540.0;
 
 /// One row of the sheet and what tapping it does.
 #[derive(Debug, Clone)]
@@ -429,7 +263,16 @@ pub enum SheetRow {
         segments: Vec<Segment>,
     },
     Note(String),
-    /// A model of the model sheet: Kettu's mark, the name with its check, and its qualifier.
+    /// What a menu does to the thing it is about: a symbol of [`style::symbol`] and the title,
+    /// in red when it takes something away.
+    Command {
+        icon: LiveId,
+        title: String,
+        detail: String,
+        danger: bool,
+        action: AppAction,
+    },
+    /// A model of the model sheet: the name with its check, and its qualifier.
     Model {
         title: String,
         detail: String,
@@ -446,6 +289,7 @@ pub enum SheetRow {
     /// An agent for a new conversation, with a tag when a plan limit is nearly used up; the
     /// flag says it is used up.
     Agent {
+        id: String,
         title: String,
         detail: String,
         tag: Option<(String, bool)>,
@@ -475,39 +319,48 @@ pub struct Segment {
     pub action: AppAction,
 }
 
-/// Heights of one line of text in the rows, for the card's height: ROW, META (with its
-/// spacing of 1.3) and TAG text. A line takes its point size times its spacing times 4/3, as
-/// measured on the desktop build; each has a unit to spare.
-const ROW_LINE: f64 = 19.0;
-const META_LINE: f64 = 17.3;
-const TAG_LINE: f64 = 14.2;
-/// Columns of META text on one line of a phone's card.
-const META_COLUMNS: usize = 40;
+/// Heights of one line of text in the rows: a title, and the lines under it or of a note.
+const ROW_LINE: f64 = 19.2;
+const FACTS_LINE: f64 = 15.6;
+/// From one line of a wrapped note to the next.
+const FACTS_STEP: f64 = 20.4;
+/// Columns of that text on one line of a phone's card.
+const FACTS_COLUMNS: usize = 40;
 
 impl SheetRow {
-    /// The height the row takes, for sizing the card.
+    /// The height the row takes, for sizing the sheet.
     fn height(&self) -> f64 {
+        let lines = |text: &str| {
+            FACTS_LINE + FACTS_STEP * (text_columns(text).div_ceil(FACTS_COLUMNS).max(1) - 1) as f64
+        };
         let detailed = |detail: &str| {
             if detail.is_empty() {
                 0.0
             } else {
-                META_LINE + 1.0
+                2.0 + lines(detail)
             }
         };
-        let lines = |text: &str| text_columns(text).div_ceil(META_COLUMNS).max(1) as f64;
         match self {
-            Self::Header(_) => 14.0 + TAG_LINE,
-            Self::Choice { detail, .. } | Self::Agent { detail, .. } => {
-                20.0 + ROW_LINE + detailed(detail)
-            }
-            Self::Link { .. } => 20.0 + ROW_LINE,
-            Self::Model { detail, .. } => (14.0 + ROW_LINE + detailed(detail)).max(46.0),
-            Self::Segments { .. } => 14.0 + META_LINE + 6.0 + 36.0,
-            Self::Note(text) => 14.0 + META_LINE * lines(text),
-            Self::Footer(text) => 19.0 + META_LINE * lines(text),
-            Self::Action { detail, .. } => 20.0 + (ROW_LINE + detailed(detail)).max(34.0),
-            Self::Divider => 9.0,
+            Self::Header(_) => 13.0 + FACTS_LINE,
+            Self::Choice { detail, .. }
+            | Self::Model { detail, .. }
+            | Self::Action { detail, .. } => 24.0 + (ROW_LINE + detailed(detail)).max(24.0),
+            Self::Agent { detail, .. } => 24.0 + (ROW_LINE + detailed(detail)).max(38.0),
+            Self::Command { detail, .. } => 28.0 + (ROW_LINE + detailed(detail)).max(24.0),
+            Self::Link { .. } => 30.0 + ROW_LINE,
+            Self::Segments { .. } => 26.0 + FACTS_LINE + 8.0 + 36.0,
+            Self::Note(text) => 12.0 + lines(text),
+            Self::Footer(text) => 11.0 + lines(text),
+            Self::Divider => 14.0,
         }
+    }
+
+    /// The row is part of a card, with its neighbours that are too.
+    fn in_card(&self) -> bool {
+        !matches!(
+            self,
+            Self::Header(_) | Self::Note(_) | Self::Footer(_) | Self::Divider
+        )
     }
 }
 
@@ -538,7 +391,7 @@ pub fn picker_rows(state: &AppState) -> (String, Vec<SheetRow>) {
             else {
                 return (String::new(), Vec::new());
             };
-            (option.name.clone(), value_rows(option, *new_thread))
+            (option.name.clone(), value_rows(state, option, *new_thread))
         }
         // Kettu's model menu opens without a heading: its first row names the models.
         Picker::Model { new_thread } => (String::new(), model_rows(state, *new_thread)),
@@ -559,9 +412,51 @@ fn pick(new_thread: bool, option: &ConfigOption, value: &str) -> AppAction {
     }
 }
 
+/// Why the model sheet lists no model.
+fn no_models(state: &AppState, new_thread: bool) -> &'static str {
+    let thread = state
+        .session()
+        .and_then(|session| session.thread.as_ref())
+        .filter(|_| !new_thread);
+    let loading = match thread {
+        Some(thread) => thread.options_loading || thread.loading,
+        None => state
+            .session()
+            .is_some_and(|session| session.new_thread.loading),
+    };
+    if !state.is_ready() {
+        tr!(
+            "电脑离线，重新连接后才能更改。",
+            "The computer is offline. Reconnect to change these."
+        )
+    } else if loading {
+        tr!("正在加载模型…", "Loading the models…")
+    } else if thread.is_some_and(|thread| !thread.writable()) {
+        tr!(
+            "这个会话只能查看，不能切换模型。",
+            "This conversation is read-only. Its model cannot be changed."
+        )
+    } else {
+        tr!(
+            "这个智能体没有报告可选的模型，会使用它的默认设置。要切换模型，请先在电脑上为它登录，或连接模型服务。",
+            "The agent reports no models to choose from, so its defaults apply. To switch models, sign in or connect a model service for it on the computer first."
+        )
+    }
+}
+
+/// The value marked in a list. A model is marked as soon as it is asked for, because an agent
+/// can take seconds to load it; everything else once the agent uses it.
+fn marked_value<'a>(state: &'a AppState, option: &'a ConfigOption, new_thread: bool) -> &'a str {
+    match state.option_change(new_thread) {
+        Some((id, value)) if id == option.id && option.category == ConfigCategory::Model => value,
+        _ => &option.current_value,
+    }
+}
+
 /// The values of one option, like Kettu's permission menu: the ordinary choices first, then
 /// after a hairline those that relax safeguards, in red.
-fn value_rows(option: &ConfigOption, new_thread: bool) -> Vec<SheetRow> {
+fn value_rows(state: &AppState, option: &ConfigOption, new_thread: bool) -> Vec<SheetRow> {
+    let marked = marked_value(state, option, new_thread);
     let row = |choice: &arco_mobile_core::proto::ConfigChoice| {
         let mut detail = choice.description.clone().unwrap_or_default();
         if choice.danger {
@@ -575,7 +470,7 @@ fn value_rows(option: &ConfigOption, new_thread: bool) -> Vec<SheetRow> {
         SheetRow::Choice {
             title: choice.name.clone(),
             detail,
-            chosen: choice.value == option.current_value,
+            chosen: choice.value == marked,
             danger: choice.danger,
             action: pick(new_thread, option, &choice.value),
         }
@@ -608,6 +503,7 @@ fn model_rows(state: &AppState, new_thread: bool) -> Vec<SheetRow> {
     if let Some(model) = model {
         rows.push(SheetRow::Header(tr!("模型", "Model").to_owned()));
         let (shown, more) = options::shown_models(model, SHOWN_MODELS);
+        let marked = marked_value(state, model, new_thread);
         for choice in shown {
             let (name, qualifier) = options::split_model_name(&choice.name);
             let description = choice
@@ -615,7 +511,7 @@ fn model_rows(state: &AppState, new_thread: bool) -> Vec<SheetRow> {
                 .as_deref()
                 .map(crate::render::first_line)
                 .filter(|line| !line.trim().is_empty());
-            let chosen = choice.value == model.current_value;
+            let chosen = choice.value == marked;
             let detail = match (qualifier, description) {
                 (Some(qualifier), description) => {
                     if chosen {
@@ -669,23 +565,11 @@ fn model_rows(state: &AppState, new_thread: bool) -> Vec<SheetRow> {
         ));
         rows.extend(links);
     }
-    if rows.is_empty() {
-        let loading = new_thread
-            && state
-                .session()
-                .is_some_and(|session| session.new_thread.loading);
-        rows.push(SheetRow::Note(
-            if loading {
-                tr!("正在加载选项…", "Loading options…")
-            } else {
-                tr!(
-                    "这个智能体没有报告可以调整的设置，将使用它的默认值。",
-                    "The agent reports no settings to change; its defaults apply."
-                )
-            }
-            .to_owned(),
-        ));
-        return rows;
+    if model.is_none() {
+        rows.insert(0, SheetRow::Note(no_models(state, new_thread).to_owned()));
+        if rows.len() == 1 {
+            return rows;
+        }
     }
     let running = !new_thread
         && state
@@ -696,6 +580,16 @@ fn model_rows(state: &AppState, new_thread: bool) -> Vec<SheetRow> {
         tr!(
             "电脑离线，重新连接后才能更改。",
             "The computer is offline. Reconnect to change these."
+        )
+        .to_owned()
+    } else if model.is_some_and(|model| {
+        state
+            .option_change(new_thread)
+            .is_some_and(|(id, _)| id == model.id)
+    }) {
+        tr!(
+            "正在切换模型，可能需要几秒。",
+            "Switching the model. This can take a few seconds."
         )
         .to_owned()
     } else if running {
@@ -845,9 +739,10 @@ fn agent_rows(state: &AppState) -> (String, Vec<SheetRow>) {
                     .unwrap_or_default(),
             };
             SheetRow::Agent {
+                id: agent.id.clone(),
                 title: agent.name.clone(),
                 detail,
-                tag: prompt_input::limit_meter(&agent.rate_limits, now).and_then(limit_tag),
+                tag: plan_limits::limit_meter(&agent.rate_limits, now).and_then(limit_tag),
                 chosen: session.new_thread.agent_id.as_deref() == Some(agent.id.as_str()),
                 action: AppAction::ChooseAgent(agent.id.clone()),
             }
@@ -857,7 +752,7 @@ fn agent_rows(state: &AppState) -> (String, Vec<SheetRow>) {
 }
 
 /// Kettu's tag for an agent's tightest limit: "5h 92%" from 90%, "5h used up" at 100%.
-fn limit_tag(meter: prompt_input::LimitMeter) -> Option<(String, bool)> {
+fn limit_tag(meter: plan_limits::LimitMeter) -> Option<(String, bool)> {
     match meter.percent {
         100.. => Some((trf!("{} 已用完", "{} used up", meter.window), true)),
         90.. => Some((format!("{} {}%", meter.window, meter.percent), false)),
@@ -1038,6 +933,7 @@ pub fn hits(rows: &[SheetRow]) -> Vec<SheetHit> {
         .map(|row| match row {
             SheetRow::Choice { action, .. }
             | SheetRow::Link { action, .. }
+            | SheetRow::Command { action, .. }
             | SheetRow::Model { action, .. }
             | SheetRow::Action { action, .. }
             | SheetRow::Agent { action, .. } => SheetHit::Tap(action.clone()),
@@ -1068,6 +964,10 @@ pub fn draw_rows(cx: &mut Cx2d, widget: &WidgetRef, rows: &[SheetRow], changed: 
         };
         let (item, existed) = list.item_with_existed(cx, index, template(row));
         if !existed || changed {
+            if row.in_card() {
+                let (first, last) = super::run_ends(rows, index, SheetRow::in_card);
+                style::place_in_group(cx, &item, first, last);
+            }
             fill_row(cx, &item, row);
         }
         item.draw_all(cx, &mut Scope::empty());
@@ -1082,6 +982,7 @@ fn template(row: &SheetRow) -> LiveId {
         SheetRow::Link { .. } => live_id!(Link),
         SheetRow::Segments { .. } => live_id!(Segments),
         SheetRow::Note(_) => live_id!(Note),
+        SheetRow::Command { .. } => live_id!(Command),
         SheetRow::Model { .. } => live_id!(Model),
         SheetRow::Action { icon, .. } => match icon {
             SheetIcon::File => live_id!(ActionFile),
@@ -1096,7 +997,7 @@ fn template(row: &SheetRow) -> LiveId {
     }
 }
 
-fn fill_row(cx: &mut Cx, item: &WidgetRef, row: &SheetRow) {
+fn fill_row(cx: &mut Cx2d, item: &WidgetRef, row: &SheetRow) {
     match row {
         SheetRow::Header(text) | SheetRow::Note(text) | SheetRow::Footer(text) => {
             item.label(ids!(text)).set_text(cx, text);
@@ -1120,14 +1021,27 @@ fn fill_row(cx: &mut Cx, item: &WidgetRef, row: &SheetRow) {
             fill_text(cx, item, title, detail, false);
             item.view(ids!(check)).set_visible(cx, *chosen);
         }
+        SheetRow::Command {
+            icon,
+            title,
+            detail,
+            danger,
+            ..
+        } => {
+            fill_text(cx, item, title, detail, *danger);
+            let ink = rgb(if *danger { style::RED } else { style::LABEL });
+            style::set_symbol(cx, &item.widget(ids!(mark)), *icon, ink);
+        }
         SheetRow::Action { title, detail, .. } => fill_text(cx, item, title, detail, false),
         SheetRow::Agent {
+            id,
             title,
             detail,
             tag,
             chosen,
             ..
         } => {
+            item.agent_mark(ids!(agent_mark)).set(cx, id);
             fill_text(cx, item, title, detail, false);
             item.view(ids!(check)).set_visible(cx, *chosen);
             item.view(ids!(tag_box)).set_visible(cx, tag.is_some());
@@ -1135,9 +1049,9 @@ fn fill_row(cx: &mut Cx, item: &WidgetRef, row: &SheetRow) {
                 let label = item.label(ids!(tag));
                 label.set_text(cx, text);
                 let ink = rgb(if *used_up {
-                    style::ARCO_DANGER
+                    style::RED
                 } else {
-                    style::ARCO_WARNING
+                    style::ORANGE_INK
                 });
                 label.apply_over(cx, live! { draw_text: { color: (ink) } });
             }
@@ -1151,17 +1065,13 @@ fn fill_row(cx: &mut Cx, item: &WidgetRef, row: &SheetRow) {
             item.label(ids!(name)).set_text(cx, title);
             let label = item.label(ids!(value));
             label.set_text(cx, value);
-            let ink = rgb(if *danger {
-                style::ARCO_DANGER
-            } else {
-                style::ARCO_MUTED
-            });
+            let ink = rgb(if *danger { style::RED } else { style::MUTED });
             label.apply_over(cx, live! { draw_text: { color: (ink) } });
         }
         SheetRow::Segments { title, segments } => {
             item.label(ids!(name)).set_text(cx, title);
-            // Five or six stops take Kettu's smaller labels, so each still fits.
-            let size = if segments.len() > 4 { 9.0 } else { 10.1 };
+            // Five or six stops take smaller labels, so each still fits.
+            let size = if segments.len() > 4 { 9.0 } else { 10.5 };
             for (position, id) in SEGMENT_IDS.iter().enumerate() {
                 let button = item.button(id);
                 let Some(segment) = segments.get(position) else {
@@ -1171,16 +1081,11 @@ fn fill_row(cx: &mut Cx, item: &WidgetRef, row: &SheetRow) {
                 button.set_visible(cx, true);
                 button.set_text(cx, &segment.label);
                 let chosen = if segment.chosen { 1.0 } else { 0.0 };
-                let ink = rgb(if segment.chosen {
-                    style::ARCO_TEXT
-                } else {
-                    style::ARCO_TEXT2
-                });
                 button.apply_over(
                     cx,
                     live! {
                         draw_bg: { chosen: (chosen) }
-                        draw_text: { color: (ink), color_hover: (ink), color_down: (ink), color_focus: (ink), text_style: { font_size: (size) } }
+                        draw_text: { text_style: { font_size: (size) } }
                     },
                 );
             }
@@ -1198,12 +1103,9 @@ fn fill_text(cx: &mut Cx, item: &WidgetRef, title: &str, detail: &str, danger: b
     let description = item.label(ids!(description));
     description.set_text(cx, detail);
     let (ink, muted) = if danger {
-        (
-            rgb(style::ARCO_DANGER),
-            style::rgba(style::ARCO_DANGER, 0.85),
-        )
+        (rgb(style::RED), style::rgba(style::RED, 0.85))
     } else {
-        (rgb(style::ARCO_TEXT), rgb(style::ARCO_MUTED))
+        (rgb(style::LABEL), rgb(style::MUTED))
     };
     name.apply_over(cx, live! { draw_text: { color: (ink) } });
     description.apply_over(cx, live! { draw_text: { color: (muted) } });
@@ -1246,9 +1148,9 @@ pub fn tapped_hits(list: &PortalListRef, actions: &Actions, hits: &[SheetHit]) -
     intents
 }
 
-/// What the sheet takes around its list: the card's padding and shadow band, the holder's
-/// margin, a heading, and Kettu's clearance above the card.
-const SHEET_CHROME: f64 = 88.0;
+/// What the sheet takes around its list: its margins, the handle, a title and the padding under
+/// the list, and some of the page above it, which a tap closes the sheet on.
+const SHEET_CHROME: f64 = 150.0;
 
 /// Sizes the sheet's list to its rows, up to [`LIST_MAX`] and to what a screen of
 /// `screen_height` leaves it (0 before the screen was drawn), so the card never runs past the
@@ -1293,7 +1195,7 @@ fn text_columns(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arco_mobile_core::proto::{ConfigCategory, ConfigChoice};
+    use arco_mobile_core::proto::ConfigChoice;
 
     fn option(id: &str, category: ConfigCategory, current: &str, values: &[&str]) -> ConfigOption {
         ConfigOption {
@@ -1338,6 +1240,37 @@ mod tests {
             picker: Some(Picker::Model { new_thread: true }),
             ..Default::default()
         }
+    }
+
+    /// The marked models of the sheet and its last line.
+    fn marked_models(state: &AppState) -> (Vec<String>, String) {
+        let (_, rows) = picker_rows(state);
+        let marked = rows
+            .iter()
+            .filter_map(|row| match row {
+                SheetRow::Model { title, chosen, .. } if *chosen => Some(title.clone()),
+                _ => None,
+            })
+            .collect();
+        let footer = rows.iter().rev().find_map(|row| match row {
+            SheetRow::Footer(text) => Some(text.clone()),
+            _ => None,
+        });
+        (marked, footer.unwrap_or_default())
+    }
+
+    #[test]
+    fn a_model_on_its_way_is_marked_at_once() {
+        let mut state = state_with(vec![option(
+            "model",
+            ConfigCategory::Model,
+            "a",
+            &["a", "b"],
+        )]);
+        assert_eq!(marked_models(&state).0, ["a"]);
+        state.session_mut().unwrap().new_thread.model_change =
+            Some(("model".to_owned(), "b".to_owned()));
+        assert_eq!(marked_models(&state).0, ["b"]);
     }
 
     #[test]
@@ -1439,10 +1372,39 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_without_options_says_so() {
-        let state = state_with(Vec::new());
+    fn a_sheet_without_models_says_why() {
+        let note = |state: &AppState| match &picker_rows(state).1[..] {
+            [SheetRow::Note(text)] => text.clone(),
+            rows => panic!("{rows:?}"),
+        };
+        let mut state = state_with(Vec::new());
+        assert!(note(&state).contains("离线"));
+        let session = state.session_mut().unwrap();
+        session.on_net(arco_mobile_core::net::NetEvent::Ready {
+            info: arco_mobile_core::proto::rpc::AppInfo {
+                relay_actions_v1: false,
+                version: "1.0.0".into(),
+                protocol_version: 1,
+                platform: "windows".into(),
+                hostname: "desk".into(),
+                home_dir: "C:/Users/me".into(),
+                data_dir: "C:/Users/me/.arco".into(),
+                remote_client: true,
+                content_connections: false,
+            },
+            device_id: None,
+        });
+        assert!(note(&state).contains("没有报告可选的模型"));
+        state.session_mut().unwrap().new_thread.loading = true;
+        assert!(note(&state).contains("正在加载"));
+
+        // Other settings stay reachable next to the reason.
+        let speed = option("speed", ConfigCategory::Other, "a", &["a", "b"]);
+        let mut state = state_with(vec![speed]);
+        state.picker = Some(Picker::Model { new_thread: true });
         let (_, rows) = picker_rows(&state);
-        assert!(matches!(&rows[..], [SheetRow::Note(text)] if text.contains("默认值")));
+        assert!(matches!(&rows[0], SheetRow::Note(_)));
+        assert!(rows.iter().any(|row| matches!(row, SheetRow::Segments { .. })));
     }
 
     #[test]
@@ -1454,7 +1416,7 @@ mod tests {
             &["full", "read", "write"],
         );
         sandbox.choices[0].description = Some("No sandbox".into());
-        let rows = value_rows(&sandbox, false);
+        let rows = value_rows(&AppState::default(), &sandbox, false);
         let titles: Vec<_> = rows
             .iter()
             .map(|row| match row {
@@ -1470,7 +1432,7 @@ mod tests {
         // Without such a choice there is no hairline.
         let speed = option("speed", ConfigCategory::Other, "a", &["a", "b"]);
         assert!(
-            !value_rows(&speed, false)
+            !value_rows(&AppState::default(), &speed, false)
                 .iter()
                 .any(|row| matches!(row, SheetRow::Divider))
         );
@@ -1553,9 +1515,10 @@ mod tests {
 
     #[test]
     fn agents_say_when_a_plan_limit_is_nearly_used_up() {
-        let meter = |percent| prompt_input::LimitMeter {
+        let meter = |percent| plan_limits::LimitMeter {
             window: "5h".into(),
             percent,
+            left: false,
         };
         assert_eq!(limit_tag(meter(89)), None);
         assert_eq!(limit_tag(meter(92)), Some(("5h 92%".to_owned(), false)));

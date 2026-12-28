@@ -14,28 +14,31 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
+    use crate::kit::touch_scroll::*;
 
     pub ScanScreen = {{ScanScreen}} {
         width: Fill, height: Fill
         show_bg: true
         draw_bg: {color: (ARCO_DESK)}
-        <ScrollYView> {
+        <TouchPage> {
             width: Fill, height: Fill
-            flow: Down, spacing: 14
-            padding: {left: 18, right: 18, top: 10, bottom: 20}
-            align: {x: 0.5}
-            frame = <RoundedView> {
-                width: Fill, height: 288
-                draw_bg: {color: #x151D29, border_radius: 12.0}
-                align: {x: 0.5, y: 0.5}
-                preview = <Image> {width: Fill, height: Fill, fit: Smallest}
+            content = {
+                spacing: 14
+                padding: {left: 18, right: 18, top: 10, bottom: 20}
+                align: {x: 0.5}
+                frame = <RoundedView> {
+                    width: Fill, height: 288
+                    draw_bg: {color: #x151D29, border_radius: 12.0}
+                    align: {x: 0.5, y: 0.5}
+                    preview = <Image> {width: Fill, height: Fill, fit: Smallest}
+                }
+                status = <ArcoText> {width: Fill, align: {x: 0.5}, draw_text: {text_style: {font_size: (ARCO_SIZE_PILL)}}}
+                manual = <QuietButton> {
+                    width: Fill, height: 50
+                    draw_icon: {svg_file: dep("crate://self/resources/icons/paste.svg")}
+                }
+                note = <MutedText> {width: Fill, align: {x: 0.5}}
             }
-            status = <ArcoText> {width: Fill, align: {x: 0.5}}
-            manual = <QuietButton> {
-                width: Fill, height: 46
-                draw_icon: {svg_file: dep("crate://self/resources/icons/paste.svg")}
-            }
-            note = <SmallText> {width: Fill, align: {x: 0.5}, draw_text: {color: (ARCO_MUTED)}}
         }
     }
 }

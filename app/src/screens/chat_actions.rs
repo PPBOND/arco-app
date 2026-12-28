@@ -28,73 +28,68 @@ live_design! {
     use crate::style::*;
     use crate::kit::message_markdown::*;
 
-    // A borderless one-line input inside a card.
-    BareInput = <TextInput> {
-        width: Fill, height: Fit
-        padding: {left: 2, right: 2, top: 9, bottom: 9}
-        is_multiline: false
-        draw_bg: { fn pixel(self) -> vec4 { return vec4(0.); } }
-        draw_text: {
-            color: (ARCO_TEXT)
-            color_hover: (ARCO_TEXT)
-            color_focus: (ARCO_TEXT)
-            color_empty: (ARCO_FAINT)
-            color_empty_focus: (ARCO_FAINT)
-            text_style: <THEME_FONT_REGULAR> { font_size: 11.0 }
-        }
-        draw_selection: { color: (ARCO_SELECTION), color_hover: (ARCO_SELECTION), color_focus: (ARCO_SELECTION) }
-        draw_cursor: { color: (ARCO_PRIMARY) }
+    // A one-line input on the ground of what holds it.
+    BareInput = <Field> {
+        padding: {left: 4, right: 2, top: 11, bottom: 11}
+        draw_bg: { fill_color: #00000000 }
     }
 
     // A tappable row of two lines: what it is, and muted, where or how much.
-    TwoLineRow = <View> {
-        width: Fill, height: 46
-        flow: Down, spacing: 2
-        padding: {left: 8, right: 8, top: 6, bottom: 6}
-        cursor: Hand
-        show_bg: true
+    TwoLineRow = <TapGroupRow> {
+        height: 52
+        margin: 0
+        flow: Down, spacing: 1
+        padding: {left: 14, right: 14, top: 8, bottom: 8}
+        align: {x: 0.0, y: 0.5}
+        draw_bg: { color: #00000000, corner: 10.0 }
+        text = <LineText> { draw_text: { text_style: <ArcoRegular> { font_size: (ARCO_SIZE_PILL) } } }
+        meta = <LineText> { draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_META) } } }
+    }
+
+    // A panel over the page, with its shadow inside its own rectangle.
+    pub FloatingCard = <SmoothView> {
+        width: Fill, height: Fit
+        flow: Down
+        padding: 6
         draw_bg: {
-            color: #00000000
+            color: (ARCO_RAISED_CARD)
+            corner: 18.0
+            uniform rim: (ARCO_GLASS_RIM)
+            uniform shadow: (ARCO_SHADOW)
             fn pixel(self) -> vec4 {
-                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 4.0);
-                sdf.fill(self.color);
-                return sdf.result;
+                let p = self.pos * self.rect_size;
+                let inner = self.rect_size - vec2(12.0, 12.0);
+                let edge = self.shape(p - vec2(6.0, 5.0), inner, self.corner);
+                let px = self.px_size(p);
+                let a = clamp(0.5 - edge / px, 0.0, 1.0) * self.color.w;
+                let line = clamp(1.0 - abs(edge) / px, 0.0, 1.0) * self.rim.w;
+                let fall = clamp(1.0 - (edge + 1.0) / 7.0, 0.0, 1.0);
+                let shade = self.shadow.w * fall * fall * (1.0 - a);
+                let ink = mix(self.color.xyz, self.rim.xyz, line);
+                return vec4(ink * a, a + shade);
             }
-        }
-        text = <Label> {
-            width: Fill
-            padding: 0
-            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: 10.0 } }
-        }
-        meta = <Label> {
-            width: Fill
-            padding: 0
-            flow: Right, draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 8.5 } }
         }
     }
 
-    // Kettu's find bar: the field with its count and Done, the matches under it.
+    // The find bar: the field with its count and Done, the matches under it.
     pub FindBar = <View> {
         visible: false
         width: Fill, height: Fit
-        padding: {left: 12, right: 12, top: 4, bottom: 4}
-        <RoundedView> {
-            width: Fill, height: Fit
-            flow: Down
-            padding: {left: 10, right: 4, top: 0, bottom: 2}
-            draw_bg: { color: (ARCO_SURFACE), border_radius: 7.0, border_size: 1.0, border_color: (ARCO_BORDER) }
+        padding: {left: 8, right: 8, top: 2, bottom: 2}
+        <FloatingCard> {
             <View> {
                 width: Fill, height: Fit
                 flow: Right, spacing: 6
+                padding: {left: 10, right: 4}
                 align: {y: 0.5}
-                <Icon> {
-                    icon_walk: { width: 12, height: 12, margin: {right: 2} }
-                    draw_icon: { svg_file: dep("crate://self/resources/icons/search.svg"), color: (ARCO_FAINT) }
+                <Symbol> {
+                    icon_walk: { width: 20, height: 20 }
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/search.svg") }
                 }
                 query = <BareInput> {}
                 // How many matches; a tap folds or unfolds their list.
                 count = <MiniButton> {
+                    draw_bg: { base: #00000000 }
                     draw_text: { color: (ARCO_MUTED), color_hover: (ARCO_MUTED), color_down: (ARCO_MUTED), color_focus: (ARCO_MUTED) }
                 }
                 close = <MiniButton> {}
@@ -102,11 +97,12 @@ live_design! {
             note_box = <View> {
                 visible: false
                 width: Fill, height: Fit
-                padding: {left: 2, right: 8, bottom: 8}
-                note = <MutedText> { width: Fill, draw_text: { text_style: { font_size: 9.0 } } }
+                padding: {left: 14, right: 14, bottom: 10}
+                note = <MutedText> { width: Fill }
             }
             results = <PortalList> {
                 width: Fill, height: 0
+                scroll_bar: { bar_size: 0.0 }
                 FindRow = <TwoLineRow> {}
             }
         }
@@ -116,19 +112,17 @@ live_design! {
     pub MentionList = <View> {
         visible: false
         width: Fill, height: Fit
-        padding: {left: 12, right: 12, top: 4, bottom: 0}
-        <RoundedView> {
-            width: Fill, height: Fit
-            padding: 4
-            draw_bg: { color: (ARCO_SURFACE), border_radius: 7.0, border_size: 1.0, border_color: (ARCO_BORDER) }
+        padding: {left: 8, right: 8, top: 2, bottom: 0}
+        <FloatingCard> {
             list = <PortalList> {
                 width: Fill, height: 0
+                scroll_bar: { bar_size: 0.0 }
                 MentionRow = <TwoLineRow> {}
             }
         }
     }
 
-    // Side questions: a floating card over the conversation, answers above the field.
+    // Side questions: a sheet over the conversation, answers above the field.
     pub SidePanel = <View> {
         visible: false
         width: Fill, height: Fill
@@ -142,54 +136,52 @@ live_design! {
         <View> {
             width: Fill, height: Fill
             align: {y: 1.0}
-            padding: {left: 10, right: 10, bottom: 10}
-            <RoundedView> {
+            padding: 8
+            <SmoothView> {
                 width: Fill, height: Fit
-                flow: Down, spacing: 6
-                padding: {left: 14, right: 8, top: 12, bottom: 10}
-                draw_bg: { color: (ARCO_SURFACE), border_radius: 9.0, border_size: 1.0, border_color: (ARCO_BORDER) }
+                flow: Down, spacing: 8
+                padding: {left: 20, right: 14, top: 16, bottom: 14}
+                draw_bg: { color: (ARCO_SHEET), corner: (ARCO_CORNER_SHEET) }
                 <View> {
                     width: Fill, height: Fit
-                    flow: Right, spacing: 2
+                    flow: Right, spacing: 8
                     align: {y: 0.5}
                     title = <TitleText> { width: Fill }
                     clear = <MiniButton> {}
                     close = <MiniButton> {}
                 }
-                hint = <MutedText> { width: Fill, padding: {right: 6}, draw_text: { text_style: { font_size: 9.0 } } }
+                hint = <MutedText> { width: Fill, padding: {right: 6} }
                 list = <PortalList> {
                     width: Fill, height: 0
+                    auto_tail: true
+                    scroll_bar: { bar_size: 0.0 }
                     Ask = <View> {
                         width: Fill, height: Fit
                         padding: {top: 10, bottom: 4, right: 6}
                         text = <Label> {
                             width: Fill
                             padding: 0
-                            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: 10.0, line_spacing: 1.4 } }
+                            draw_text: { color: (ARCO_TEXT), text_style: <ArcoStrong> { font_size: 11.25, line_spacing: 1.4 } }
                         }
                     }
                     Answer = <View> {
                         width: Fill, height: Fit
                         padding: {top: 2, bottom: 4, right: 6}
-                        markdown = <MessageMarkdown> { font_size: 10.5 }
+                        markdown = <MessageMarkdown> { font_size: 11.25 }
                     }
                     Status = <View> {
                         width: Fill, height: Fit
                         padding: {top: 2, bottom: 6, right: 6}
-                        text = <Label> {
-                            width: Fill
-                            padding: 0
-                            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: 9.5, line_spacing: 1.4 } }
-                        }
+                        text = <MutedText> { width: Fill }
                     }
                 }
                 <View> {
                     width: Fill, height: Fit
                     flow: Right, spacing: 8
-                    padding: {right: 6, top: 4}
+                    padding: {right: 2, top: 4}
                     align: {y: 0.5}
-                    input = <Field> { width: Fill }
-                    ask = <ArcoButton> { height: 42, padding: {left: 16, right: 16} }
+                    input = <Field> { width: Fill, draw_bg: { fill_color: (ARCO_SURFACE) } }
+                    ask = <ArcoButton> { height: 44, padding: {left: 18, right: 18} }
                 }
             }
         }
@@ -209,32 +201,33 @@ live_design! {
         <View> {
             width: Fill, height: Fill
             align: {x: 0.5, y: 0.5}
-            padding: 22
+            padding: 24
             <Card> {
                 padding: 20, spacing: 12
-                draw_bg: { border_radius: 10.0 }
+                draw_bg: { color: (ARCO_RAISED_CARD) }
                 title = <TitleText> { width: Fill }
-                body = <ArcoText> { width: Fill, draw_text: { text_style: { font_size: 10.5 } } }
-                files_box = <RoundedView> {
+                body = <ArcoText> { width: Fill, draw_text: { text_style: { font_size: (ARCO_SIZE_PILL) } } }
+                files_box = <SmoothView> {
                     visible: false
                     width: Fill, height: Fit
-                    flow: Down, spacing: 4
-                    padding: 10
-                    draw_bg: { color: (ARCO_CODE_BG), border_radius: 5.0 }
-                    summary = <SmallText> { width: Fill, draw_text: { color: (ARCO_MUTED) } }
+                    flow: Down, spacing: 5
+                    padding: 12
+                    draw_bg: { color: (ARCO_CODE_BG), corner: 12.0 }
+                    summary = <MutedText> { width: Fill }
                     files = <Label> {
                         width: Fill
                         padding: 0
-                        draw_text: { color: (ARCO_TEXT2), text_style: <ARCO_FONT_CODE> { font_size: 8.5, line_spacing: 1.35 } }
+                        draw_text: { color: (ARCO_TEXT2), text_style: <ARCO_FONT_CODE> { font_size: 8.5 } }
                     }
                 }
                 <View> {
                     width: Fill, height: Fit
+                    margin: {top: 6}
                     spacing: 10
-                    cancel = <QuietButton> { width: Fill, height: 46 }
+                    cancel = <QuietButton> { width: Fill, height: 48 }
                     confirm_box = <View> {
                         width: Fill, height: Fit
-                        confirm = <ArcoButton> { width: Fill, height: 46 }
+                        confirm = <ArcoButton> { width: Fill, height: 48 }
                     }
                 }
             }
@@ -246,7 +239,7 @@ live_design! {
 const FIND_ROWS: usize = 3;
 /// `@` entries the menu lists before it scrolls.
 const MENTION_ROWS: usize = 4;
-const ROW_HEIGHT: f64 = 46.0;
+const ROW_HEIGHT: f64 = 52.0;
 /// Files the rewind dialog names before it counts the rest.
 const REWIND_FILES: usize = 8;
 
@@ -255,6 +248,17 @@ const REWIND_FILES: usize = 8;
 pub enum ChatAction {
     /// Copy the text of an item, by its ID: the text is taken when the copy runs.
     Copy(String),
+    /// Offer the same text to other apps.
+    Share(String),
+    /// Show it where a part of it can be chosen.
+    Select(String),
+    /// List the user's own messages, to go back to one.
+    Prompts,
+    /// Bring one of them into view.
+    ToPrompt {
+        item_id: String,
+        ordinal: u64,
+    },
     /// Fork the conversation: up to the end of a turn, or all of it.
     Fork(Option<String>),
     /// Ask before taking a user message and everything after it out of the conversation.
@@ -299,6 +303,8 @@ pub enum ChatSheet {
     Menu,
     /// The conversations the open one started.
     Children,
+    /// The user's own messages, the latest first.
+    Prompts,
 }
 
 /// Questions asked before a conversation operation runs.
@@ -323,6 +329,16 @@ fn chat(action: ChatAction) -> AppAction {
     AppAction::Chat(action)
 }
 
+fn command(icon: LiveId, title: &str, detail: &str, action: AppAction) -> SheetRow {
+    SheetRow::Command {
+        icon,
+        title: title.to_owned(),
+        detail: detail.to_owned(),
+        danger: false,
+        action,
+    }
+}
+
 fn choice(title: &str, detail: &str, action: AppAction) -> SheetRow {
     SheetRow::Choice {
         title: title.to_owned(),
@@ -342,6 +358,7 @@ pub fn sheet_rows(state: &AppState, sheet: &ChatSheet) -> (String, Vec<SheetRow>
         ChatSheet::Item(item_id) => item_rows(session, item_id),
         ChatSheet::Menu => menu_rows(session),
         ChatSheet::Children => children_rows(session),
+        ChatSheet::Prompts => prompt_rows(session),
     }
 }
 
@@ -367,14 +384,30 @@ fn item_rows(session: &Session, item_id: &str) -> (String, Vec<SheetRow>) {
     let actions = session.item_actions(item_id);
     let mut rows = Vec::new();
     if crate::render::has_copy_text(item) {
-        rows.push(choice(
+        rows.push(command(
+            live_id!(copy),
             tr!("复制", "Copy"),
             "",
             chat(ChatAction::Copy(item_id.to_owned())),
         ));
+        if crate::services::offered().exchange {
+            rows.push(command(
+                live_id!(select_text),
+                tr!("选择文字…", "Select text…"),
+                "",
+                chat(ChatAction::Select(item_id.to_owned())),
+            ));
+            rows.push(command(
+                live_id!(share),
+                tr!("分享…", "Share…"),
+                "",
+                chat(ChatAction::Share(item_id.to_owned())),
+            ));
+        }
     }
     if let Some(turn_id) = actions.fork_turn {
-        rows.push(choice(
+        rows.push(command(
+            live_id!(fork),
             tr!("从这里分叉", "Fork from here"),
             tr!(
                 "新会话保留到这一轮结束为止的对话。",
@@ -384,7 +417,8 @@ fn item_rows(session: &Session, item_id: &str) -> (String, Vec<SheetRow>) {
         ));
     }
     if actions.edit {
-        rows.push(choice(
+        rows.push(command(
+            live_id!(edit),
             tr!("从这里编辑", "Edit from here"),
             tr!(
                 "这条消息放回输入框，它和之后的轮次移出会话。",
@@ -394,7 +428,8 @@ fn item_rows(session: &Session, item_id: &str) -> (String, Vec<SheetRow>) {
         ));
     }
     if actions.rewind {
-        rows.push(choice(
+        rows.push(command(
+            live_id!(undo),
             tr!("恢复文件至此", "Rewind files to here"),
             tr!(
                 "文件回到这条消息之前的样子，会话保留。",
@@ -403,11 +438,7 @@ fn item_rows(session: &Session, item_id: &str) -> (String, Vec<SheetRow>) {
             chat(ChatAction::Rewind(item_id.to_owned())),
         ));
     }
-    let message = matches!(
-        item.kind,
-        ItemKind::UserMessage { .. } | ItemKind::AgentMessage { .. }
-    );
-    if message && thread.is_active() {
+    if is_message(item) && thread.is_active() {
         rows.push(SheetRow::Note(
             tr!(
                 "分叉和编辑要等当前回合结束。",
@@ -427,7 +458,8 @@ fn menu_rows(session: &Session) -> (String, Vec<SheetRow>) {
     else {
         return (String::new(), Vec::new());
     };
-    let mut rows = vec![choice(
+    let mut rows = vec![command(
+        live_id!(search),
         tr!("在会话中查找", "Find in the conversation"),
         tr!(
             "也会查找还没加载的更早消息。",
@@ -435,8 +467,18 @@ fn menu_rows(session: &Session) -> (String, Vec<SheetRow>) {
         ),
         chat(ChatAction::OpenFind),
     )];
+    rows.push(command(
+        live_id!(prompts),
+        tr!("我的消息", "Your messages"),
+        tr!(
+            "列出你发过的消息，点一条就跳过去。",
+            "Lists what you sent; tap one to go there."
+        ),
+        chat(ChatAction::Prompts),
+    ));
     if session.can_ask_side() {
-        rows.push(choice(
+        rows.push(command(
+            live_id!(side),
             tr!("旁问", "Side question"),
             tr!(
                 "用这个会话的上下文提问，不写进会话，也不打断当前回合。",
@@ -446,7 +488,8 @@ fn menu_rows(session: &Session) -> (String, Vec<SheetRow>) {
         ));
     }
     // Like Kettu's "Context & session info", after find and side questions.
-    rows.push(choice(
+    rows.push(command(
+        live_id!(usage),
         tr!("用量", "Usage"),
         tr!(
             "Token、上下文占用、输出速度和额度。",
@@ -455,7 +498,8 @@ fn menu_rows(session: &Session) -> (String, Vec<SheetRow>) {
         AppAction::Work(WorkAction::OpenThreadUsage),
     ));
     if session.can_fork_whole() {
-        rows.push(choice(
+        rows.push(command(
+            live_id!(fork),
             tr!("分叉会话", "Fork the conversation"),
             tr!(
                 "在新会话里接着这里的全部内容继续。",
@@ -465,7 +509,8 @@ fn menu_rows(session: &Session) -> (String, Vec<SheetRow>) {
         ));
     }
     if let Some(parent) = &summary.parent {
-        rows.push(choice(
+        rows.push(command(
+            live_id!(send_back),
             tr!("上级会话", "Parent conversation"),
             tr!(
                 "启动了这个会话的会话。",
@@ -482,8 +527,9 @@ fn menu_rows(session: &Session) -> (String, Vec<SheetRow>) {
             action: chat(ChatAction::Children),
         });
     }
+    rows.push(SheetRow::Divider);
     // Pin, rename, archive and delete, as the conversation's long press in the lists offers them.
-    rows.extend(super::menu::thread_rows(session, summary));
+    rows.extend(super::menu::thread_rows(session, summary, false));
     let title = crate::text::one_line(summary.title.trim(), 30);
     (title, rows)
 }
@@ -537,10 +583,80 @@ fn children_rows(session: &Session) -> (String, Vec<SheetRow>) {
     (title, rows)
 }
 
+/// The user's own messages of what is loaded, the latest first.
+fn prompt_rows(session: &Session) -> (String, Vec<SheetRow>) {
+    let title = tr!("我的消息", "Your messages").to_owned();
+    let Some(thread) = session.thread.as_ref() else {
+        return (title, Vec::new());
+    };
+    let Some(timeline) = thread.timeline.as_ref() else {
+        let note = tr!("正在加载…", "Loading…").to_owned();
+        return (title, vec![SheetRow::Note(note)]);
+    };
+    let mut rows: Vec<SheetRow> = timeline
+        .items()
+        .iter()
+        .rev()
+        .filter(|item| matches!(item.kind, ItemKind::UserMessage { .. }))
+        .map(|item| {
+            let text = crate::render::copy_text(item).unwrap_or_default();
+            let text = crate::text::flat(&text);
+            let name = if text.is_empty() {
+                tr!("（图片）", "(picture)").to_owned()
+            } else {
+                crate::text::one_line(&text, 34)
+            };
+            let when = item.ts.map_or_else(String::new, super::ago);
+            let action = ChatAction::ToPrompt {
+                item_id: item.id.clone(),
+                ordinal: item.ordinal,
+            };
+            choice(&name, &when, chat(action))
+        })
+        .collect();
+    if rows.is_empty() {
+        let note = tr!("这里还没有你的消息。", "You sent nothing here yet.");
+        rows.push(SheetRow::Note(note.to_owned()));
+    }
+    if thread.loading_older {
+        let note = tr!("正在加载更早的消息…", "Loading earlier messages…");
+        rows.push(SheetRow::Note(note.to_owned()));
+    } else if timeline.has_more() {
+        rows.push(choice(
+            tr!("加载更早的消息", "Load earlier messages"),
+            "",
+            AppAction::LoadOlder,
+        ));
+    }
+    (title, rows)
+}
+
 /// The text of an item of the open conversation for copying, taken when the copy runs.
 pub fn copy_text(session: &Session, item_id: &str) -> Option<String> {
     let item = session.thread.as_ref()?.timeline.as_ref()?.item(item_id)?;
     crate::render::copy_text(item)
+}
+
+/// What the user or the agent wrote, not the output of a tool.
+fn is_message(item: &Item) -> bool {
+    matches!(
+        item.kind,
+        ItemKind::UserMessage { .. } | ItemKind::AgentMessage { .. }
+    )
+}
+
+/// The text of an item as it reads on screen, to choose a part of it. True for one in the font of
+/// code.
+fn readable(session: &Session, item_id: &str) -> Option<(String, bool)> {
+    let item = session.thread.as_ref()?.timeline.as_ref()?.item(item_id)?;
+    let text = crate::render::copy_text(item)?;
+    Some(match item.kind {
+        ItemKind::AgentMessage { .. } => {
+            let text = crate::render::agent_markdown(&text);
+            (crate::kit::message_markdown::plain(&text), false)
+        }
+        _ => (text, !is_message(item)),
+    })
 }
 
 /// Carries out a [`ChatAction`] on the open conversation, telling the user why it was refused.
@@ -557,12 +673,24 @@ pub fn dispatch(state: &mut AppState, action: ChatAction) -> Option<AppAction> {
         state.picker = None;
     }
     let result = match action {
-        ChatAction::Copy(item_id) => {
+        ChatAction::Select(ref item_id) => {
+            if let Some((text, code)) = state
+                .session()
+                .and_then(|session| readable(session, item_id))
+            {
+                return Some(AppAction::SelectText { text, code });
+            }
+            Some(Err(Refusal::Gone))
+        }
+        ChatAction::Copy(ref item_id) | ChatAction::Share(ref item_id) => {
             if let Some(text) = state
                 .session()
-                .and_then(|session| copy_text(session, &item_id))
+                .and_then(|session| copy_text(session, item_id))
             {
-                return Some(AppAction::CopyText(text));
+                return Some(match action {
+                    ChatAction::Copy(_) => AppAction::CopyText(text),
+                    _ => AppAction::ShareText(text),
+                });
             }
             Some(Err(Refusal::Gone))
         }
@@ -573,6 +701,17 @@ pub fn dispatch(state: &mut AppState, action: ChatAction) -> Option<AppAction> {
                 state.confirm = Some(Confirm::Chat(ChatConfirm::Edit(edit.clone())));
             }
             asked.map(|asked| asked.map(|_| ()))
+        }
+        ChatAction::Prompts => {
+            state.picker = Some(Picker::Chat(ChatSheet::Prompts));
+            None
+        }
+        ChatAction::ToPrompt { item_id, ordinal } => {
+            state.picker = None;
+            state.session_mut().map(|session| {
+                session.jump_to(&item_id, ordinal);
+                Ok(())
+            })
         }
         ChatAction::Children => {
             state.picker = Some(Picker::Chat(ChatSheet::Children));
@@ -612,7 +751,13 @@ fn run(session: &mut Session, action: ChatAction) -> Result<(), Refusal> {
         ChatAction::MoreChildren => session.more_children(),
         ChatAction::Mention(query) => session.mention_query(query.as_deref()),
         ChatAction::SeenFailure(failure_id) => session.acknowledge_failure_seen(&failure_id),
-        ChatAction::Copy(_) | ChatAction::AskEdit(_) | ChatAction::Children => {}
+        ChatAction::Copy(_)
+        | ChatAction::Share(_)
+        | ChatAction::Select(_)
+        | ChatAction::AskEdit(_)
+        | ChatAction::Children
+        | ChatAction::Prompts
+        | ChatAction::ToPrompt { .. } => {}
     }
     Ok(())
 }
@@ -713,6 +858,15 @@ pub fn failure_seen(state: &AppState, tail_in_view: bool) -> Option<String> {
         .session()
         .and_then(|session| session.unacknowledged_failure())
         .map(str::to_owned)
+}
+
+/// A panel with a scrim is open over the conversation.
+pub fn covers_chat(state: &AppState) -> bool {
+    state.screen == Screen::Chat
+        && state
+            .session()
+            .and_then(|session| session.thread.as_ref())
+            .is_some_and(|thread| thread.ops.rewind.is_some() || thread.ops.side.open)
 }
 
 /// Back closes the topmost panel of the chat screen first. `false` when none was open.
@@ -944,7 +1098,16 @@ pub fn side_rows(session: &Session) -> Vec<SideRow> {
         return Vec::new();
     };
     let mut rows = Vec::new();
-    for entry in &thread.ops.side.entries {
+    for (index, entry) in thread.ops.side.entries.iter().enumerate() {
+        if entry.starts && index > 0 {
+            rows.push(SideRow::Status(
+                tr!(
+                    "从这里重新开始，智能体不记得上面的问答。",
+                    "A new start: the agent does not remember what is above."
+                )
+                .to_owned(),
+            ));
+        }
         rows.extend(
             crate::text::plain_parts(&entry.question)
                 .into_iter()
@@ -966,7 +1129,33 @@ pub fn side_rows(session: &Session) -> Vec<SideRow> {
     rows
 }
 
-pub fn fill_side(cx: &mut Cx, panel: &ViewRef, session: &Session, rows: usize) {
+/// About how high the rows are in a panel of `columns`. The list needs a height of its own.
+fn side_height(rows: &[SideRow], columns: usize) -> f64 {
+    let lines = |text: &str| -> usize {
+        text.lines()
+            .map(|line| {
+                crate::text::columns_of(line)
+                    .div_ceil(columns.max(1))
+                    .max(1)
+            })
+            .sum()
+    };
+    rows.iter()
+        .map(|row| match row {
+            SideRow::Ask(text) => lines(text) as f64 * 21.0 + 14.0,
+            SideRow::Answer(text) => lines(text) as f64 * 25.0 + 6.0,
+            SideRow::Status(text) => lines(text) as f64 * 19.0 + 8.0,
+        })
+        .sum()
+}
+
+pub fn fill_side(
+    cx: &mut Cx,
+    panel: &ViewRef,
+    session: &Session,
+    rows: &[SideRow],
+    columns: usize,
+) {
     let Some(side) = session
         .thread
         .as_ref()
@@ -988,24 +1177,27 @@ pub fn fill_side(cx: &mut Cx, panel: &ViewRef, session: &Session, rows: usize) {
         cx,
         &panel.label(ids!(hint)),
         tr!(
-            "回答会用到这个会话的上下文，但不会写进会话，也不会打断正在进行的回合。",
-            "Answers use this conversation's context, stay out of it and leave a running turn alone."
+            "可以接着追问。回答会用到这个会话的上下文，但不会写进会话，也不会打断正在进行的回合。",
+            "Follow-ups are fine. Answers use this conversation's context, stay out of it and leave a running turn alone."
         ),
     );
     style::set_button(cx, &panel.button(ids!(clear)), tr!("清空", "Clear"));
-    panel.button(ids!(clear)).set_visible(cx, rows > 0);
+    panel.button(ids!(clear)).set_visible(cx, !rows.is_empty());
     style::set_button(cx, &panel.button(ids!(close)), tr!("关闭", "Close"));
-    style::set_button(cx, &panel.button(ids!(ask)), tr!("提问", "Ask"));
-    style::set_placeholder(
-        cx,
-        &input,
+    let ask = panel.button(ids!(ask));
+    style::set_button(cx, &ask, tr!("提问", "Ask"));
+    style::set_enabled(cx, &ask, !side.is_answering());
+    let hint = if side.entries.is_empty() {
         tr!(
             "提一个问题，不写进会话…",
             "Ask without adding to the conversation…"
-        ),
-    );
+        )
+    } else {
+        tr!("接着问…", "Ask a follow-up…")
+    };
+    style::set_placeholder(cx, &input, hint);
     // Grows with the answers, up to about half a phone screen.
-    let height = (rows as f64 * 56.0).clamp(0.0, 360.0);
+    let height = side_height(rows, columns).min(360.0);
     panel
         .portal_list(ids!(list))
         .apply_over(cx, live! { height: (height) });
@@ -1105,10 +1297,18 @@ fn rewind_text(phase: &RewindPhase) -> RewindText<'_> {
         ),
         RewindPhase::Skipped(count) => text(
             tr!("文件已恢复", "Files rewound"),
-            trf!(
-                "有 {count} 个文件的路径上有链接，恢复不安全，已保持原样。",
-                "{count} files stayed as they are: a link in their path made restoring them unsafe."
-            ),
+            if *count == 1 {
+                tr!(
+                    "有 1 个文件的路径上有链接，恢复不安全，已保持原样。",
+                    "1 file stayed as it is: a link in its path made restoring it unsafe."
+                )
+                .to_owned()
+            } else {
+                trf!(
+                    "有 {count} 个文件的路径上有链接，恢复不安全，已保持原样。",
+                    "{count} files stayed as they are: a link in their path made restoring them unsafe."
+                )
+            },
             None,
             None,
             close,
@@ -1214,6 +1414,7 @@ mod tests {
             pinned: false,
             internal: false,
             unseen_failure_id: None,
+            can_accept_direct_input: None,
         }
     }
 
@@ -1272,6 +1473,7 @@ mod tests {
                 home_dir: "C:/Users/me".into(),
                 data_dir: "C:/Users/me/.arco".into(),
                 remote_client: true,
+                content_connections: false,
             },
             device_id: None,
         });
@@ -1281,6 +1483,7 @@ mod tests {
             kind: AgentKind::Acp,
             installed: true,
             path: None,
+            folder: None,
             version: None,
             auth: AgentAuth {
                 state: AuthState::Ok,
@@ -1288,6 +1491,9 @@ mod tests {
                 account: None,
                 provider: None,
                 endpoint: None,
+                can_sign_out: false,
+                email: None,
+                services: Vec::new(),
             },
             capabilities: AgentCapabilities {
                 resume: true,
@@ -1314,6 +1520,7 @@ mod tests {
         let snapshot = ThreadOpenResult {
             thread,
             items,
+            pending_requests: Vec::new(),
             has_more: false,
             seq: 1,
             options: Vec::new(),
@@ -1348,6 +1555,16 @@ mod tests {
         state.session_mut().unwrap()
     }
 
+    /// What a tap on a row of a menu does.
+    fn tap(row: &SheetRow) -> &AppAction {
+        match row {
+            SheetRow::Choice { action, .. }
+            | SheetRow::Command { action, .. }
+            | SheetRow::Link { action, .. } => action,
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn a_line_menu_copies_by_item_id_and_takes_the_text_on_tap() {
         let long = "word ".repeat(20_000);
@@ -1366,8 +1583,15 @@ mod tests {
         );
         let (_, rows) = item_rows(state.session().unwrap(), "a1");
         // The row carries the item's ID, not its text.
-        assert!(rows.iter().any(|row| matches!(row,
-            SheetRow::Choice { action: AppAction::Chat(ChatAction::Copy(id)), .. } if id == "a1")));
+        let copies = |row| matches!(tap(row), AppAction::Chat(ChatAction::Copy(id)) if id == "a1");
+        assert!(
+            rows.iter()
+                .filter(|row| !matches!(
+                    row,
+                    SheetRow::Divider | SheetRow::Note(_) | SheetRow::Footer(_)
+                ))
+                .any(copies)
+        );
         // The text grows after the menu was built; the tap copies what is there then.
         session_in(&mut state).on_net(NetEvent::Event(Box::new(ServerEvent::Thread {
             thread_id: THREAD.into(),
@@ -1597,39 +1821,39 @@ mod tests {
             pinned: false,
             internal: false,
             unseen_failure_id: None,
+            can_accept_direct_input: None,
         };
         let mut session = Session::new("device");
         session.open_thread("fake:a");
         session.thread.as_mut().unwrap().summary = Some(summary);
         let (title, rows) = menu_rows(&session);
         assert_eq!(title, "Title");
-        // Find and the usage are always there; the agent is unknown, so no side question or fork.
+        // Find, the user's messages and the usage are always there; the agent is unknown, so no
+        // side question or fork.
+        let rows: Vec<&SheetRow> = rows
+            .iter()
+            .filter(|row| !matches!(row, SheetRow::Divider))
+            .collect();
         assert!(matches!(
-            &rows[0],
-            SheetRow::Choice {
-                action: AppAction::Chat(ChatAction::OpenFind),
-                ..
-            }
+            tap(rows[0]),
+            AppAction::Chat(ChatAction::OpenFind)
         ));
+        assert!(matches!(tap(rows[1]), AppAction::Chat(ChatAction::Prompts)));
         assert!(matches!(
-            &rows[1],
-            SheetRow::Choice {
-                action: AppAction::Work(WorkAction::OpenThreadUsage),
-                ..
-            }
+            tap(rows[2]),
+            AppAction::Work(WorkAction::OpenThreadUsage)
         ));
-        assert!(rows.iter().any(|row| matches!(row,
-            SheetRow::Choice { action: AppAction::OpenThread(id), .. } if id == "fake:parent")));
+        assert!(
+            rows.iter()
+                .any(|row| matches!(tap(row), AppAction::OpenThread(id) if id == "fake:parent"))
+        );
         assert!(rows.iter().any(|row| matches!(row,
             SheetRow::Link { value, action: AppAction::Chat(ChatAction::Children), .. } if value == "2")));
         // Then the list's management of the conversation; a sub-conversation is not pinned.
-        let work: Vec<&WorkAction> = rows[4..]
+        let work: Vec<&WorkAction> = rows[5..]
             .iter()
-            .map(|row| match row {
-                SheetRow::Choice {
-                    action: AppAction::Work(action),
-                    ..
-                } => action,
+            .map(|row| match tap(row) {
+                AppAction::Work(action) => action,
                 other => panic!("{other:?}"),
             })
             .collect();
@@ -1644,6 +1868,40 @@ mod tests {
             ),
             "{work:?}"
         );
+    }
+
+    #[test]
+    fn the_users_messages_are_listed_from_the_latest_and_lead_back_to_them() {
+        let mut state = chatting(summary(ThreadStatus::Idle), history());
+        state.picker = Some(Picker::Chat(ChatSheet::Menu));
+        assert!(dispatch(&mut state, ChatAction::Prompts).is_none());
+        assert_eq!(state.picker, Some(Picker::Chat(ChatSheet::Prompts)));
+        let (_, rows) = prompt_rows(state.session().unwrap());
+        let titles: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| match row {
+                SheetRow::Choice { title, .. } => Some(title.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titles, ["Second", "First"]);
+        let AppAction::Chat(first) = tap(&rows[1]).clone() else {
+            panic!("{:?}", rows[1]);
+        };
+        dispatch(&mut state, first);
+        assert_eq!(state.picker, None);
+        assert_eq!(session_in(&mut state).take_jump().as_deref(), Some("u1"));
+    }
+
+    #[test]
+    fn the_side_panel_grows_with_what_wraps() {
+        let answer = |text: &str| vec![SideRow::Answer(text.to_owned())];
+        let one = side_height(&answer("short"), 40);
+        // Forty Chinese characters take two lines of forty columns, a blank line one more.
+        let wide = "\u{5b57}".repeat(40);
+        assert_eq!(side_height(&answer(&wide), 40) - one, 25.0);
+        assert_eq!(side_height(&answer("a\n\nb"), 40) - one, 50.0);
+        assert_eq!(side_height(&[], 40), 0.0);
     }
 
     #[test]

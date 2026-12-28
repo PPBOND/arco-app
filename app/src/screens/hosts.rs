@@ -5,6 +5,7 @@ use makepad_widgets::*;
 use std::collections::HashMap;
 
 use crate::{
+    kit::agent_mark::AgentMarkWidgetRefExt,
     state::{AppAction, AppState},
     style::{self, set_label},
 };
@@ -14,64 +15,88 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
+    use crate::kit::agent_mark::*;
+    use crate::screens::threads::*;
 
+    // The page is a night sky in both appearances, so its colors are its own.
     NightIcon = <GlassButton> {
-        draw_icon: { color: #FFFFFF, color_hover: #FFFFFF, color_focus: #FFFFFF, color_down: #B4D8FF }
+        draw_icon: { color: #FFFFFF, color_hover: #FFFFFF, color_focus: #FFFFFF, color_down: #FFFFFF }
         draw_bg: {
+            glass: #x2A3C66A8
+            glass_on: #FFFFFF26
+            rim: #FFFFFF38
+            shadow: #x00000040
+        }
+    }
+
+    // A button inside a card of the page: no disc until it is pressed.
+    NightMore = <NightIcon> {
+        icon_walk: { width: 24, height: 24 }
+        draw_icon: { color: #xD5E2FF }
+        draw_bg: { glass: #00000000, rim: #00000000, shadow: #00000000 }
+    }
+
+    // Glass over the sky, with a bright rim. Rows of one card join as in `GroupRow`.
+    NightRow = <TapGroupRow> {
+        draw_bg: {
+            corner: 22.0
+            color: #x1A2A50B0
+            pressed: #x34497CC8
+            line: #FFFFFF26
+            uniform rim: #FFFFFF30
             fn pixel(self) -> vec4 {
-                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.5, 19.);
-                sdf.fill_keep(mix(#182742A8, #395690CE, self.down));
-                sdf.stroke(#C5DAFF45, 0.75);
-                return sdf.result;
+                let size = self.rect_size;
+                let p = self.pos * size;
+                let px = self.px_size(p);
+                let above = self.corner * 3.0 * (1.0 - self.first);
+                let below = self.corner * 3.0 * (1.0 - self.last);
+                let edge = self.shape(p + vec2(0.0, above), size + vec2(0.0, above + below), self.corner);
+                let inside = clamp(0.5 - edge / px, 0.0, 1.0);
+                let fill = mix(self.color, self.pressed, self.down);
+                let part = step(size.y - px, p.y) * step(self.inset, p.x) * (1.0 - self.last) * self.line.w;
+                let bright = max(clamp(1.0 - abs(edge + 0.6) / 0.7, 0.0, 1.0) * self.rim.w, part);
+                let a = fill.w * (1.0 - bright) + bright;
+                return vec4((fill.xyz * fill.w * (1.0 - bright) + vec3(bright, bright, bright)) * inside, a * inside);
             }
         }
     }
 
-    HostRow = <RoundedView> {
-        width: Fill, height: 76
-        margin: {left: 18, right: 18, bottom: 10}
-        padding: {left: 14, right: 6}
-        cursor: Hand
-        spacing: 10, align: {y: 0.5}
-        draw_bg: {color: #142342D9, border_size: 1., border_color: #8ABDFF57, border_radius: 10.}
-        <RoundedView> {
-            width: 40, height: 40
-            align: {x:0.5, y:0.5}
-            draw_bg: {color: #6399FF30, border_radius: 7.}
-            <Icon> {
-                icon_walk: {width: 24, height: Fit}
-                draw_icon: {svg_file: dep("crate://self/resources/icons/computer.svg"), color: #ACD8FF}
+    HostRow = <NightRow> {
+        margin: {bottom: 10}
+        padding: {left: 14, right: 8, top: 14, bottom: 14}
+        spacing: 13
+        tile = <SymbolTile> {
+            width: 46, height: 46
+            draw_bg: { color: #x3D7BFF, corner: 12.5 }
+            icon = {
+                icon_walk: { width: 29, height: 29 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/computer.svg") }
             }
         }
         <View> {
             width: Fill, height: Fit
             flow: Down, spacing: 2
-            label = <Label> {
-                width: Fill, padding: 0, flow: Right
-                draw_text: {color: #FFFFFF, text_style: <ConversationStrong> {font_size: 12.5}}
-            }
+            label = <LineText> { draw_text: { color: #FFFFFF, text_style: <ArcoStrong> { font_size: (ARCO_SIZE_HEAD) } } }
             <View> {
-                width: Fill, height: Fit, spacing: 6
+                width: Fill, height: Fit
+                spacing: 6
                 align: {y: 0.5}
-                dot = <Dot> {width: 6, height: 6}
-                status = <Label> {width: Fill, padding: 0, flow: Right, draw_text: {color: #DEE9FA, text_style: <ConversationBody> {font_size: 9.25}}}
+                dot = <Dot> { width: 7, height: 7 }
+                status = <LineText> { draw_text: { color: #xE3ECFF, text_style: { font_size: (ARCO_SIZE_FACTS) } } }
             }
-            route = <Label> {
-                width: Fill, padding: 0, flow: Right
-                draw_text: {color: #B9CAE5, text_style: <ConversationBody> {font_size: 9.25}}
-            }
+            route = <LineText> { draw_text: { color: #xAEBEDF, text_style: { font_size: (ARCO_SIZE_META) } } }
         }
-        remove = <GlassButton> {
+        remove = <NightMore> {
             enable_long_press: true
-            draw_icon: {svg_file: dep("crate://self/resources/icons/more.svg"), color: #BFD3F3, color_hover: #FFFFFF, color_down: #FFFFFF}
-            icon_walk: { width: 16, height: Fit }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/more.svg") }
         }
     }
+
     pub HostsScreen = {{HostsScreen}} {
         width: Fill, height: Fill
         flow: Overlay
-        show_bg: true, draw_bg: {color: #050A18}
+        show_bg: true
+        draw_bg: { color: #x050A18 }
         <Image> { width: Fill, height: Fill, fit: Stretch, source: dep("crate://self/resources/orbit.png") }
         <View> {
             width: Fill, height: Fill
@@ -79,21 +104,21 @@ live_design! {
             sky = <View> {
                 width: Fill, height: 228
                 flow: Down
-                padding: {left: 21, right: 16, top: 12}
+                padding: {left: 20, right: 12, top: 4}
                 <View> {
                     width: Fill, height: 48
-                    spacing: 9, align: {y: 0.5}
+                    spacing: 9
+                    align: {y: 0.5}
                     <Image> { width: 32, height: 32, source: dep("crate://self/resources/arco.png") }
-                    <Label> {text:"Arco", padding: 0, draw_text: { color: #FFFFFF, text_style: <THEME_FONT_BOLD> {font_size: 15.5} } }
-                    <View> { width: Fill, height: 1 }
+                    <Label> { width: Fill, padding: 0, text: "Arco", draw_text: { color: #FFFFFF, text_style: <ArcoStrong> { font_size: (ARCO_SIZE_TITLE) } } }
                     scan = <NightIcon> { draw_icon: { svg_file: dep("crate://self/resources/icons/scan.svg") } }
                 }
                 title = <Label> {
-                    margin: {top: 16, bottom: 6}
+                    margin: {top: 18, bottom: 5}
                     padding: 0
-                    draw_text: {color: #FFFFFF, text_style: <THEME_FONT_BOLD> {font_size: 24.0}}
+                    draw_text: { color: #FFFFFF, text_style: <ArcoStrong> { font_size: 25.5 } }
                 }
-                subtitle = <Label> {padding: 0, flow: Right, draw_text: {color: #C5DCFF, text_style: <THEME_FONT_REGULAR> {font_size: 10.0}}}
+                subtitle = <Label> { padding: 0, flow: Right, draw_text: { color: #xC9D8FF, text_style: <ArcoRegular> { font_size: (ARCO_SIZE_PILL) } } }
             }
             list = <PortalList> {
                 width: Fill, height: Fill
@@ -101,54 +126,40 @@ live_design! {
                 scroll_bar: { bar_size: 0.0 }
                 Row = <HostRow> {}
                 Heading = <View> {
-                    width: Fill, height: 48
-                    padding: {left: 22, right: 22}
-                    cursor: Hand, align: {y: 0.5}
-                    heading = <Label> {padding: 0, draw_text: {color: #FFFFFF, text_style: <THEME_FONT_BOLD> {font_size: 12.0}}}
-                    <View> {width: Fill, height: 1}
-                    all = <Label> {padding: 0, draw_text: {color: #9DCBFF, text_style: <THEME_FONT_REGULAR> {font_size: 10.0}}}
-                    <Icon> { icon_walk: {width: Fit, height: 10, margin:{left:6}} draw_icon: {svg_file: dep("crate://self/resources/icons/next.svg"),color: #9DCBFF} }
+                    width: Fill, height: Fit
+                    padding: {left: 22, right: 18, top: 16, bottom: 10}
+                    cursor: Hand
+                    align: {y: 0.5}
+                    heading = <LineText> { draw_text: { color: #FFFFFF, text_style: <ArcoStrong> { font_size: (ARCO_SIZE_HEAD) } } }
+                    all = <Label> { padding: 0, draw_text: { color: #x9DC4FF, text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SUB) } } }
+                    <ChevronMark> { draw_icon: { color: #x9DC4FF } }
                 }
-                Chat = <View> {
-                    width: Fill, height: 61, spacing: 12
-                    padding: {left: 22,right: 22}
-                    align: {y: 0.5}, cursor: Hand
-                    <RoundedView> {
-                        width: 34, height: 34, align: {x:0.5,y:0.5}
-                        draw_bg: {color: #B0C9FF18, border_radius: 6.}
-                        <Icon> {icon_walk: {width:17,height:Fit} draw_icon: {svg_file: dep("crate://self/resources/icons/nav-chats.svg"),color: #B3CFFD}}
-                    }
+                Chat = <NightRow> {
+                    padding: {left: 14, right: 16, top: 11, bottom: 11}
+                    draw_bg: { inset: 52.0 }
+                    mark = <AgentLogo> { width: 26, height: 26, night: true }
                     <View> {
-                        width: Fill, height: Fit, flow: Down, spacing: 4
-                        name = <Label> {padding: 0, flow: Right, draw_text: {color: #F2F6FF, text_style: <THEME_FONT_BOLD> {font_size: 11.3}}}
-                        project = <Label> {padding: 0, flow: Right, draw_text: {color: #98AECC, text_style: <THEME_FONT_REGULAR> {font_size: 9.4}}}
+                        width: Fill, height: Fit
+                        flow: Down, spacing: 1
+                        name = <LineText> { draw_text: { color: #FFFFFF, text_style: { font_size: (ARCO_SIZE_PILL) } } }
+                        project = <LineText> { draw_text: { color: #xAEBEDF, text_style: { font_size: (ARCO_SIZE_META) } } }
                     }
-                    time = <Label> {padding: 0, flow: Right, draw_text: {color: #ABBFE0, text_style: <THEME_FONT_REGULAR> {font_size: 9.2}}}
+                    time = <Label> { padding: 0, flow: Right, draw_text: { color: #xAEBEDF, text_style: <ArcoRegular> { font_size: (ARCO_SIZE_META) } } }
                 }
-                Empty = <RoundedView> {
-                    width: Fill, height: Fit, flow: Down, spacing: 12
-                    margin: {left:18,right:18}
-                    padding: 18
-                    draw_bg: {color: #0F1D39DD,border_radius: 10.,border_size: 1.,border_color: #A9C6FF3B}
-                    guide = <StrongText> { width: Fill, draw_text: {color: #FFFFFF} }
-                    steps = <ArcoText> { width: Fill, draw_text: {color: #C1D0ED, text_style:{font_size: 10.5,line_spacing:1.5}} }
+                Empty = <NightRow> {
+                    flow: Down, spacing: 8
+                    padding: {left: 18, right: 18, top: 18, bottom: 20}
+                    guide = <ArcoText> { width: Fill, draw_text: { color: #FFFFFF, text_style: <ArcoStrong> { font_size: (ARCO_SIZE_HEAD) } } }
+                    steps = <ArcoText> { width: Fill, draw_text: { color: #xD0DCF7, text_style: { font_size: (ARCO_SIZE_PILL), line_spacing: 1.45 } } }
                 }
             }
             <View> {
                 width: Fill, height: Fit
-                padding: {left: 20, right: 20, top: 12, bottom: 20}
+                padding: {left: 16, right: 16, top: 12, bottom: 16}
                 add = <ArcoButton> {
-                    width: Fill, height: 50
+                    width: Fill, height: 52
                     draw_icon: { svg_file: dep("crate://self/resources/icons/add.svg") }
-                    draw_bg: {
-                        fn pixel(self) -> vec4 {
-                            let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                            sdf.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,8.5);
-                            sdf.fill_keep(mix(mix(#x284EAE,#5440A3,self.pos.x),#243C88,self.down));
-                            sdf.stroke(#CFE4FF61,0.9);
-                            return sdf.result;
-                        }
-                    }
+                    draw_bg: { base: #x2F7BFF, pressed: #x1F62DB }
                 }
             }
         }
@@ -232,6 +243,8 @@ impl Widget for HostsScreen {
             } else {
                 if state.is_ready() {
                     trf!("{n} 台电脑   ·   已连接", "{n} paired   ·   Connected")
+                } else if n == 1 {
+                    tr!("已配对 1 台电脑", "1 computer paired").to_owned()
                 } else {
                     trf!("已配对 {n} 台电脑", "{n} computers paired")
                 }
@@ -250,7 +263,6 @@ impl Widget for HostsScreen {
             let Some(state) = scope.data.get::<AppState>() else {
                 continue;
             };
-            let width = cx.turtle().inner_rect().size.x;
             let list = widget.as_portal_list();
             let Some(mut list) = list.borrow_mut() else {
                 continue;
@@ -289,19 +301,10 @@ impl Widget for HostsScreen {
                 } else if let Some(host) = state.hosts.get(index) {
                     self.shown.insert(index, Target::Host(host.id.clone()));
                     let row = list.item(cx, index, live_id!(Row));
-                    let cols = crate::text::columns(width - 161., 9.25);
-                    set_label(
-                        cx,
-                        &row.label(ids!(label)),
-                        &crate::text::one_line(
-                            &host.label,
-                            crate::text::columns(width - 152., 12.5),
-                        ),
-                    );
+                    set_label(cx, &row.label(ids!(label)), &host.label);
                     let (status, color) = host_state(state, host);
-                    set_label(cx, &row.label(ids!(status)), &crate::text::one_line(&status, cols));
-                    let route = crate::text::one_line(&route_text(host), cols);
-                    set_label(cx, &row.label(ids!(route)), &route);
+                    set_label(cx, &row.label(ids!(status)), &status);
+                    set_label(cx, &row.label(ids!(route)), &route_text(host));
                     row.view(ids!(dot))
                         .apply_over(cx, live! {draw_bg:{color:(color)}});
                     row
@@ -329,17 +332,11 @@ impl Widget for HostsScreen {
                         .as_deref()
                         .map(crate::app::project_name)
                         .unwrap_or(t.agent_id.as_str());
-                    set_label(
-                        cx,
-                        &row.label(ids!(name)),
-                        &crate::text::one_line(title, crate::text::columns(width - 144., 11.3)),
-                    );
-                    set_label(
-                        cx,
-                        &row.label(ids!(project)),
-                        &crate::text::one_line(project, crate::text::columns(width - 144., 9.4)),
-                    );
+                    row.agent_mark(ids!(mark)).set(cx, &t.agent_id);
+                    set_label(cx, &row.label(ids!(name)), &crate::text::flat(title));
+                    set_label(cx, &row.label(ids!(project)), project);
                     set_label(cx, &row.label(ids!(time)), &super::short_ago(t.updated_at));
+                    style::place_in_group(cx, &row, index == n + 1, index + 1 == n + extra);
                     row
                 } else {
                     continue;
@@ -376,20 +373,29 @@ fn host_state(state: &AppState, host: &HostRecord) -> (String, Vec4) {
         .filter(|active| active.record.id == host.id);
     if let Some(active) = active {
         return match active.session.link() {
-            Link::Ready => (tr!("已连接", "Connected").to_owned(), rgb(0x22A06B)),
-            Link::Connecting { .. } => (tr!("连接中", "Connecting").to_owned(), rgb(0x0060E2)),
-            Link::Offline { .. } => (tr!("离线", "Offline").to_owned(), rgb(0x9A9A9A)),
-            Link::Rejected => (tr!("被拒绝", "Refused").to_owned(), rgb(0xDC3F3A)),
+            Link::Ready => (
+                tr!("已连接", "Connected").to_owned(),
+                rgb(crate::style::GREEN),
+            ),
+            Link::Connecting { .. } => (
+                tr!("连接中", "Connecting").to_owned(),
+                rgb(crate::style::BLUE),
+            ),
+            Link::Offline { .. } => (tr!("离线", "Offline").to_owned(), rgb(crate::style::GRAY)),
+            Link::Rejected => (tr!("被拒绝", "Refused").to_owned(), rgb(crate::style::RED)),
         };
     }
     if host.is_pending() {
-        return (tr!("待确认", "Waiting").to_owned(), rgb(0xF2581B));
+        return (
+            tr!("待确认", "Waiting").to_owned(),
+            rgb(crate::style::ORANGE),
+        );
     }
     let text = match host.last_connected_at {
         Some(at) => super::ago(at),
         None => tr!("未连接过", "Never connected").to_owned(),
     };
-    (text, rgb(0x9A9A9A))
+    (text, rgb(crate::style::GRAY))
 }
 
 pub fn rgb(hex: u32) -> Vec4 {

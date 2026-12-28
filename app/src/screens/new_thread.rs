@@ -10,7 +10,11 @@ use arco_mobile_core::{
 use makepad_widgets::*;
 
 use crate::{
-    kit::prompt_input::{ComposerTrayWidgetExt, PromptInputWidgetExt, Task},
+    kit::{
+        agent_mark::AgentMarkWidgetRefExt,
+        composer_tray::ComposerTrayWidgetExt,
+        prompt_input::{PromptInputWidgetExt, Task},
+    },
     screens::{
         chat::{fill_capsules, tray_footer},
         sheet::{self, SheetHit, SheetRow},
@@ -26,249 +30,152 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
-    use crate::kit::prompt_input::*;
+    use crate::kit::agent_mark::*;
+    use crate::kit::touch_scroll::*;
+    use crate::kit::composer_tray::*;
     use crate::screens::sheet::Sheet;
-    use crate::screens::threads::AgentMark;
+    use crate::screens::threads::*;
 
     // A conversation to pick up again, in the row of the newest ones.
-    RecentCard = <RoundedView> {
-        width: 236, height: Fit
-        flow: Down, spacing: 7
-        padding: {left: 14, right: 14, top: 12, bottom: 12}
+    RecentCard = <SmoothView> {
+        width: 226, height: Fit
+        flow: Down, spacing: 9
+        padding: {left: 14, right: 14, top: 13, bottom: 13}
         cursor: Hand
-        draw_bg: {
-            color: (ARCO_SURFACE)
-            border_radius: 7.0
-            border_size: 1.0
-            border_color: (ARCO_BORDER)
-        }
+        draw_bg: { corner: 18.0 }
+        title = <LineText> { draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_PILL) } } }
         <View> {
             width: Fill, height: Fit
-            spacing: 8
+            spacing: 7
             align: {y: 0.5}
-            mark = <AgentMark> {}
-            title = <Label> {
-                width: Fill
+            mark = <AgentLogo> { width: 18, height: 18 }
+            project = <LineText> { draw_text: { color: (ARCO_MUTED), text_style: { font_size: (ARCO_SIZE_FACTS) } } }
+            state = <Label> {
                 padding: 0
-                flow: Right
-                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 10.5 } }
+                draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
             }
-        }
-        meta = <Label> {
-            width: Fill
-            padding: 0
-            flow: Right
-            draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.0 } }
         }
     }
 
-    // An agent to start with: outlined, and outlined in blue with a check once chosen. As tall
-    // as Kettu's cards with or without a plan under the name.
-    AgentTile = <View> {
-        width: 160, height: 56
-        spacing: 10
-        padding: {left: 12, right: 10, top: 10, bottom: 10}
-        align: {y: 0.5}
-        cursor: Hand
-        show_bg: true
-        draw_bg: {
-            instance chosen: 0.0
-            uniform theme_primary: (ARCO_PRIMARY)
-            uniform theme_border: (ARCO_BORDER)
-            uniform theme_primary_soft: (ARCO_PRIMARY_SOFT)
-            uniform theme_surface: (ARCO_SURFACE)
-            fn pixel(self) -> vec4 {
-                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 7.0);
-                sdf.fill_keep(mix(self.theme_surface, self.theme_primary_soft, self.chosen));
-                sdf.stroke(mix(self.theme_border, self.theme_primary, self.chosen), mix(1.0, 1.6, self.chosen));
-                return sdf.result;
-            }
-        }
-        mark = <AgentMark> {
-            width: 22, height: 22
-            letter = { draw_text: { text_style: { font_size: 9.0 } } }
-        }
-        <View> {
-            width: Fill, height: Fit
-            flow: Down, spacing: 3
-            name = <Label> {
-                width: Fill
-                padding: 0
-                flow: Right
-                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 10.5 } }
-            }
-            // A hidden label keeps its room: the name centers by the mark without a plan.
-            plan_box = <View> {
-                width: Fill, height: Fit
-                plan = <Label> {
-                    width: Fill
-                    padding: 0
-                    flow: Right
-                    draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.0 } }
-                }
-            }
+    // An agent to start with, checked once chosen.
+    AgentRow = <TapGroupRow> {
+        padding: {left: 14, right: 14, top: 9, bottom: 9}
+        draw_bg: { inset: 56.0 }
+        mark = <AgentLogo> { width: 30, height: 30, share: 0.87 }
+        name = <LineText> {}
+        plan = <Label> {
+            padding: 0
+            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_PILL) } }
         }
         check_box = <View> {
-            visible: false
-            width: Fit, height: Fit
-            <Icon> {
-                icon_walk: { width: 14, height: 14 }
-                draw_icon: { svg_file: dep("crate://self/resources/icons/check.svg"), color: (ARCO_PRIMARY) }
+            width: 24, height: 24
+            check = <View> {
+                width: Fit, height: Fit
+                <CheckMark> {}
             }
         }
     }
 
-    // One row of the project card: an icon, a title over a line of facts, and a chevron.
-    ProjectRow = <View> {
-        width: Fill, height: Fit
-        spacing: 12
-        padding: {left: 14, right: 12, top: 11, bottom: 11}
-        align: {y: 0.5}
-        cursor: Hand
-        icon_box = <View> {
-            width: 24, height: Fit
-            align: {x: 0.5}
-            icon = <Icon> {
-                icon_walk: { width: 19, height: 19 }
-                draw_icon: { color: (ARCO_ICON) }
-            }
-        }
+    // Where the conversation works: a tile, what it is, a line about it, and a chevron.
+    PlaceRow = <TapGroupRow> {
+        padding: {left: 14, right: 12, top: 9, bottom: 9}
+        draw_bg: { inset: 56.0 }
+        tile = <SymbolTile> {}
         <View> {
             width: Fill, height: Fit
-            flow: Down, spacing: 2
-            title = <Label> {
-                width: Fill
-                padding: 0
-                flow: Right
-                draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 11.0 } }
-            }
-            facts = <Label> {
-                width: Fill
-                padding: 0
-                flow: Right
-                draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.0 } }
-            }
+            flow: Down, spacing: 1
+            title = <LineText> {}
+            facts = <LineText> { draw_text: { color: (ARCO_MUTED), text_style: { font_size: (ARCO_SIZE_FACTS) } } }
         }
-        <Icon> {
-            icon_walk: { width: 9, height: 9 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/next.svg"), color: (ARCO_FAINT) }
-        }
+        <ChevronMark> {}
     }
 
     pub NewThreadScreen = {{NewThreadScreen}} {
         width: Fill, height: Fill
         flow: Overlay
+        show_bg: true
+        draw_bg: { color: (ARCO_DESK) }
         main = <View> {
             width: Fill, height: Fill
             flow: Down
-            <ScrollYView> {
+            <TouchPage> {
                 width: Fill, height: Fill
-                flow: Down
-                padding: {top: 4, bottom: 16}
-                // Kettu's greeting: the app's mark and a line of the day.
-                hero = <View> {
-                    width: Fill, height: Fit
-                    spacing: 12
-                    padding: {left: 20, right: 20, top: 10, bottom: 6}
-                    align: {y: 0.5}
-                    <RoundImage> {
-                        width: 40, height: 40
-                        source: dep("crate://self/resources/arco.png")
-                        draw_bg: { radius: 9.0 }
-                    }
-                    // Wraps: a longer line in English takes two lines on a narrow phone.
-                    tagline = <Label> {
-                        width: Fill
-                        padding: 0
-                        draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 16.0, line_spacing: 1.25 } }
-                    }
-                }
-                // The newest conversations, to go on with instead of starting anew.
-                recent_box = <View> {
-                    width: Fill, height: Fit
-                    flow: Down
-                    recent_title = <SectionTitle> {}
-                    <ScrollXView> {
+                content = {
+                    padding: {top: 6, bottom: 16}
+                    // A line of the day. A longer one takes two rows on a narrow phone.
+                    <View> {
                         width: Fill, height: Fit
-                        spacing: 10
-                        padding: {left: 18, right: 18, bottom: 2}
-                        r0 = <RecentCard> {}
-                        r1 = <RecentCard> {}
-                        r2 = <RecentCard> {}
-                        r3 = <RecentCard> {}
-                        r4 = <RecentCard> {}
-                        r5 = <RecentCard> {}
-                    }
-                }
-                project_title = <SectionTitle> {}
-                <View> {
-                    width: Fill, height: Fit
-                    padding: {left: 18, right: 18}
-                    <GroupCard> {
-                        // The folder the conversation starts in; a tap chooses another.
-                        folder = <ProjectRow> {
-                            icon_box = { icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg") } } }
+                        padding: {left: 20, right: 20, top: 4, bottom: 2}
+                        tagline = <Label> {
+                            width: Fill
+                            padding: 0
+                            draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 18.0, line_spacing: 1.24 } }
                         }
-                        // Its checkout: the branch and how many files changed. A tap opens the
-                        // folder picker, which also lists the repository's worktrees.
-                        branch_box = <View> {
-                            visible: false
-                            width: Fill, height: Fit
-                            flow: Down
-                            <RowDivider> {}
-                            branch = <ProjectRow> {
-                                icon_box = { icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/branch.svg") } } }
+                    }
+                    // The folder the conversation starts in, and its checkout. A tap opens the folder
+                    // picker, which also lists the repository's worktrees.
+                    project_title = <GroupHeading> {}
+                    folder = <PlaceRow> {
+                        tile = { draw_bg: { color: (ARCO_FOLDER) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/folder_fill.svg") } } }
+                    }
+                    branch = <PlaceRow> {
+                        visible: false
+                        draw_bg: { first: 0.0 }
+                        tile = { draw_bg: { color: (ARCO_ORANGE) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/branch.svg") } } }
+                    }
+                    agents_title = <GroupHeading> {
+                        text = { width: Fill }
+                        all_agents = <View> {
+                            width: Fit, height: Fit
+                            cursor: Hand
+                            all_label = <Label> {
+                                padding: 0
+                                draw_text: { color: (ARCO_PRIMARY), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SECTION) } }
                             }
                         }
                     }
-                }
-                agents_head = <View> {
-                    width: Fill, height: Fit
-                    align: {y: 0.5}
-                    agents_title = <SectionTitle> { width: Fill }
-                    all_agents = <View> {
-                        width: Fit, height: Fit
-                        padding: {left: 10, right: 22, top: 14, bottom: 6}
-                        cursor: Hand
-                        all_label = <Label> {
-                            padding: 0
-                            draw_text: { color: (ARCO_PRIMARY), text_style: <ConversationBody> { font_size: 9.5 } }
+                    g0 = <AgentRow> {}
+                    g1 = <AgentRow> {}
+                    g2 = <AgentRow> {}
+                    g3 = <AgentRow> {}
+                    notes = <View> {
+                        width: Fill, height: Fit
+                        flow: Down, spacing: 8
+                        padding: {left: 32, right: 32, top: 8}
+                        agent_note_box = <View> {
+                            width: Fill, height: Fit
+                            agent_note = <MutedText> { width: Fill }
+                        }
+                        options_note_box = <View> {
+                            width: Fill, height: Fit
+                            options_note = <MutedText> { width: Fill }
+                        }
+                        prepare = <MiniButton> { visible: false }
+                        delivery_box = <View> {
+                            width: Fill, height: Fit
+                            delivery = <MutedText> { width: Fill }
+                        }
+                        send_new = <MiniButton> { visible: false }
+                    }
+                    // The newest conversations, to go on with instead of starting anew.
+                    recent_box = <View> {
+                        width: Fill, height: Fit
+                        flow: Down
+                        recent_title = <GroupHeading> {}
+                        <TouchStrip> {
+                            width: Fill, height: Fit
+                            content = {
+                                spacing: 10
+                                padding: {left: 16, right: 16}
+                                r0 = <RecentCard> {}
+                                r1 = <RecentCard> {}
+                                r2 = <RecentCard> {}
+                                r3 = <RecentCard> {}
+                                r4 = <RecentCard> {}
+                                r5 = <RecentCard> {}
+                            }
                         }
                     }
-                }
-                agents = <View> {
-                    width: Fill, height: Fit
-                    flow: Down, spacing: 10
-                    padding: {left: 18, right: 18}
-                    row0 = <View> {
-                        width: Fill, height: Fit
-                        spacing: 10
-                        g0 = <AgentTile> {}
-                        g1 = <AgentTile> {}
-                    }
-                    row1 = <View> {
-                        width: Fill, height: Fit
-                        spacing: 10
-                        g2 = <AgentTile> {}
-                        g3 = <AgentTile> {}
-                    }
-                }
-                notes = <View> {
-                    width: Fill, height: Fit
-                    flow: Down, spacing: 8
-                    padding: {left: 20, right: 20, top: 8}
-                    agent_note_box = <View> {
-                        width: Fill, height: Fit
-                        agent_note = <MutedText> { width: Fill }
-                    }
-                    options_note_box = <View> {
-                        width: Fill, height: Fit
-                        options_note = <MutedText> { width: Fill }
-                    }
-                    prepare = <QuietButton> {}
-                    delivery = <MutedText> { width: Fill }
-                    send_new = <QuietButton> { visible: false }
                 }
             }
             composer = <ComposerTray> {}
@@ -279,7 +186,7 @@ live_design! {
     }
 }
 
-/// Agents shown as tiles; past them "All" opens the full list.
+/// Agents with a row on the page; past them "All" opens the full list.
 const TILE_SLOTS: usize = 4;
 const TILE_IDS: [&[LiveId]; TILE_SLOTS] = [ids!(g0), ids!(g1), ids!(g2), ids!(g3)];
 /// Conversations in the row to go on with.
@@ -295,18 +202,12 @@ pub struct NewThreadScreen {
     /// neither changed.
     #[rust]
     filled: Option<(u64, u64)>,
-    /// The agents of the tiles, in order, as last filled.
+    /// The agents of the rows, in order, as last filled.
     #[rust]
     tiles: Vec<String>,
     /// The conversations of the cards, in order, as last filled.
     #[rust]
     recent: Vec<String>,
-    /// The widths the first agent tile and the others were last given.
-    #[rust]
-    tile_widths: (f64, f64),
-    /// The screen's width the one-line texts were last shortened to.
-    #[rust]
-    width: f64,
     /// What the composer last showed of the form's draft; `None` until it shows the draft
     /// again after an edit it reported could not be made.
     #[rust]
@@ -324,51 +225,7 @@ pub struct NewThreadScreen {
     sheet_height: f64,
 }
 
-/// Room for the texts of a recent card, 236 wide and padded 14 on each side: the meta line has
-/// all of it, the title shares it with the agent's mark (18) and a gap (8).
-const RECENT_META_WIDTH: f64 = 236.0 - 28.0;
-const RECENT_TITLE_WIDTH: f64 = RECENT_META_WIDTH - 18.0 - 8.0;
-
-/// The widths of the first agent tile and of the others on a screen `width` wide with `count`
-/// tiles: two share a row, 18 from each side and 10 apart, and as in Kettu an agent alone
-/// spans the row.
-fn tile_widths(width: f64, count: usize) -> (f64, f64) {
-    let half = ((width - 36.0 - 10.0) / 2.0).floor();
-    let first = if count == 1 { width - 36.0 } else { half };
-    (first, half)
-}
-
-/// Room for the title and the facts of a project row on a screen `width` wide: the card's
-/// margins (36), the row's padding (26), the icon (24), two gaps (24) and the chevron (9).
-fn project_text_width(width: f64) -> f64 {
-    width - 119.0
-}
-
-/// Room for an agent tile's name and plan: its padding (22), the mark (22) and a gap (10), and
-/// with the check of the chosen one another gap and the check (24).
-fn tile_text_width(tile: f64, chosen: bool) -> f64 {
-    tile - 54.0 - if chosen { 24.0 } else { 0.0 }
-}
-
-/// `head · tail` as one line of at most `columns` (counted as [`crate::text::one_line`] does),
-/// shortening `head` so that `tail` stays whole.
-fn with_tail(head: &str, tail: &str, columns: usize) -> String {
-    if head.is_empty() {
-        return crate::text::one_line(tail, columns);
-    }
-    if tail.is_empty() {
-        return crate::text::one_line(head, columns);
-    }
-    let tail_columns: usize = tail
-        .chars()
-        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
-        .sum();
-    // " · " takes four: the dot counts two, as any character past ASCII does.
-    let room = columns.saturating_sub(tail_columns + 4).max(6);
-    format!("{} · {tail}", crate::text::one_line(head, room))
-}
-
-/// The agents of the tiles and how many agents are installed.
+/// The agents of the rows and how many agents are installed.
 fn agent_tiles(state: &AppState) -> (Vec<String>, usize) {
     let Some(session) = state.session() else {
         return (Vec::new(), 0);
@@ -383,9 +240,9 @@ fn agent_tiles(state: &AppState) -> (Vec<String>, usize) {
     (tiles, installed.len())
 }
 
-/// The agents of the tiles out of the `installed` ones. As in Kettu they keep the list's order,
-/// so a tap never moves a tile: the first installed agents, and the last tile shows the
-/// `chosen` agent when it comes further down the list.
+/// The agents of the rows out of the `installed` ones. They keep the list's order, so a tap
+/// never moves a row: the first installed agents, and the last row shows the `chosen` agent
+/// when it comes further down the list.
 fn tile_order(installed: &[&str], chosen: Option<&str>) -> Vec<String> {
     let mut tiles: Vec<String> = installed
         .iter()
@@ -402,7 +259,7 @@ fn tile_order(installed: &[&str], chosen: Option<&str>) -> Vec<String> {
     tiles
 }
 
-/// Kettu's line of the day over the start page.
+/// The line of the day over the start page.
 fn tagline() -> &'static str {
     let lines = [
         tr!("今天想让智能体做点什么？", "What should the agent take on today?"),
@@ -549,13 +406,6 @@ impl Widget for NewThreadScreen {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        // One-line texts are shortened to the screen's width, so another width fills the form
-        // again.
-        let width = cx.peek_walk_turtle(walk).size.x;
-        if width > 0.0 && (width - self.width).abs() > 0.5 {
-            self.width = width;
-            self.filled = None;
-        }
         if let Some(state) = scope.data.get::<AppState>()
             && let Some(session) = state.session()
         {
@@ -563,14 +413,6 @@ impl Widget for NewThreadScreen {
             if self.filled != Some(revisions) {
                 self.filled = Some(revisions);
                 self.fill(cx, state);
-            }
-        }
-        let widths = tile_widths(self.width, self.tiles.len());
-        if widths.1 > 0.0 && widths != self.tile_widths {
-            self.tile_widths = widths;
-            for (index, id) in TILE_IDS.iter().enumerate() {
-                let tile = if index == 0 { widths.0 } else { widths.1 };
-                self.view(id).apply_over(cx, live! { width: (tile) });
             }
         }
         // The card fits the screen, measured from the parent's layout: the screen's own area is
@@ -597,9 +439,6 @@ impl NewThreadScreen {
             return;
         };
         let form = &session.new_thread;
-        let columns = crate::text::columns;
-        // Measured in `draw_walk` before the first fill; a phone's width until then.
-        let width = if self.width > 0.0 { self.width } else { 360.0 };
         set_label(cx, &self.label(ids!(tagline)), tagline());
 
         // The newest conversations, to go on with.
@@ -618,11 +457,11 @@ impl NewThreadScreen {
             let Some(thread) = recent.get(index) else {
                 continue;
             };
-            super::threads::fill_agent_mark(cx, &card.view(ids!(mark)), &thread.agent_id);
+            card.agent_mark(ids!(mark)).set(cx, &thread.agent_id);
             set_label(
                 cx,
                 &card.label(ids!(title)),
-                &crate::text::one_line(&thread.title, columns(RECENT_TITLE_WIDTH, 10.5)),
+                &crate::text::flat(&thread.title),
             );
             let project = thread
                 .cwd
@@ -636,10 +475,10 @@ impl NewThreadScreen {
                 arco_mobile_core::proto::ThreadStatus::AwaitingInput => {
                     tr!("等你处理", "Needs you").to_owned()
                 }
-                _ => super::ago(thread.updated_at),
+                _ => super::short_ago(thread.updated_at),
             };
-            let meta = with_tail(project, &state_text, columns(RECENT_META_WIDTH, 9.0));
-            set_label(cx, &card.label(ids!(meta)), &meta);
+            set_label(cx, &card.label(ids!(project)), project);
+            set_label(cx, &card.label(ids!(state)), &state_text);
         }
 
         // The project and its checkout.
@@ -649,41 +488,33 @@ impl NewThreadScreen {
             tr!("项目", "Project"),
         );
         let cwd = form.cwd.as_deref().unwrap_or_default();
-        let room = project_text_width(width);
         let folder = self.view(ids!(folder));
-        set_label(
-            cx,
-            &folder.label(ids!(title)),
-            &if cwd.is_empty() {
-                tr!("请先选择项目", "Choose a project first").to_owned()
-            } else {
-                crate::text::one_line(crate::app::project_name(cwd), columns(room, 11.0))
-            },
-        );
-        set_label(
-            cx,
-            &folder.label(ids!(facts)),
-            &super::tail(cwd, columns(room, 9.0).max(12)),
-        );
+        let name = if cwd.is_empty() {
+            tr!("请先选择项目", "Choose a project first")
+        } else {
+            crate::app::project_name(cwd)
+        };
+        set_label(cx, &folder.label(ids!(title)), name);
+        // The end of a deep path says more than its start.
+        set_label(cx, &folder.label(ids!(facts)), &super::tail(cwd, 40));
         let git = form.git.as_ref().filter(|git| git.is_repo);
-        self.view(ids!(branch_box)).set_visible(cx, git.is_some());
+        style::place_in_group(cx, &self.widget(ids!(folder)), true, git.is_none());
+        self.view(ids!(branch)).set_visible(cx, git.is_some());
         if let Some(git) = git {
             let branch = self.view(ids!(branch));
-            set_label(cx, &branch.label(ids!(title)), tr!("本地", "Local"));
             let head = git
                 .branch
                 .clone()
                 .unwrap_or_else(|| tr!("分离的 HEAD", "detached HEAD").to_owned());
             let changes = if git.files.is_empty() {
                 tr!("没有未提交的改动", "nothing uncommitted").to_owned()
+            } else if git.files.len() == 1 {
+                tr!("1 处变更", "1 change").to_owned()
             } else {
                 trf!("{} 处变更", "{} changes", git.files.len())
             };
-            set_label(
-                cx,
-                &branch.label(ids!(facts)),
-                &with_tail(&head, &changes, columns(room, 9.0)),
-            );
+            set_label(cx, &branch.label(ids!(title)), &head);
+            set_label(cx, &branch.label(ids!(facts)), &changes);
         }
 
         // The agents.
@@ -700,7 +531,6 @@ impl NewThreadScreen {
             &self.label(ids!(all_label)),
             &trf!("全部 {} ›", "All {} ›", installed),
         );
-        self.view(ids!(row1)).set_visible(cx, tiles.len() > 2);
         for (index, id) in TILE_IDS.iter().enumerate() {
             let tile = self.view(id);
             let agent = tiles
@@ -711,28 +541,20 @@ impl NewThreadScreen {
                 continue;
             };
             let chosen = form.agent_id.as_deref() == Some(agent.id.as_str());
-            let (first, other) = tile_widths(width, tiles.len());
-            let room = tile_text_width(if index == 0 { first } else { other }, chosen);
-            super::threads::fill_agent_mark(cx, &tile.view(ids!(mark)), &agent.id);
-            set_label(
-                cx,
-                &tile.label(ids!(name)),
-                &crate::text::one_line(&agent.name, columns(room, 10.5).max(4)),
-            );
+            tile.agent_mark(ids!(mark)).set(cx, &agent.id);
+            set_label(cx, &tile.label(ids!(name)), &agent.name);
             let plan = if agent.auth.state == AuthState::Required {
-                tr!("需要在电脑上登录", "Sign in on the host").to_owned()
+                tr!("未登录", "Signed out").to_owned()
             } else {
                 agent.auth.account.clone().unwrap_or_default()
             };
-            tile.view(ids!(plan_box)).set_visible(cx, !plan.is_empty());
             set_label(
                 cx,
                 &tile.label(ids!(plan)),
-                &crate::text::one_line(&plan, columns(room, 9.0).max(4)),
+                &crate::text::one_line(&plan, 24),
             );
-            let shade = if chosen { 1.0 } else { 0.0 };
-            tile.apply_over(cx, live! { draw_bg: { chosen: (shade) } });
-            tile.view(ids!(check_box)).set_visible(cx, chosen);
+            tile.view(ids!(check)).set_visible(cx, chosen);
+            style::place_in_group(cx, &self.widget(id), index == 0, index + 1 == tiles.len());
         }
         self.tiles = tiles;
         style::set_button(
@@ -770,21 +592,29 @@ impl NewThreadScreen {
             .options
             .as_ref()
             .is_some_and(|options| options.needs_session);
-        let options_note = if form.loading {
-            tr!("正在加载模型和选项…", "Loading the model and options…")
+        let changing = state.option_change(true);
+        let switching = changing.and_then(|(id, value)| {
+            let model = options.iter().find(|option| option.id == id)?;
+            Some(options::split_model_name(options::value_name(model, value)).0)
+        });
+        let options_note = if let Some(model) = switching {
+            trf!("正在切换到 {model}…", "Switching to {model}…")
+        } else if form.loading {
+            tr!("正在加载模型和选项…", "Loading the model and options…").to_owned()
         } else if needs_session {
             tr!(
                 "这个智能体要在会话中才报告模型和选项。可以直接用默认设置开始，或先加载。",
                 "The agent reports its model and options from a session. Start with its defaults or load them."
             )
+            .to_owned()
         } else if options.is_empty() && form.agent_id.is_some() {
-            tr!("使用智能体的默认设置。", "The agent's defaults apply.")
+            tr!("使用智能体的默认设置。", "The agent's defaults apply.").to_owned()
         } else {
-            ""
+            String::new()
         };
         self.view(ids!(options_note_box))
             .set_visible(cx, !options_note.is_empty());
-        set_label(cx, &self.label(ids!(options_note)), options_note);
+        set_label(cx, &self.label(ids!(options_note)), &options_note);
         self.button(ids!(prepare))
             .set_visible(cx, needs_session && !form.loading);
 
@@ -803,19 +633,20 @@ impl NewThreadScreen {
             ),
             None => "",
         };
-        self.label(ids!(delivery)).set_text(cx, text);
-        self.button(ids!(send_new))
-            .set_visible(cx, delivery == Some(Delivery::Unknown));
+        self.view(ids!(delivery_box))
+            .set_visible(cx, !text.is_empty());
+        set_label(cx, &self.label(ids!(delivery)), text);
+        let unknown = delivery == Some(Delivery::Unknown);
+        self.button(ids!(send_new)).set_visible(cx, unknown);
+        let quiet = note.is_empty() && options_note.is_empty() && text.is_empty();
+        self.view(ids!(notes)).set_visible(cx, !quiet);
 
         let prompt = self.prompt_input(ids!(prompt));
         let typed =
             !draft.text.trim().is_empty() || !draft.files.is_empty() || !draft.images.is_empty();
         let usable = chosen.is_some_and(|agent| agent.auth.state != AuthState::Required);
-        let enabled = state.is_ready()
-            && typed
-            && usable
-            && !draft.is_locked()
-            && (!form.loading || form.selected.is_empty());
+        let enabled =
+            state.is_ready() && typed && usable && !draft.is_locked() && changing.is_none();
         let busy = matches!(delivery, Some(Delivery::Sending | Delivery::Checking));
         // Saved drafts that cannot be read yet take no input.
         let held = session.drafts_held();
@@ -852,7 +683,7 @@ impl NewThreadScreen {
             &prompt,
             options,
             fallback.filter(|_| !form.loading),
-            None,
+            changing,
         );
         let project = form.cwd.as_deref().map(crate::app::project_name);
         let footer = tray_footer(state, project, form.agent_id.as_deref(), None);
@@ -883,35 +714,15 @@ impl NewThreadScreen {
 
 #[cfg(test)]
 mod tests {
-    use super::{tile_order, tile_text_width, tile_widths, with_tail};
+    use super::tile_order;
 
     #[test]
-    fn the_tiles_keep_the_list_order_and_make_room_for_a_chosen_agent_further_down() {
+    fn the_rows_keep_the_list_order_and_make_room_for_a_chosen_agent_further_down() {
         let installed = ["a", "b", "c", "d", "e"];
         assert_eq!(tile_order(&installed, Some("c")), ["a", "b", "c", "d"]);
         assert_eq!(tile_order(&installed, Some("e")), ["a", "b", "c", "e"]);
         assert_eq!(tile_order(&installed, None), ["a", "b", "c", "d"]);
         assert_eq!(tile_order(&installed, Some("gone")), ["a", "b", "c", "d"]);
         assert_eq!(tile_order(&["a"], Some("a")), ["a"]);
-    }
-
-    #[test]
-    fn a_long_head_gives_way_so_the_tail_stays_whole() {
-        assert_eq!(with_tail("main", "9 changes", 30), "main · 9 changes");
-        let line = with_tail("feature/a-very-long-branch-name", "9 changes", 24);
-        assert_eq!(line, "feature/a-… · 9 changes");
-        assert_eq!(with_tail("", "Needs you", 30), "Needs you");
-        assert_eq!(with_tail("workspace", "", 30), "workspace");
-    }
-
-    #[test]
-    fn a_narrow_phone_leaves_the_chosen_tile_room_for_a_short_name() {
-        // 360 wide: two tiles of 157 a row; the chosen one gives up the check's room.
-        assert_eq!(tile_widths(360.0, 3), (157.0, 157.0));
-        let room = tile_text_width(157.0, true);
-        assert_eq!(room, 79.0);
-        assert!(crate::text::columns(room, 10.5) >= 10);
-        // An agent alone spans the row.
-        assert_eq!(tile_widths(360.0, 1), (324.0, 157.0));
     }
 }

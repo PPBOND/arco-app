@@ -44,6 +44,23 @@ fn eighths(text: &str) -> usize {
 }
 
 /// The weight of a text, in characters of a Chinese-like script.
+/// A short token count: 980, 14.2k, 1.25M, 376M, 3.10B.
+pub fn compact(count: u64) -> String {
+    let (value, unit) = match count {
+        0..1_000 => return count.to_string(),
+        1_000..999_950 => return format!("{:.1}k", count as f64 / 1e3),
+        999_950..999_500_000 => (count as f64 / 1e6, "M"),
+        _ => (count as f64 / 1e9, "B"),
+    };
+    // Three digits say enough.
+    let decimals = match value {
+        ..9.995 => 2,
+        9.995..99.95 => 1,
+        _ => 0,
+    };
+    format!("{value:.decimals$}{unit}")
+}
+
 #[cfg(test)]
 pub fn weight(text: &str) -> usize {
     eighths(text).div_ceil(8)
@@ -347,6 +364,60 @@ pub fn plain_parts(text: &str) -> Vec<String> {
 pub fn columns(width: f64, font_pt: f64) -> usize {
     let column = font_pt * 4.0 / 3.0 * 0.56;
     (width.max(0.0) / column).floor() as usize
+}
+
+/// Text as one line: runs of white space and line breaks read as one space. The label that shows
+/// it cuts it where its room ends; past [`FLAT_LIMIT`] characters no phone has room.
+pub fn flat(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(FLAT_LIMIT * 3));
+    let mut count = 0;
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            if count == FLAT_LIMIT {
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
+const FLAT_LIMIT: usize = 160;
+
+/// The start of `text`, at most `columns` of it (a Chinese character counts two), ending in "…"
+/// when there was more. Line breaks stay.
+pub fn cut(text: &str, columns: usize) -> String {
+    let mut used = 0;
+    for (at, ch) in text.char_indices() {
+        used += if ch.is_ascii() { 1 } else { 2 };
+        if used > columns {
+            return format!("{}…", text[..at].trim_end());
+        }
+    }
+    text.to_owned()
+}
+
+/// How large a file is, counted like the computer's own file manager does.
+pub fn file_size(bytes: u64) -> String {
+    const UNITS: [&str; 3] = ["KB", "MB", "GB"];
+    if bytes < 1024 {
+        return arco_mobile_core::trf!("{bytes} 字节", "{bytes} bytes");
+    }
+    let mut size = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while size >= 1000.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
+    }
+    if size < 10.0 {
+        format!("{size:.1} {}", UNITS[unit])
+    } else {
+        format!("{size:.0} {}", UNITS[unit])
+    }
 }
 
 /// A title as one line, the way a browser shows one: runs of white space and line breaks read
@@ -703,6 +774,19 @@ impl SentenceSplit {
     }
 }
 
+/// Columns `text` takes up: a wide character counts two, as in [`one_line`].
+pub fn columns_of(text: &str) -> usize {
+    text.trim()
+        .chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+/// The width of one column of `font_pt` text, as [`columns`] measures it.
+pub fn column_width(font_pt: f64) -> f64 {
+    font_pt * 4.0 / 3.0 * 0.56
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,6 +796,20 @@ mod tests {
         (0..count)
             .map(|index| char::from_u32(0x4E00 + index as u32).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn file_sizes_read_like_in_a_file_manager() {
+        for (bytes, text) in [
+            (0, "0 字节"),
+            (1023, "1023 字节"),
+            (1536, "1.5 KB"),
+            (300 * 1024, "300 KB"),
+            (5_201_440, "5.0 MB"),
+            (200 << 20, "200 MB"),
+        ] {
+            assert_eq!(file_size(bytes), text);
+        }
     }
 
     #[test]

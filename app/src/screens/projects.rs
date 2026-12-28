@@ -1,24 +1,26 @@
-//! The projects tab: the projects' title with the
-//! order they follow, then the project tree. Each project folds open on its newest
-//! conversations (at most five, waiting and running ones first) and a footer to start a new one
-//! or open the whole project. Hidden projects and missing folders are left out. What waits for
-//! the user is in the overview of the top bar, and the archived conversations have a tab of
-//! their own; while the computer cannot be reached, a line above the tree says why.
+//! The projects tab: the title with the order the projects follow, then a card per project. A
+//! card unfolds to the project's newest conversations, one plain line each (at most five, waiting
+//! and running ones first), and a footer to start a new one or open the whole project. Hidden
+//! projects and missing folders are left out; while the computer cannot be reached, a line above
+//! the cards says why.
 
-use crate::text;
 use std::collections::{HashMap, HashSet};
 
 use arco_mobile_core::{
-    proto::{ThreadStatus, ThreadSummary},
+    proto::ThreadStatus,
     session::{Link, Session},
     tr, trf,
 };
 use makepad_widgets::*;
 
 use crate::{
-    screens::{hosts::rgb, threads::fill_session_row},
+    kit::swipe_row::{self, surface},
+    screens::{
+        hosts::rgb,
+        threads::{ChatState, bind_swipe, fill_chat_line, fill_state, swipe_action},
+    },
     state::{AppAction, AppState, ProjectSort},
-    style::set_label,
+    style::{self, set_label},
     workbench::WorkAction,
 };
 
@@ -30,204 +32,140 @@ live_design! {
     use crate::style::*;
     use crate::screens::threads::*;
 
-    // Why the computer cannot be reached, above the tree while it cannot.
+    // Why the computer cannot be reached, above the rows while it cannot.
     pub StatusRow = <View> {
         width: Fill, height: Fit
-        padding: {left: 20, right: 20, top: 6, bottom: 4}
-        spacing: 7
+        margin: {left: 16, right: 16, top: 8, bottom: 2}
+        padding: {left: 14, right: 14, top: 10, bottom: 10}
+        spacing: 9
         align: {y: 0.5}
-        dot = <StateDot> { width: 8, height: 8, draw_bg: { color: (ARCO_SUCCESS) } }
+        show_bg: true
+        draw_bg: {
+            color: (ARCO_FILL)
+            fn pixel(self) -> vec4 {
+                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 7.0);
+                sdf.fill(self.color);
+                return sdf.result;
+            }
+        }
+        dot = <StateDot> { draw_bg: { color: (ARCO_SUCCESS) } }
         status = <Label> {
             width: Fill
             padding: 0
-            draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: 9.75 } }
+            draw_text: { color: (ARCO_TEXT2), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
         }
     }
 
-    // A single static illustration with the project count and sort order.
+    // What a page says when it has nothing to list.
+    pub PageNote = <View> {
+        width: Fill, height: Fit
+        flow: Down, spacing: 6
+        align: {x: 0.5}
+        padding: {left: 40, right: 40, top: 96, bottom: 40}
+        icon_box = <View> {
+            width: Fit, height: Fit
+            margin: {bottom: 8}
+            note_icon = <Symbol> {
+                icon_walk: { width: 52, height: 52 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/tab-chats.svg"), color: (ARCO_FAINT) }
+            }
+        }
+        title = <Label> {
+            padding: 0
+            align: {x: 0.5}
+            draw_text: { color: (ARCO_TEXT), text_style: <ArcoStrong> { font_size: 14.25 } }
+        }
+        text = <Label> {
+            width: Fill
+            padding: 0
+            align: {x: 0.5}
+            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SUB), line_spacing: 1.36 } }
+        }
+        retry = <QuietButton> { visible: false, margin: {top: 12}, enable_long_press: true }
+    }
+
     ProjectsHead = <View> {
-        width: Fill, height: 118, flow: Overlay
-        margin: {left: 16, right: 16, top: 3, bottom: 10}
-        <RoundImage> {
-            width: Fill, height: Fill, fit: Stretch
-            source: dep("crate://self/resources/galaxy.png")
-            draw_bg: {radius: 9.0}
-        }
-        <View> {
-            width: Fill, height: Fill
-            flow: Down, spacing: 6
-            padding: {left: 16, right: 16, top: 12, bottom: 10}
-            text = <LargeTitle> { draw_text:{color:#FFFFFF} }
-            count = <Label> {padding:0,draw_text:{color:#DEE9FF,text_style:<THEME_FONT_REGULAR>{font_size:10.0}}}
-            <View> {width:1,height:Fill}
-            sort = <RoundedView> {
-                width: Fit, height: 30
-                padding: {left: 10, right: 10}
-                spacing: 6
-                align: {y: 0.5}
-                cursor: Hand
-                draw_bg: {color: #42557BAB, border_radius: 7.5, border_size:0.7,border_color:#D4E5FF5A}
-                <Icon> {
-                    icon_walk: { width: 13, height: Fit }
-                    draw_icon: { svg_file: dep("crate://self/resources/icons/clock.svg"), color: #FFFFFF }
-                }
-                sort_label = <Label> {
-                    padding: 0
-                    draw_text: { color: #FFFFFF, text_style: <THEME_FONT_REGULAR> { font_size: 9.5 } }
-                }
-                <Icon> {icon_walk: {width: 9,height: Fit} draw_icon: {svg_file:dep("crate://self/resources/icons/down.svg"), color:#FFFFFF}}
-            }
-        }
-    }
-
-    pub NeedRow = <RoundedView> {
-        width: Fill, height: 64, flow: Down
-        margin: {left: 16, right: 16, bottom: 6}
-        cursor: Hand
-        draw_bg: {color: (ARCO_SURFACE), border_radius: 8.0, border_size: 0.6, border_color: (ARCO_BORDER)}
-        <View> {
-            width: Fill, height: 64, spacing: 11
-            padding: {left: 14,right: 14}
-            align: {y: 0.5}
-            badge = <RoundedView> {
-                width: 36,height: 36,flow: Overlay,align: {x:0.5,y:0.5}
-                draw_bg: {color: (ARCO_PRIMARY_SOFT),border_radius: 6.}
-                idle_box = <View> {width:36,height:36,align:{x:0.5,y:0.5} idle_icon = <Icon> {icon_walk:{width:19,height:Fit} draw_icon:{svg_file:dep("crate://self/resources/icons/nav-chats.svg"),color:(ARCO_PRIMARY)}} }
-                running_box = <View> {width:36,height:36,align:{x:0.5,y:0.5} running_icon = <Icon> {icon_walk:{width:21,height:Fit} draw_icon:{svg_file:dep("crate://self/resources/icons/nav-pulse.svg"),color:(ARCO_SUCCESS)}} }
-                attention_box = <View> {width:36,height:36,align:{x:0.5,y:0.5} attention_icon = <Icon> {icon_walk:{width:20,height:Fit} draw_icon:{svg_file:dep("crate://self/resources/icons/nav-attention.svg"),color:(ARCO_WARNING)}} }
-            }
-            <View> {
-                width: Fill, height: Fit
-                flow: Down, spacing: 4
-                title = <Label> {width:Fill, padding: 0,flow: Right,draw_text:{color:(ARCO_TEXT),text_style:<ConversationStrong>{font_size:11.7}}}
-                summary = <Label> {width:Fill,padding: 0,flow: Right,draw_text:{color:(ARCO_MUTED),text_style:<ConversationBody>{font_size:9.9}}}
-            }
-            when = <Label> {padding:0,flow:Right,draw_text:{color:(ARCO_MUTED),text_style:<ConversationBody>{font_size:9.0}}}
-        }
-
-    }
-
-    // Project, session and action rows share the icon centre (45), text inset
-    // (70) and trailing inset (30). Keep the entire folder row tappable.
-    ProjectRow = <RoundedView> {
-        width: Fill, height: 48
-        margin: {left:16,right:16,top:2,bottom:2}
-        padding: {left: 14, right: 12}
-        draw_bg: {color: (ARCO_SURFACE), border_radius: 8.0, border_size: 0.6, border_color: (ARCO_BORDER)}
-        spacing: 10
+        width: Fill, height: Fit
+        padding: {left: 20, right: 16, top: 2, bottom: 2}
         align: {y: 0.5}
-        cursor: Hand
-        <RoundedView> {
-            width: 30, height: 30
-            draw_bg: {color: (ARCO_PRIMARY_SOFT), border_radius: 5.0}
+        <View> {
+            width: Fill, height: Fit
+            flow: Down, spacing: 2
+            text = <LargeTitle> {}
+            count = <MutedText> {}
+        }
+        sort = <ChipButton> {
+            enable_long_press: true
+            icon_walk: { width: 17, height: 17, margin: {right: 4} }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/filter.svg") }
+        }
+    }
+
+    // The top of a project's card: its folder and name, how much is in it, and what goes on in
+    // it while it is folded.
+    ProjectRow = <TapGroupRow> {
+        margin: {top: 14}
+        padding: {left: 14, right: 12, top: 11, bottom: 11}
+        draw_bg: { inset: 64.0 }
+        <View> {
+            width: 38, height: 38
             align: {x: 0.5, y: 0.5}
-            <Icon> {
-                icon_walk: { width: 18, height: Fit }
-                draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: (ARCO_PRIMARY) }
+            <Symbol> {
+                icon_walk: { width: 34, height: 34 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/folder_fill.svg"), color: (ARCO_FOLDER) }
             }
         }
         <View> {
             width: Fill, height: Fit
-            spacing: 6
-            align: {y: 0.5}
-            name = <Label> {
-                padding: 0
-                flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 12.0 } }
-            }
-            chevron_box = <View> {
-                width: Fit, height: Fit
-                chevron = <Icon> {
-                    icon_walk: { width: 10, height: 10 }
-                    draw_icon: { svg_file: dep("crate://self/resources/icons/down.svg"), color: (ARCO_FAINT) }
-                }
-            }
+            flow: Down, spacing: 1
+            name = <LineText> { draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_HEAD) } } }
+            facts = <LineText> { draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } } }
         }
-        waiting = <View> {
-            visible: false
-            width: Fit, height: Fit
-            spacing: 5
-            align: {y: 0.5}
-            <StateDot> {}
-            waiting_count = <Label> {
-                padding: 0
-                draw_text: { color: (ARCO_ATT), text_style: <ConversationStrong> { font_size: 9.4 } }
-            }
-        }
-        failed = <View> {
-            visible: false
-            width: Fit, height: Fit
-            spacing: 5
-            align: {y: 0.5}
-            <StateDot> { draw_bg: { color: (ARCO_DANGER) } }
-            failed_count = <Label> {
-                padding: 0
-                draw_text: { color: (ARCO_DANGER), text_style: <ConversationStrong> { font_size: 9.4 } }
-            }
-        }
-        running = <View> {
-            visible: false
-            width: Fit, height: Fit
-            spacing: 5
-            align: {y: 0.5}
-            <RunningMark> { width: 11, height: 11 }
-            running_count = <Label> {
-                padding: 0
-                draw_text: { color: (ARCO_TEXT2), text_style: <ConversationStrong> { font_size: 9.4 } }
-            }
-        }
-        count_box = <View> {
-            width: Fit, height: Fit
-            count = <Label> {
-                padding: 0
-                draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 9.4 } }
-            }
+        state_box = <StateBox> {}
+        chevron = <Symbol> {
+            icon_walk: { width: 16, height: 16 }
+            draw_icon: { svg_file: dep("crate://self/resources/icons/down.svg"), color: (ARCO_FAINT) }
         }
     }
 
-    FooterRow = <View> {
-        width: Fill, height: Fit
-        padding: {left: 35, right: 30, top: 0, bottom: 4}
-        spacing: 10
-        align: {y: 0.5}
+    // The end of an unfolded project's card, in line with its conversations: another one, or all
+    // of them.
+    FooterRow = <GroupRow> {
+        padding: {left: 0, right: 0, top: 0, bottom: 0}
+        spacing: 0
         new_box = <View> {
-            width: Fit, height: Fit
-            padding: {top: 6, bottom: 6, right: 6}
-            spacing: 15
+            width: Fill, height: 44
+            padding: {left: 14}
+            spacing: 12
             align: {y: 0.5}
             cursor: Hand
             <View> {
-                width: 20, height: 20
-                align: {x: 0.5, y: 0.5}
-                <Icon> {
-                    icon_walk: { width: 13, height: 13 }
-                    draw_icon: { svg_file: dep("crate://self/resources/icons/add.svg"), color: (ARCO_PRIMARY) }
-                }
+                width: 38, height: Fit
+                align: {x: 0.5}
+                <Symbol> { draw_icon: { svg_file: dep("crate://self/resources/icons/add.svg"), color: (ARCO_PRIMARY) } }
             }
             new_label = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_PRIMARY), text_style: <THEME_FONT_REGULAR> { font_size: 10.1 } }
+                draw_text: { color: (ARCO_PRIMARY), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_PILL) } }
             }
         }
-        <View> { width: Fill, height: 1 }
         open_box = <View> {
-            width: Fit, height: Fit
-            padding: {top: 6, bottom: 6, left: 6}
+            width: Fit, height: 44
+            padding: {left: 14, right: 12}
             spacing: 3
             align: {y: 0.5}
             cursor: Hand
             open_label = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_PRIMARY), text_style: <THEME_FONT_BOLD> { font_size: 9.75 } }
+                draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SUB) } }
             }
-            <Icon> {
-                icon_walk: { width: 10, height: 10 }
-                draw_icon: { svg_file: dep("crate://self/resources/icons/next.svg"), color: (ARCO_PRIMARY) }
-            }
+            <ChevronMark> {}
         }
     }
 
     pub ProjectsScreen = {{ProjectsScreen}} {
-        show_bg: true, draw_bg: {color:(ARCO_DESK)}
+        show_bg: true, draw_bg: { color: (ARCO_DESK) }
         icon_open: dep("crate://self/resources/icons/down.svg"),
         icon_closed: dep("crate://self/resources/icons/next.svg"),
         width: Fill, height: Fill
@@ -235,26 +173,24 @@ live_design! {
         list = <PortalList> {
             reuse_items: true
             width: Fill, height: Fill
+            scroll_bar: { bar_size: 0.0 }
             Status = <StatusRow> {}
             Head = <ProjectsHead> {}
-            Project = <ProjectRow> {}
-            Session = <SessionRow> { spacing: 10, padding: {left: 31, right: 28, top: 7, bottom: 7} }
-            Footer = <FooterRow> {}
-            Note = <RoundedView> {
-                width: Fill, height: Fit,flow:Down,spacing:10
-                padding: 22,margin:{left:16,right:16,top:4}
-                draw_bg:{color:(ARCO_SURFACE),border_radius:9.0}
-                box = <RoundedView> {
-                    width: 44,height:44,align:{x:0.5,y:0.5}
-                    draw_bg:{color:(ARCO_PRIMARY_SOFT),border_radius:6.5}
-                    <Icon> { icon_walk:{width:24,height:Fit} draw_icon:{svg_file:dep("crate://self/resources/icons/folder.svg"),color:(ARCO_PRIMARY)} }
-                }
-                title = <TitleText> {width:Fill}
-                text = <MutedText> { width: Fill }
-                retry = <QuietButton> {enable_long_press:true}
+            Changes = <LinkRow> {
+                margin: {top: 12}
+                icon_box = { link_icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/changes.svg") } } }
             }
-            // Room for the last rows above the dock.
-            Tail = <View> { width: Fill, height: 96 }
+            Add = <LinkRow> {
+                icon_box = { link_icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/add.svg") } } }
+            }
+            Project = <ProjectRow> {}
+            Session = <SwipeChatLine> {}
+            Footer = <FooterRow> {}
+            Note = <PageNote> {
+                icon_box = { note_icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg") } } }
+            }
+            // Room for the last rows above the tab bar.
+            Tail = <View> { width: Fill, height: 116 }
         }
     }
 }
@@ -324,6 +260,10 @@ enum Line {
     /// Why the computer cannot be reached.
     Status,
     ProjectsHeader(usize),
+    /// Opens what is left uncommitted in every project.
+    Changes,
+    /// Makes another folder of the computer a project.
+    Add,
     /// Index into the nodes.
     Project(usize),
     /// Index into `Session::recent`.
@@ -384,10 +324,14 @@ fn nodes(session: &Session, collapsed: &HashSet<String>, sort: ProjectSort) -> V
         .map(|(project_index, project)| {
             let mut sessions = by_path.remove(project.path.as_str()).unwrap_or_default();
             // Stable: within each state the newest stays first.
-            sessions.sort_by_key(|&index| match session.recent[index].status {
-                ThreadStatus::AwaitingInput => 0,
-                ThreadStatus::Running => 1,
-                ThreadStatus::Idle | ThreadStatus::Error => 2,
+            sessions.sort_by_key(|&index| {
+                let thread = &session.recent[index];
+                match thread.status {
+                    ThreadStatus::AwaitingInput => 0,
+                    ThreadStatus::Running => 1,
+                    ThreadStatus::Idle | ThreadStatus::Error if thread.pinned => 2,
+                    ThreadStatus::Idle | ThreadStatus::Error => 3,
+                }
             });
             let expanded = !sessions.is_empty() && !collapsed.contains(&project.path);
             Node {
@@ -405,7 +349,7 @@ fn lines(session: &Session, nodes: &[Node]) -> Vec<Line> {
     if session.link() != &Link::Ready {
         lines.push(Line::Status);
     }
-    lines.push(Line::ProjectsHeader(nodes.len()));
+    lines.insert(0, Line::ProjectsHeader(nodes.len()));
     if nodes.is_empty() {
         let hidden = session.projects.iter().any(|project| project.hidden);
         lines.push(Line::Note(if session.link() != &Link::Ready {
@@ -430,10 +374,18 @@ fn lines(session: &Session, nodes: &[Node]) -> Vec<Line> {
             )
         } else {
             tr!(
-                "在电脑端打开一个项目并共享给手机，然后刷新。",
-                "Open and share a project on the computer, then refresh."
+                "点“添加项目”，选择电脑上的一个文件夹。",
+                "Tap \"Add a project\" and choose a folder of the computer."
             )
         }));
+    }
+    if !nodes.is_empty() {
+        lines.push(Line::Changes);
+    }
+    // In reach before the first project, and beside the other row about all of them.
+    if session.link() == &Link::Ready && !session.loading_projects() {
+        let note = lines.iter().position(|line| matches!(line, Line::Note(_)));
+        lines.insert(note.unwrap_or(lines.len()), Line::Add);
     }
     for (position, node) in nodes.iter().enumerate() {
         lines.push(Line::Project(position));
@@ -453,7 +405,9 @@ fn lines(session: &Session, nodes: &[Node]) -> Vec<Line> {
 
 impl Widget for ProjectsScreen {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        self.view.handle_event(cx, event, scope);
+        let steady = swipe_row::steady(cx, event);
+        self.view
+            .handle_event(cx, steady.as_ref().unwrap_or(event), scope);
         let Event::Actions(actions) = event else {
             return;
         };
@@ -462,13 +416,16 @@ impl Widget for ProjectsScreen {
         let mut intents = Vec::new();
         for (row, item) in list.items_with_actions(actions) {
             let intent = match self.drawn.get(&row) {
-                Some(Target::Open(action)) if tapped(item.as_view()) => Some(action.clone()),
+                Some(Target::Open(action)) if tapped(surface(&item).as_view()) => {
+                    Some(action.clone())
+                }
                 Some(Target::Retry) if item.button(ids!(retry)).clicked(actions) => {
                     Some(AppAction::RefreshProjects)
                 }
-                Some(Target::Head) => {
-                    tapped(item.view(ids!(sort))).then_some(AppAction::ToggleProjectSort)
-                }
+                Some(Target::Head) => item
+                    .button(ids!(sort))
+                    .clicked(actions)
+                    .then_some(AppAction::ToggleProjectSort),
                 Some(Target::Footer(path)) => {
                     if tapped(item.view(ids!(new_box))) {
                         Some(AppAction::NewThreadIn(path.clone()))
@@ -485,6 +442,11 @@ impl Widget for ProjectsScreen {
         for (row, _) in super::menu::held_rows(&list, actions) {
             if let Some(menu) = self.drawn.get(&row).and_then(Target::menu) {
                 intents.push(AppAction::Work(menu));
+            }
+        }
+        for (row, action) in swipe_row::chosen(&list, actions) {
+            if let Some(Target::Open(AppAction::OpenThread(id))) = self.drawn.get(&row) {
+                intents.extend(swipe_action(id, action, scope.data.get::<AppState>()));
             }
         }
         for intent in intents {
@@ -515,9 +477,8 @@ impl Widget for ProjectsScreen {
             let changed = self.tree.sync(session, state);
             let nodes = &self.tree.nodes;
             let lines = &self.tree.lines;
-            let width = cx.turtle().inner_rect().size.x;
             let binding = (
-                width.to_bits(),
+                cx.turtle().inner_rect().size.x.to_bits(),
                 cx.current_dpi_factor().to_bits(),
                 arco_mobile_core::now_ms() / 60_000,
             );
@@ -526,11 +487,7 @@ impl Widget for ProjectsScreen {
                 self.binding = Some(binding);
                 self.drawn.clear();
             }
-            // Collapsing the last expanded project can shorten the list beyond
-            // the current scroll anchor. Never ask PortalList for a missing row.
-            if changed && list.first_id() >= lines.len() {
-                list.set_first_id_and_scroll(lines.len().saturating_sub(1), 0.0);
-            }
+            super::keep_in_range(&list, lines.len());
             let Some(mut list) = list.borrow_mut() else {
                 continue;
             };
@@ -555,30 +512,61 @@ impl Widget for ProjectsScreen {
                     Line::ProjectsHeader(count) => {
                         let row = list.item(cx, index, live_id!(Head));
                         set_label(cx, &row.label(ids!(text)), tr!("项目", "Projects"));
+                        let total = self.tree.total;
                         let summary = if count == 0 {
                             state
                                 .active
                                 .as_ref()
-                                .map(|a| text::one_line(&a.record.label, 20))
-                                .unwrap_or_default()
+                                .map_or_else(String::new, |active| active.record.label.clone())
                         } else {
-                            let total = self.tree.total;
-                            trf!(
-                                "{count} 个项目  ·  {total} 个会话",
-                                "{count} projects  ·  {total} chats"
-                            )
+                            let projects = if count == 1 {
+                                tr!("1 个项目", "1 project").to_owned()
+                            } else {
+                                trf!("{count} 个项目", "{count} projects")
+                            };
+                            format!("{projects} · {}", chats_text(total))
                         };
                         set_label(cx, &row.label(ids!(count)), &summary);
-                        row.view(ids!(sort)).set_visible(cx, count > 1);
-                        set_label(
+                        let sort = row.button(ids!(sort));
+                        sort.set_visible(cx, count > 1);
+                        style::set_button(
                             cx,
-                            &row.label(ids!(sort_label)),
+                            &sort,
                             match state.project_sort {
-                                ProjectSort::Recent => tr!("最近活动", "Recent activity"),
+                                ProjectSort::Recent => tr!("最近活动", "Recent"),
                                 ProjectSort::Name => tr!("名称", "Name"),
                             },
                         );
                         self.drawn.insert(index, Target::Head);
+                        row
+                    }
+                    Line::Changes => {
+                        let row = list.item(cx, index, live_id!(Changes));
+                        let last = lines.get(index + 1) != Some(&Line::Add);
+                        style::place_in_group(cx, &row, true, last);
+                        set_label(
+                            cx,
+                            &row.label(ids!(text)),
+                            tr!("未提交的改动", "Uncommitted changes"),
+                        );
+                        self.drawn.insert(
+                            index,
+                            Target::Open(AppAction::Work(WorkAction::OpenChanges)),
+                        );
+                        row
+                    }
+                    Line::Add => {
+                        let row = list.item(cx, index, live_id!(Add));
+                        let first = index.checked_sub(1).and_then(|before| lines.get(before))
+                            != Some(&Line::Changes);
+                        style::place_in_group(cx, &row, first, true);
+                        let gap = if first { 12.0 } else { 0.0 };
+                        row.apply_over(cx, live! { margin: { top: (gap) } });
+                        set_label(cx, &row.label(ids!(text)), tr!("添加项目", "Add a project"));
+                        self.drawn.insert(
+                            index,
+                            Target::Open(AppAction::Work(WorkAction::ChooseProject)),
+                        );
                         row
                     }
                     Line::Project(position) => {
@@ -600,7 +588,8 @@ impl Widget for ProjectsScreen {
                                     AppAction::ToggleProject(path)
                                 }),
                             );
-                            fill_project(cx, &row, node, session, width);
+                            style::place_in_group(cx, &row, true, !node.expanded);
+                            fill_project(cx, &row, node, session);
                         }
                         row
                     }
@@ -611,12 +600,9 @@ impl Widget for ProjectsScreen {
                                 index,
                                 Target::Open(AppAction::OpenThread(thread.id.clone())),
                             );
-                            fill_session_row(
-                                cx,
-                                &row,
-                                thread,
-                                width - 35.0 - 30.0 - 20.0 - 2.0 * 15.0,
-                            );
+                            style::place_in_group(cx, &row, false, false);
+                            fill_chat_line(cx, &row, thread);
+                            bind_swipe(cx, &row, thread, state);
                         }
                         row
                     }
@@ -627,6 +613,7 @@ impl Widget for ProjectsScreen {
                                 index,
                                 Target::Footer(session.projects[node.project].path.clone()),
                             );
+                            style::place_in_group(cx, &row, false, true);
                             fill_footer(cx, &row, node);
                         }
                         row
@@ -667,23 +654,29 @@ pub(crate) fn fill_status(cx: &mut Cx2d, row: &WidgetRef, state: &AppState, sess
         .as_ref()
         .map_or_else(String::new, |active| active.record.label.clone());
     let (text, color) = match session.link() {
-        Link::Ready => (tr!("已连接", "Connected").to_owned(), rgb(0x2FB26A)),
+        Link::Ready => (
+            tr!("已连接", "Connected").to_owned(),
+            rgb(crate::style::GREEN),
+        ),
         Link::Connecting { attempt: 0 } => (
             trf!("正在连接 {host}…", "Connecting to {host}…"),
-            rgb(0x0060E2),
+            rgb(crate::style::BLUE),
         ),
         Link::Connecting { .. } => (
             trf!("正在重新连接 {host}…", "Reconnecting to {host}…"),
-            rgb(0xF2581B),
+            rgb(crate::style::ORANGE),
         ),
-        Link::Offline { reason } => (trf!("离线：{reason}", "Offline: {reason}"), rgb(0x9A9A9A)),
+        Link::Offline { reason } => (
+            trf!("离线：{reason}", "Offline: {reason}"),
+            rgb(crate::style::GRAY),
+        ),
         Link::Rejected => (
             tr!(
                 "电脑拒绝了这台设备，请移除后重新配对。",
                 "The computer refused this device. Remove it and pair again."
             )
             .to_owned(),
-            rgb(0xDC3F3A),
+            rgb(crate::style::RED),
         ),
     };
     set_label(cx, &row.label(ids!(status)), &text);
@@ -691,116 +684,43 @@ pub(crate) fn fill_status(cx: &mut Cx2d, row: &WidgetRef, state: &AppState, sess
         .apply_over(cx, live! { draw_bg: { color: (color) } });
 }
 
-/// A conversation of the overview: its agent, title, project with what it last said, and when.
-pub(crate) fn fill_need(cx: &mut Cx2d, row: &WidgetRef, thread: &ThreadSummary, width: f64) {
-    let title = thread.title.trim();
-    let text_title = text::one_line(title, text::columns(width - 155., 11.7));
-    set_label(
-        cx,
-        &row.label(ids!(title)),
-        if title.is_empty() {
-            tr!("未命名会话", "Untitled")
-        } else {
-            &text_title
-        },
-    );
-    let project = thread.cwd.as_deref().map(crate::app::project_name);
-    let preview = thread
-        .preview
-        .as_deref()
-        .map(crate::render::first_line)
-        .filter(|preview| !preview.trim().is_empty())
-        .unwrap_or(match thread.status {
-            ThreadStatus::Running => tr!("运行中", "Running"),
-            ThreadStatus::AwaitingInput => tr!("等你回答", "Waiting for you"),
-            ThreadStatus::Error => tr!("失败", "Failed"),
-            ThreadStatus::Idle => &thread.agent_id,
-        });
-    let fill = rgb(match thread.status {
-        ThreadStatus::Running => 0xE1F7EC,
-        ThreadStatus::AwaitingInput => 0xFFF1DB,
-        ThreadStatus::Error => 0xFFEBEB,
-        ThreadStatus::Idle => 0xE7F2FF,
-    });
-    row.view(ids!(badge))
-        .apply_over(cx, live! {draw_bg:{color:(fill)}});
-    row.view(ids!(idle_box))
-        .set_visible(cx, thread.status == ThreadStatus::Idle);
-    row.view(ids!(running_box))
-        .set_visible(cx, thread.status == ThreadStatus::Running);
-    let warning = row.widget(ids!(attention_icon));
-    row.view(ids!(attention_box)).set_visible(
-        cx,
-        matches!(
-            thread.status,
-            ThreadStatus::Error | ThreadStatus::AwaitingInput
-        ),
-    );
-    let ink = rgb(if thread.status == ThreadStatus::Error {
-        0xDB3B34
-    } else {
-        0xD87600
-    });
-    warning.apply_over(cx, live! {draw_icon:{color:(ink)}});
-    let summary = match project {
-        Some(project) => format!("{project} · {preview}"),
-        None => preview.to_owned(),
-    };
-    set_label(
-        cx,
-        &row.label(ids!(summary)),
-        &text::one_line(&summary, text::columns(width - 155., 10.)),
-    );
-    set_label(
-        cx,
-        &row.label(ids!(when)),
-        &super::short_ago(thread.updated_at),
-    );
+fn chats_text(count: usize) -> String {
+    match count {
+        0 => tr!("还没有会话", "No conversations").to_owned(),
+        1 => tr!("1 个会话", "1 chat").to_owned(),
+        n => trf!("{n} 个会话", "{n} chats"),
+    }
 }
 
-fn fill_project(cx: &mut Cx2d, row: &WidgetRef, node: &Node, session: &Session, width: f64) {
-    set_label(
-        cx,
-        &row.label(ids!(name)),
-        &text::one_line(
-            &session.projects[node.project].name,
-            text::columns(width - 162., 12.),
-        ),
-    );
-    row.view(ids!(chevron_box))
-        .set_visible(cx, !node.sessions.is_empty());
-    // Expanded projects show status on the conversations themselves. Folded
-    // ones show one counter: waiting, then unseen failures, then running.
-    let (mut waiting, mut failed, mut running) = (0usize, 0usize, 0usize);
-    if !node.expanded {
-        for &index in &node.sessions {
-            let thread = &session.recent[index];
-            waiting += usize::from(thread.status == ThreadStatus::AwaitingInput);
-            failed += usize::from(super::menu::has_unseen_failure(thread));
-            running += usize::from(thread.status == ThreadStatus::Running);
-        }
-    }
-    let mut show_total = !node.expanded;
-    for (container, label, value) in [
-        (ids!(waiting), ids!(waiting_count), waiting),
-        (ids!(failed), ids!(failed_count), failed),
-        (ids!(running), ids!(running_count), running),
-    ] {
-        let show = show_total && value > 0;
-        row.view(container).set_visible(cx, show);
-        if show {
-            set_label(cx, &row.label(label), &value.to_string());
-            show_total = false;
-        }
-    }
-    row.view(ids!(count_box)).set_visible(cx, show_total);
-    if show_total {
-        let count = match node.total() {
-            0 => tr!("空", "Empty").to_owned(),
-            n => n.to_string(),
-        };
-        set_label(cx, &row.label(ids!(count)), &count);
-    }
+fn fill_project(cx: &mut Cx2d, row: &WidgetRef, node: &Node, session: &Session) {
+    let project = &session.projects[node.project];
+    set_label(cx, &row.label(ids!(name)), &project.name);
+    let count = chats_text(node.total());
+    let when = project
+        .last_root_activity_at
+        .or(project.last_activity_at)
+        .map(super::ago)
+        .filter(|when| !when.is_empty());
+    let facts = match when {
+        Some(when) if node.total() > 0 => format!("{count} · {when}"),
+        _ => count,
+    };
+    set_label(cx, &row.label(ids!(facts)), &facts);
+    // An unfolded project shows states on the conversations themselves. A folded one shows the
+    // most urgent: waiting, then unseen failures, then running.
+    let state = [ChatState::Waiting, ChatState::Failed, ChatState::Running]
+        .into_iter()
+        .filter(|_| !node.expanded)
+        .find_map(|state| {
+            let count = node
+                .sessions
+                .iter()
+                .filter(|&&index| ChatState::of(&session.recent[index]) == Some(state))
+                .count();
+            (count > 0).then_some((state, count))
+        });
+    let (state, count) = state.unzip();
+    fill_state(cx, row, state, count);
 }
 
 fn fill_footer(cx: &mut Cx2d, row: &WidgetRef, node: &Node) {
@@ -821,7 +741,7 @@ fn fill_footer(cx: &mut Cx2d, row: &WidgetRef, node: &Node) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arco_mobile_core::proto::Project;
+    use arco_mobile_core::proto::{Project, ThreadSummary};
 
     fn project(path: &str, activity: i64, roots: u32) -> Project {
         serde_json::from_value(serde_json::json!({
@@ -871,8 +791,9 @@ mod tests {
         assert_eq!(
             lines(&session, &open),
             [
-                Line::Status,
                 Line::ProjectsHeader(3),
+                Line::Status,
+                Line::Changes,
                 Line::Project(0),
                 Line::Session(2),
                 Line::Session(1),
@@ -892,7 +813,7 @@ mod tests {
         );
         assert!(!folded[0].expanded);
         assert_eq!(
-            lines(&session, &folded)[2..4],
+            lines(&session, &folded)[3..5],
             [Line::Project(0), Line::Project(1)]
         );
     }

@@ -13,6 +13,7 @@ use pulldown_cmark::{CodeBlockKind, Event as Md, HeadingLevel, Options, Parser, 
 live_design! {
     use link::theme::*;
     use link::arco_palette::*;
+    use link::arco_text::*;
     use link::widgets::*;
     use link::moly_kit_theme::*;
     use crate::style::*;
@@ -22,7 +23,7 @@ live_design! {
     MD_LINE_SPACING = 1.43
     MD_FONT_COLOR = (ARCO_PROSE)
     MD_CODE_INK = (ARCO_INLINE)
-    pub MessageCodeFont = <ARCO_FONT_CODE> { font_size: 9.0 }
+    pub MessageCodeFont = <ARCO_FONT_CODE> { font_size: (9.0 * ARCO_CHAT_SCALE) }
 
     pub MessageMarkdown = {{ParsedMarkdown}} <Markdown> {
         padding: 0,
@@ -34,49 +35,35 @@ live_design! {
 
         font_color: (MD_FONT_COLOR),
         width: Fill, height: Fit,
-        font_size: 12.0,
-        code_block = <View> {
+        font_size: (12.0 * ARCO_CHAT_SCALE),
+        // One card: what the code is with a copy button, and the code on the same ground.
+        code_block = <SmoothView> {
             width: Fill,
             height: Fit,
             flow: Down
             margin: {top: 2, bottom: 4}
-            <RoundedView> {
+            padding: {bottom: 5}
+            draw_bg: { color: (ARCO_CODE_BG), corner: 14.0 }
+            <View> {
                 width: Fill,
                 height: Fit,
                 align: { y: 0.5 }
-                padding: {left: 11, right: 3, top: 2, bottom: 1}
-                draw_bg: {
-                    color: (ARCO_SURFACE_MUTED)
-                    border_radius: 0.0
-                }
+                padding: {left: 14, right: 4, top: 2}
                 language = <Label> {
                     width: Fill
                     padding: 0
-                    draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 8.25 } }
+                    draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_META) } }
                 }
-                copy_code_button = <ButtonFlat> {
-                    text: ""
-                    margin: {right: 2}
-                    draw_bg: {
-                        border_size: 0.0
-                    }
-                    icon_walk: {
-                        width: 12, height: Fit,
-                        margin: { left: 10 }
-                    }
-                    draw_icon: {
-                        color: (ARCO_MUTED)
-                        color_hover: (ARCO_TEXT)
-                        color_down: (ARCO_TEXT)
-                        color_focus: (ARCO_MUTED)
-                        svg_file: dep("crate://self/resources/kit/copy.svg"),
-                    }
+                copy_code_button = <PlainIconButton> {
+                    width: 40, height: 36
+                    icon_walk: { width: 18, height: 18 }
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/copy.svg") }
                 }
             }
             code_view = <CodeView>{
                 editor: {
                     margin: {top: 0, bottom: 0}
-                    pad_left_top: vec2(10.0, 9.0)
+                    pad_left_top: vec2(14.0, 3.0)
                     width: Fill,
                     height: Fit,
                     draw_bg: { color: (ARCO_CODE_BG) },
@@ -148,7 +135,7 @@ live_design! {
         draw_fixed: {
             color: (MD_CODE_INK),
             text_style: <ARCO_FONT_CODE> {
-                font_size: 11.25
+                font_size: (11.25 * ARCO_CHAT_SCALE)
                 line_spacing: (MD_LINE_SPACING)
             }
         }
@@ -163,7 +150,7 @@ live_design! {
 
     // Reasoning and other secondary text.
     pub MutedMarkdown = <MessageMarkdown> {
-        font_size: 10.0,
+        font_size: (10.5 * ARCO_CHAT_SCALE),
         font_color: (ARCO_MUTED),
         inline_code_color: (ARCO_INLINE)
         paragraph_spacing: 8,
@@ -199,6 +186,97 @@ pub struct ParsedMarkdown {
 
 fn markdown_events(text: &str) -> Parser<'_> {
     Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_MATH)
+}
+
+/// The text of a message as it reads on screen, without the marks of its Markdown.
+pub fn plain(text: &str) -> String {
+    /// Ends what is there with `lines` line breaks, or as many as it has already.
+    fn part(out: &mut String, lines: usize) {
+        let end = out.trim_end().len();
+        let gap = out[end..].matches('\n').count().max(lines);
+        out.truncate(end);
+        if end > 0 {
+            out.extend(std::iter::repeat_n('\n', gap));
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    // The number of the next item of each list around the text, `None` for bullets.
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    // Where the text of each link around the text begins, and where it leads.
+    let mut links: Vec<(usize, String)> = Vec::new();
+    // Between the marker of an item and its text nothing else begins a line.
+    let mut item = false;
+    let mut first_cell = true;
+    for event in markdown_events(text) {
+        match event {
+            Md::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::BlockQuote(_)) => {
+                if !std::mem::take(&mut item) {
+                    let lines = if lists.is_empty() { 2 } else { 1 };
+                    part(&mut out, lines);
+                }
+            }
+            Md::Start(Tag::CodeBlock(_)) => {
+                item = false;
+                part(&mut out, 2);
+            }
+            Md::End(TagEnd::CodeBlock) => part(&mut out, 2),
+            Md::Start(Tag::List(first)) => {
+                part(&mut out, if lists.is_empty() { 2 } else { 1 });
+                lists.push(first);
+            }
+            Md::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Md::Start(Tag::Item) => {
+                part(&mut out, 1);
+                out.push_str(&"  ".repeat(lists.len().saturating_sub(1)));
+                match lists.last_mut() {
+                    Some(Some(number)) => {
+                        out.push_str(&format!("{number}. "));
+                        *number += 1;
+                    }
+                    _ => out.push_str("• "),
+                }
+                item = true;
+            }
+            Md::Start(Tag::Table(_)) => part(&mut out, 2),
+            Md::Start(Tag::TableHead | Tag::TableRow) => {
+                part(&mut out, 1);
+                first_cell = true;
+            }
+            Md::Start(Tag::TableCell) => {
+                if !std::mem::take(&mut first_cell) {
+                    out.push_str(" | ");
+                }
+            }
+            Md::Start(Tag::Link { dest_url, .. }) => {
+                links.push((out.len(), dest_url.into_string()));
+            }
+            Md::End(TagEnd::Link) => {
+                if let Some((from, url)) = links.pop()
+                    && out.get(from..) != Some(url.as_str())
+                {
+                    out.push_str(&format!(" ({url})"));
+                }
+            }
+            Md::Text(text) | Md::Code(text) | Md::InlineMath(text) | Md::DisplayMath(text) => {
+                item = false;
+                out.push_str(&text);
+            }
+            Md::Html(text) | Md::InlineHtml(text) => out.push_str(&text),
+            // Chinese lines join without a space.
+            Md::SoftBreak if out.ends_with(|last: char| !last.is_ascii()) => {}
+            Md::SoftBreak => out.push(' '),
+            Md::HardBreak => out.push('\n'),
+            Md::Rule => {
+                part(&mut out, 2);
+                out.push_str("———");
+            }
+            _ => {}
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
 }
 
 /// The code editor receives only block text. Ignore prose, fence labels and inline code.
@@ -346,11 +424,12 @@ impl Widget for ParsedMarkdown {
                         if let Some(tail) = body.strip_prefix("✓ ") {
                             label = "✓ ";
                             remaining = Some(tail);
-                            flow.font_colors.push(crate::style::rgb(0x2E7550));
+                            flow.font_colors
+                                .push(crate::style::rgb(crate::style::GREEN_INK));
                         } else if let Some(tail) = body.strip_prefix("× ") {
                             label = "× ";
                             remaining = Some(tail);
-                            flow.font_colors.push(crate::style::rgb(0xDC3F3A));
+                            flow.font_colors.push(crate::style::rgb(crate::style::RED));
                         }
                     }
                     let size = flow.font_sizes.last().copied().unwrap_or(flow.font_size);
@@ -371,7 +450,8 @@ impl Widget for ParsedMarkdown {
                     };
                     let gutter = advance.max(20.0);
                     if remaining.is_none() {
-                        flow.font_colors.push(crate::style::rgb(0x697380));
+                        flow.font_colors
+                            .push(crate::style::rgb(crate::style::MUTED));
                     }
                     flow.begin_list_item(cx, label.trim_end(), f64::from(gutter / size.max(1.0)));
                     cx.turtle_mut().move_right_down(dvec2(f64::from(gutter - advance), 0.0));
@@ -399,7 +479,10 @@ impl Widget for ParsedMarkdown {
                     .filter(|name| name.len() <= 24)
                     .unwrap_or_else(|| arco_mobile_core::tr!("代码", "Code"));
                     crate::style::set_label(cx, &block.label(ids!(language)), language);
-                    block.widget(ids!(code_view)).set_text(cx, code);
+                    // The line break before the closing fence is not a line of the code.
+                    block
+                        .widget(ids!(code_view))
+                        .set_text(cx, code.trim_end_matches('\n'));
                     block.draw_all_unscoped(cx);
                 }
                 Md::Start(Tag::Link { dest_url, .. }) => {
@@ -467,4 +550,27 @@ fn nested_markers_and_code_are_prepared_only_on_source_change() {
     assert!(events.contains(&Md::Text("let n = 1;\n// 中文\n".into())));
     let _ = parse("plain", &mut markers);
     assert!(markers.is_empty());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain;
+
+    #[test]
+    fn a_message_reads_without_its_marks() {
+        let text = "# 结果\n\n标题按**可用宽度**截断，\n见 `style.rs` 和[说明](https://a.test/x)。\n\n1. 先量按钮\n2. 再给标题\n   - 至少 12 个字\n\n```rust\nlet **a** = 1;\n\nlet b = 2;\n```\n\n| 宽 | 字 |\n|---|---|\n| 360 | 12 |\n";
+        assert_eq!(
+            plain(text),
+            "结果\n\n标题按可用宽度截断，见 style.rs 和说明 (https://a.test/x)。\n\n1. 先量按钮\n2. 再给标题\n  • 至少 12 个字\n\nlet **a** = 1;\n\nlet b = 2;\n\n宽 | 字\n360 | 12"
+        );
+    }
+
+    #[test]
+    fn plain_text_and_bare_links_stay_as_they_are() {
+        assert_eq!(plain("Just text."), "Just text.");
+        assert_eq!(plain("<https://a.test>"), "https://a.test");
+        assert_eq!(plain("two\nlines"), "two lines");
+        assert_eq!(plain("a * b * c"), "a * b * c");
+        assert_eq!(plain(""), "");
+    }
 }

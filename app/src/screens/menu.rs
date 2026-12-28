@@ -4,12 +4,14 @@
 use arco_mobile_core::{
     proto::{ThreadStatus, ThreadSummary},
     session::Session,
-    tr, trf,
+    tr,
 };
 use makepad_widgets::*;
 
 use crate::{
+    kit::swipe_row::surface,
     screens::sheet::{self, SheetHit, SheetRow},
+    services::Take,
     state::{AppAction, AppState},
     style::{self, set_label},
     text,
@@ -46,15 +48,16 @@ live_design! {
                 padding: 22
                 <Card> {
                     padding: 20, spacing: 12
-                    draw_bg: { border_radius: 10.0 }
+                    draw_bg: { color: (ARCO_RAISED_CARD) }
                     title = <TitleText> { width: Fill }
                     field = <Field> {}
                     hint = <MutedText> { width: Fill }
                     <View> {
                         width: Fill, height: Fit
+                        margin: {top: 6}
                         spacing: 10
-                        cancel = <QuietButton> { width: Fill, height: 46 }
-                        save = <ArcoButton> { width: Fill, height: 46 }
+                        cancel = <QuietButton> { width: Fill, height: 48 }
+                        save = <ArcoButton> { width: Fill, height: 48 }
                     }
                 }
             }
@@ -72,11 +75,6 @@ pub struct WorkLayer {
     /// The host and menu those hits belong to.
     #[rust]
     shown: Option<(String, Menu)>,
-    /// An unanswered workflow request while the sheet is visible.
-    #[rust]
-    waiting: Option<(String, u64)>,
-    #[rust]
-    workflow_timeout: Timer,
     /// The rename the field was filled for, so typing is not overwritten.
     #[rust]
     filled: Option<Renaming>,
@@ -91,18 +89,6 @@ impl Widget for WorkLayer {
             return;
         };
         let uid = self.widget_uid();
-        if self.workflow_timeout.is_event(event).is_some() {
-            self.workflow_timeout = Timer::default();
-            if let Some((host, id)) = self.waiting.take()
-                && workflow_request(state) == Some((host.as_str(), id))
-            {
-                cx.widget_action(
-                    uid,
-                    &scope.path,
-                    AppAction::Work(WorkAction::WorkflowsTimedOut(id)),
-                );
-            }
-        }
         if !crate::workbench::has_overlay(state) {
             return;
         }
@@ -122,17 +108,7 @@ impl Widget for WorkLayer {
         if menu_matches {
             let list = self.portal_list(ids!(menu.list));
             for action in sheet::tapped_hits(&list, actions, &self.hits) {
-                if !matches!(
-                    action,
-                    AppAction::Work(
-                        WorkAction::RefreshWorkflows
-                            | WorkAction::MoreWorkflows
-                            | WorkAction::ShowWorkflow(_)
-                            | WorkAction::OpenWorkflowThread(_)
-                    )
-                ) {
-                    intents.push(close());
-                }
+                intents.push(close());
                 intents.push(action);
             }
         }
@@ -157,7 +133,6 @@ impl Widget for WorkLayer {
         let Some(state) = scope.data.get::<AppState>() else {
             return DrawStep::done();
         };
-        self.track_workflows_request(cx, state);
         if !self.same_menu(state) {
             self.shown = menu_identity(state).map(|(host, menu)| (host.to_owned(), menu.clone()));
             self.hits.clear();
@@ -195,19 +170,6 @@ impl WorkLayer {
         self.shown.as_ref().map(|(host, menu)| (host.as_str(), menu)) == menu_identity(state)
     }
 
-    fn track_workflows_request(&mut self, cx: &mut Cx, state: &AppState) {
-        let request = workflow_request(state);
-        if request != self.waiting.as_ref().map(|(host, id)| (host.as_str(), *id)) {
-            cx.stop_timer(self.workflow_timeout);
-            self.waiting = request.map(|(host, id)| (host.to_owned(), id));
-            self.workflow_timeout = if request.is_some() {
-                cx.start_timeout(8.0)
-            } else {
-                Timer::default()
-            };
-        }
-    }
-
     fn fill_prompt(&mut self, cx: &mut Cx2d, state: &AppState) {
         let prompt = state.work.prompt.as_ref();
         self.view(ids!(prompt)).set_visible(cx, prompt.is_some());
@@ -230,11 +192,36 @@ impl WorkLayer {
                     "Leave it empty to use the folder's name. The folder itself keeps its name."
                 ),
             ),
+            Renaming::SendBack { .. } => (
+                tr!("退回修改", "Send back"),
+                tr!(
+                    "说明哪里要改，会原样交给上一步的智能体。",
+                    "Say what has to change; the agent of the earlier step gets it as written."
+                ),
+            ),
+            Renaming::NewProject(_) => (
+                tr!("新建文件夹", "New folder"),
+                tr!(
+                    "在当前位置新建文件夹，并添加为项目。",
+                    "Makes a folder here and adds it as a project."
+                ),
+            ),
         };
+        let placeholder = match prompt.renaming {
+            Renaming::Thread(_) => tr!("会话名称", "Conversation name"),
+            Renaming::Project(_) | Renaming::NewProject(_) => tr!("文件夹名称", "Folder name"),
+            Renaming::SendBack { .. } => tr!("哪里需要改", "What has to change"),
+        };
+        style::set_placeholder(cx, &self.text_input(ids!(field)), placeholder);
         set_label(cx, &self.label(ids!(prompt.title)), title);
         set_label(cx, &self.label(ids!(prompt.hint)), hint);
         style::set_button(cx, &self.button(ids!(cancel)), tr!("取消", "Cancel"));
-        style::set_button(cx, &self.button(ids!(save)), tr!("保存", "Save"));
+        let save = match prompt.renaming {
+            Renaming::SendBack { .. } => tr!("退回", "Send back"),
+            Renaming::NewProject(_) => tr!("新建", "Create"),
+            _ => tr!("保存", "Save"),
+        };
+        style::set_button(cx, &self.button(ids!(save)), save);
         let field = self.text_input(ids!(field));
         if self.filled.as_ref() != Some(&prompt.renaming) {
             self.filled = Some(prompt.renaming.clone());
@@ -257,7 +244,7 @@ const HOLD_SECONDS: f64 = 0.5;
 pub fn held_rows(list: &PortalListRef, actions: &Actions) -> Vec<(usize, WidgetRef)> {
     list.items_with_actions(actions)
         .into_iter()
-        .filter(|(_, item)| held(&item.as_view(), actions))
+        .filter(|(_, item)| held(&surface(item).as_view(), actions))
         .collect()
 }
 
@@ -285,21 +272,19 @@ fn menu_identity(state: &AppState) -> Option<(&str, &Menu)> {
     Some((state.active.as_ref()?.record.id.as_str(), state.work.menu.as_ref()?))
 }
 
-fn workflow_request(state: &AppState) -> Option<(&str, u64)> {
-    let (host, Menu::Workflows { project, .. }) = menu_identity(state)? else {
-        return None;
-    };
-    let view = &state.session()?.workbench.workflows;
-    (view.project.as_ref() == Some(project)).then_some((host, view.request?))
-}
-
 /// The menu's title and rows, when a menu is open.
 fn menu_rows(state: &AppState) -> Option<(String, Vec<SheetRow>)> {
     let menu = state.work.menu.as_ref()?;
     let session = state.session()?;
     Some(match menu {
         Menu::Thread(thread_id) => match session.find_summary(thread_id) {
-            Some(thread) => (title_of(thread), thread_rows(session, thread)),
+            Some(thread) => {
+                let selectable = matches!(
+                    state.screen,
+                    crate::state::Screen::Overview | crate::state::Screen::Threads
+                );
+                (title_of(thread), thread_rows(session, thread, selectable))
+            }
             None => (
                 String::new(),
                 vec![SheetRow::Note(
@@ -317,86 +302,24 @@ fn menu_rows(state: &AppState) -> Option<(String, Vec<SheetRow>)> {
                 && session.list.project.as_deref() == Some(path.as_str());
             project_menu(session, path, on_page)
         }
-        Menu::Workflows { project, run } => workflow_menu(session, project, run.as_deref()),
-    })
-}
-
-fn workflow_menu(session: &Session, project: &str, selected: Option<&str>) -> (String, Vec<SheetRow>) {
-    let view = &session.workbench.workflows;
-    let title = tr!("工作流进度", "Workflow progress").to_owned();
-    if view.project.as_deref() != Some(project) {
-        return (title, Vec::new());
-    }
-    if let Some(run) = selected.and_then(|id| view.runs.iter().find(|run| run.id == id)) {
-        let mut rows = vec![row(tr!("返回工作流", "Back to workflows"), WorkAction::ShowWorkflow(None))];
-        rows.extend(run.steps.iter().map(|step| {
-            let name = text::one_line(&step.title, 44);
-            let status = workflow_status(&step.status);
-            match &step.thread_id {
-                Some(id) => SheetRow::Link {
-                    title: name,
-                    value: status.to_owned(),
+        Menu::File { cwd, path } => file_menu(cwd, path, super::files::shown_text(session, path)),
+        Menu::WorkflowProject => (
+            tr!("在哪个项目里运行", "Run in").to_owned(),
+            session
+                .visible_projects()
+                .map(|project| SheetRow::Choice {
+                    title: project.name.clone(),
+                    detail: project.path.clone(),
+                    chosen: state.work.workflow_form.project.as_deref()
+                        == Some(project.path.as_str()),
                     danger: false,
-                    action: AppAction::Work(WorkAction::OpenWorkflowThread(id.clone())),
-                },
-                None => SheetRow::Note(format!("{name} · {status}")),
-            }
-        }));
-        return (text::one_line(&run.title, 40), rows);
-    }
-
-    let mut rows = Vec::new();
-    if view.request.is_some() {
-        rows.push(SheetRow::Note(tr!("正在读取工作流进度…", "Loading workflow progress…").into()));
-    } else {
-        rows.push(row(tr!("刷新", "Refresh"), WorkAction::RefreshWorkflows));
-        if let Some(error) = &view.error {
-            rows.push(SheetRow::Note(error.clone()));
-        } else if view.runs.is_empty() {
-            rows.push(SheetRow::Note(tr!("这个项目暂无工作流。", "No workflows for this project.").into()));
-        }
-    }
-    rows.extend(view.runs.iter().map(|run| {
-        let total = run.steps.len();
-        let done = run.steps.iter().filter(|step| step.status == "done").count();
-        let status = workflow_status(&run.status);
-        let title = text::one_line(&run.title, 44);
-        let detail = trf!(
-            "{status} · 已完成 {done}/{total} 步",
-            "{status} · {done}/{total} steps complete"
-        );
-        if view.request.is_some() {
-            SheetRow::Note(format!("{title} · {detail}"))
-        } else {
-            SheetRow::Choice {
-                title,
-                detail,
-                chosen: false,
-                danger: false,
-                action: AppAction::Work(WorkAction::ShowWorkflow(Some(run.id.clone()))),
-            }
-        }
-    }));
-    if view.request.is_none() && view.next_before.is_some() {
-        rows.push(row(tr!("加载更早的工作流", "Load earlier workflows"), WorkAction::MoreWorkflows));
-    }
-    (title, rows)
-}
-
-fn workflow_status(status: &str) -> &'static str {
-    match status {
-        "pending" => tr!("等待中", "Pending"),
-        "queued" => tr!("已排队", "Queued"),
-        "running" => tr!("运行中", "Running"),
-        "awaiting_input" => tr!("等待输入", "Awaiting input"),
-        "awaiting_decision" => tr!("等待决定", "Awaiting decision"),
-        "rejected" => tr!("已退回", "Sent back"),
-        "awaiting_fix" => tr!("等待修改", "Awaiting changes"),
-        "needs_attention" => tr!("需要处理", "Needs attention"),
-        "done" => tr!("已完成", "Done"),
-        "stopped" => tr!("已停止", "Stopped"),
-        _ => tr!("状态未知", "Unknown status"),
-    }
+                    action: AppAction::Work(WorkAction::ChooseWorkflowProject(
+                        project.path.clone(),
+                    )),
+                })
+                .collect(),
+        ),
+    })
 }
 
 fn title_of(thread: &ThreadSummary) -> String {
@@ -408,19 +331,20 @@ fn title_of(thread: &ThreadSummary) -> String {
     }
 }
 
-fn row(title: &str, action: WorkAction) -> SheetRow {
-    SheetRow::Choice {
+fn row(icon: LiveId, title: &str, action: WorkAction) -> SheetRow {
+    SheetRow::Command {
+        icon,
         title: title.to_owned(),
         detail: String::new(),
-        chosen: false,
         danger: false,
         action: AppAction::Work(action),
     }
 }
 
-/// Kettu's conversation menu, as far as a paired device may change a conversation: pin,
-/// rename, mark a failure as viewed, archive or restore, and delete.
-pub fn thread_rows(session: &Session, thread: &ThreadSummary) -> Vec<SheetRow> {
+/// What a paired device may change about a conversation: pin, rename, mark a failure as viewed,
+/// archive or restore, and delete. From a list that lets the user choose several, this one can be
+/// the first.
+pub fn thread_rows(session: &Session, thread: &ThreadSummary, selectable: bool) -> Vec<SheetRow> {
     let id = thread.id.clone();
     let mut rows = Vec::new();
     if session.workbench.changing.contains(&id) {
@@ -439,6 +363,11 @@ pub fn thread_rows(session: &Session, thread: &ThreadSummary) -> Vec<SheetRow> {
             (tr!("置顶", "Pin"), true)
         };
         rows.push(row(
+            if pinned {
+                live_id!(pin)
+            } else {
+                live_id!(unpin)
+            },
             title,
             WorkAction::Pin {
                 thread_id: id.clone(),
@@ -447,11 +376,13 @@ pub fn thread_rows(session: &Session, thread: &ThreadSummary) -> Vec<SheetRow> {
         ));
     }
     rows.push(row(
+        live_id!(edit),
         tr!("重命名…", "Rename…"),
         WorkAction::RenameThread(id.clone()),
     ));
     if has_unseen_failure(thread) {
         rows.push(row(
+            live_id!(done),
             tr!("标为已查看", "Mark as viewed"),
             WorkAction::Acknowledge(id.clone()),
         ));
@@ -462,16 +393,25 @@ pub fn thread_rows(session: &Session, thread: &ThreadSummary) -> Vec<SheetRow> {
         (tr!("归档", "Archive"), true)
     };
     rows.push(row(
+        live_id!(archive),
         title,
         WorkAction::Archive {
             thread_id: id.clone(),
             archived,
         },
     ));
-    rows.push(SheetRow::Choice {
+    if selectable {
+        rows.push(row(
+            live_id!(select),
+            tr!("选择多个…", "Select several…"),
+            WorkAction::Select(id.clone()),
+        ));
+    }
+    rows.push(SheetRow::Divider);
+    rows.push(SheetRow::Command {
+        icon: live_id!(remove),
         title: tr!("删除…", "Delete…").to_owned(),
         detail: String::new(),
-        chosen: false,
         danger: true,
         action: AppAction::Work(WorkAction::AskDelete(id)),
     });
@@ -483,6 +423,62 @@ pub fn has_unseen_failure(thread: &ThreadSummary) -> bool {
     thread.status == ThreadStatus::Error && thread.unseen_failure_id.is_some()
 }
 
+/// `text` is what the preview shows of the file.
+fn file_menu(cwd: &str, path: &str, text: Option<&str>) -> (String, Vec<SheetRow>) {
+    let name = crate::app::project_name(path).to_owned();
+    let picture = crate::services::mime_type(&name).starts_with("image/");
+    let take = |icon, title: &str, detail: &str, how| SheetRow::Command {
+        icon,
+        title: title.to_owned(),
+        detail: detail.to_owned(),
+        danger: false,
+        action: AppAction::TakeFile {
+            cwd: cwd.to_owned(),
+            path: path.to_owned(),
+            how,
+        },
+    };
+    let place = if picture {
+        tr!("存进相册的 Arco 目录。", "Goes to Arco in the gallery.")
+    } else {
+        tr!("存进“下载/Arco”。", "Goes to Download/Arco.")
+    };
+    let mut rows = vec![
+        take(
+            live_id!(download),
+            tr!("保存到手机", "Save on the phone"),
+            place,
+            Take::Save,
+        ),
+        take(
+            live_id!(share),
+            tr!("分享…", "Share…"),
+            tr!("发给手机上的其他应用。", "Sends it to another app."),
+            Take::Share,
+        ),
+        SheetRow::Command {
+            icon: live_id!(copy),
+            title: tr!("复制路径", "Copy the path").to_owned(),
+            detail: String::new(),
+            danger: false,
+            action: AppAction::CopyText(path.to_owned()),
+        },
+    ];
+    if let Some(text) = text {
+        rows.push(SheetRow::Command {
+            icon: live_id!(select_text),
+            title: tr!("选择文字…", "Select text…").to_owned(),
+            detail: String::new(),
+            danger: false,
+            action: AppAction::SelectText {
+                text: text.to_owned(),
+                code: true,
+            },
+        });
+    }
+    (name, rows)
+}
+
 fn project_menu(session: &Session, path: &str, on_page: bool) -> (String, Vec<SheetRow>) {
     let project = session.projects.iter().find(|project| project.path == path);
     let name = project.map_or_else(
@@ -490,80 +486,84 @@ fn project_menu(session: &Session, path: &str, on_page: bool) -> (String, Vec<Sh
         |project| project.name.clone(),
     );
     let pinned = project.is_some_and(|project| project.pinned);
-    let shell = |title: &str, action: AppAction| SheetRow::Choice {
+    let shell = |icon: LiveId, title: &str, action: AppAction| SheetRow::Command {
+        icon,
         title: title.to_owned(),
         detail: String::new(),
-        chosen: false,
         danger: false,
         action,
     };
     let path = path.to_owned();
-    let mut rows = vec![
-        shell(
-            tr!("新建会话", "New session"),
-            AppAction::NewThreadIn(path.clone()),
-        ),
-        shell(
+    let mut rows = vec![shell(
+        live_id!(write),
+        tr!("新建会话", "New session"),
+        AppAction::NewThreadIn(path.clone()),
+    )];
+    if !on_page {
+        rows.push(shell(
+            live_id!(folder),
             tr!("打开项目", "Open project"),
             AppAction::OpenProject(Some(path.clone())),
-        ),
+        ));
+    }
+    let (pin, pin_icon) = if pinned {
+        (tr!("取消置顶", "Unpin"), live_id!(unpin))
+    } else {
+        (tr!("置顶", "Pin"), live_id!(pin))
+    };
+    rows.extend([
+        SheetRow::Divider,
         row(
+            live_id!(changes),
             tr!("文件与改动", "Files and changes"),
             WorkAction::OpenFiles(path.clone()),
         ),
         row(
+            live_id!(branch),
             tr!("Git 历史", "Git history"),
             WorkAction::OpenGit(path.clone()),
         ),
         row(
-            tr!("工作流进度", "Workflow progress"),
+            live_id!(workflow),
+            tr!("工作流", "Workflows"),
             WorkAction::OpenWorkflows(path.clone()),
         ),
         row(
+            live_id!(archive),
             tr!("已归档会话", "Archived conversations"),
             WorkAction::OpenArchived(Some(path.clone())),
         ),
+        SheetRow::Divider,
         row(
-            tr!("重命名…", "Rename…"),
-            WorkAction::RenameProject(path.clone()),
-        ),
-        row(
-            if pinned {
-                tr!("取消置顶", "Unpin")
-            } else {
-                tr!("置顶", "Pin")
-            },
+            pin_icon,
+            pin,
             WorkAction::PinProject {
                 path: path.clone(),
                 pinned: !pinned,
             },
         ),
         row(
+            live_id!(edit),
+            tr!("重命名…", "Rename…"),
+            WorkAction::RenameProject(path.clone()),
+        ),
+        row(
+            live_id!(tray),
             tr!("归档闲置会话…", "Archive idle conversations…"),
             WorkAction::AskArchiveProject(path.clone()),
         ),
-    ];
-    if on_page {
-        rows.retain(|row| {
-            !matches!(
-                row,
-                SheetRow::Choice {
-                    action: AppAction::OpenProject(_),
-                    ..
-                }
+        SheetRow::Divider,
+        SheetRow::Command {
+            icon: live_id!(hide),
+            title: tr!("隐藏项目…", "Hide project…").to_owned(),
+            detail: tr!(
+                "只在列表里隐藏，文件和会话都保留。",
+                "Only leaves the list; files and conversations stay."
             )
-        });
-    }
-    rows.push(SheetRow::Choice {
-        title: tr!("隐藏项目…", "Hide project…").to_owned(),
-        detail: tr!(
-            "添加或移除项目只能在电脑上进行。",
-            "Projects are added and removed on the computer."
-        )
-        .to_owned(),
-        chosen: false,
-        danger: true,
-        action: AppAction::Work(WorkAction::AskHideProject(path)),
-    });
+            .to_owned(),
+            danger: true,
+            action: AppAction::Work(WorkAction::AskHideProject(path)),
+        },
+    ]);
     (name, rows)
 }

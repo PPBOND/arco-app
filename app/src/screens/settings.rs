@@ -1,19 +1,22 @@
-//! Settings, laid out like Kettu's: white group cards on a grey page, a muted heading over each
-//! and a footnote under some, rows with an icon, a title, a value and a chevron. Only what a
-//! paired phone can use is here: the connected computer with its round trip and adding
-//! another, what the computer keeps for this phone (archived conversations and hidden
-//! projects), this phone's pairing and its revocation, the interface language, how the phone
-//! reaches the computer, and the versions in use.
+//! Settings: the computer and the way to it, how the app looks and reads, what it may do with the
+//! phone, the interface language, what the computer keeps for this phone, the phone's pairing and
+//! its revocation, and the versions in use. Only what a paired phone can use is here.
 
-use arco_mobile_core::{i18n, proto::PROTOCOL_VERSION, tr, trf};
+use arco_mobile_core::{i18n, tr, trf};
 use makepad_widgets::*;
 
 use crate::{
-    kit::prompt_input::{TrayLink, latency_text},
+    kit::{
+        composer_tray::{TrayLink, latency_text},
+        controls::{StepSliderWidgetExt, SwitchWidgetRefExt},
+    },
+    platform,
+    prefs::{Appearance, Language, Pref},
+    services,
     state::{AppAction, AppState},
     style::{self, rgb, set_label},
     text,
-    workbench::{Appearance, Language, WorkAction},
+    workbench::WorkAction,
 };
 
 live_design! {
@@ -22,52 +25,28 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
+    use crate::kit::touch_scroll::*;
+    use crate::screens::threads::GroupHeading;
+    use crate::kit::controls::*;
 
-    // Kettu's settings row: a 24-unit icon column, the title with a muted line under it, a
-    // value and a chevron.
-    SettingsRow = <View> {
-        width: Fill, height: Fit
-        padding: {left: 13, right: 13, top: 10, bottom: 10}
-        spacing: 12
-        align: {y: 0.5}
-        show_bg: true
-        draw_bg: {
-            color: #00000000
-            instance hover: 0.0
-            instance down: 0.0
-            uniform press: (ARCO_PRESS)
-            fn pixel(self) -> vec4 {
-                // Pressed: a soft rounded fill inside the row, clear of the card's corners.
-                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(4.0, 3.0, self.rect_size.x - 8.0, self.rect_size.y - 6.0, 5.0);
-                sdf.fill(mix(self.color, self.press, self.down));
-                return sdf.result;
-            }
-        }
-        icon_box = <RoundedView> {
-            width: 30, height: 30
-            align: {x: 0.5, y: 0.5}
-            draw_bg: {color: (ARCO_SURFACE_MUTED), border_radius: 5.0}
-            icon = <Icon> {
-                icon_walk: { width: 16, height: 16 }
-                draw_icon: { color: (ARCO_ICON) }
-            }
-        }
+    // A row: a tile with a white symbol, the title with a muted line under it, and a value.
+    SettingsRow = <GroupRow> {
+        padding: {left: 16, right: 14, top: 9, bottom: 9}
+        spacing: 14
+        draw_bg: { inset: 60.0 }
+        tile = <SymbolTile> {}
         text_box = <View> {
-            width: Fill, height: Fit
-            flow: Down, spacing: 2
-            title = <Label> {
-                width: Fill
-                padding: 0
-                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 11.25 } }
-            }
+            width: Fill, height: Fit { min: 30 }
+            align: {y: 0.5}
+            flow: Down, spacing: 1
+            title = <LineText> {}
             subtitle_box = <View> {
                 visible: false
                 width: Fill, height: Fit
                 subtitle = <Label> {
                     width: Fill
                     padding: 0
-                    draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: (ARCO_SIZE_FACTS), line_spacing: 1.3 } }
+                    draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS), line_spacing: 1.3 } }
                 }
             }
         }
@@ -76,20 +55,17 @@ live_design! {
             width: Fit, height: Fit
             value = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_TEXT2), text_style: <ConversationBody> { font_size: (ARCO_SIZE_PILL) } }
+                draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_BODY) } }
             }
         }
         chevron = <View> {
             visible: false
             width: Fit, height: Fit
-            <Icon> {
-                icon_walk: { width: 8, height: 14 }
-                draw_icon: { svg_file: dep("crate://self/resources/icons/next.svg"), color: (ARCO_FAINT) }
-            }
+            <ChevronMark> {}
         }
     }
 
-    // A row the user taps: the pointer, Kettu's soft fill while pressed, and a chevron.
+    // A row the user taps.
     TapRow = <SettingsRow> {
         cursor: Hand
         chevron = { visible: true }
@@ -101,90 +77,110 @@ live_design! {
             }
             down = {
                 default: off
-                off = { from: {all: Forward {duration: 0.14}}, apply: { draw_bg: { down: 0.0 } } }
-                on = { from: {all: Forward {duration: 0.0}}, apply: { draw_bg: { down: 1.0 } } }
+                off = { from: {all: Forward {duration: 0.22}}, apply: { draw_bg: { down: 0.0 } } }
+                on = { from: {all: Forward {duration: 0.12}}, ease: InCubic, apply: { draw_bg: { down: 1.0 } } }
             }
         }
     }
 
-    // A language: Kettu's radio, a blue disc with a white check once chosen.
-    RadioRow = <TapRow> {
-        icon_box = { visible: false }
+    // A row that turns something on and off.
+    SwitchRow = <SettingsRow> {
+        cursor: Hand
+        switch = <Switch> {}
+    }
+
+    // One of a few choices, with a check once chosen.
+    ChoiceRow = <TapRow> {
+        padding: {left: 16, right: 14, top: 9, bottom: 9}
+        draw_bg: { inset: 16.0 }
+        tile = { visible: false }
         chevron = { visible: false }
-        radio = <View> {
-            width: 24, height: 24
+        check = <View> {
+            visible: false
+            width: Fit, height: Fit
+            <CheckMark> {}
+        }
+    }
+
+    // A heading, the card of rows, and a footnote.
+    SettingsGroup = <View> {
+        width: Fill, height: Fit
+        flow: Down
+        header = <GroupHeading> { padding: {top: 22} }
+        card = <View> {
+            width: Fill, height: Fit
+            flow: Down
+        }
+        footer_box = <View> {
+            visible: false
+            width: Fill, height: Fit
+            padding: {left: 32, right: 32, top: 7}
+            footer = <MutedText> { width: Fill }
+        }
+    }
+
+    // How a page looks in one appearance: a small drawing the user picks.
+    ThemeCard = <View> {
+        width: Fill, height: Fit
+        flow: Down, spacing: 8
+        align: {x: 0.5}
+        padding: {top: 4, bottom: 4}
+        cursor: Hand
+        art = <View> {
+            width: 62, height: 100
             show_bg: true
             draw_bg: {
+                // 0 light, 1 dark, 0.5 both halves.
+                instance night: 0.0
                 instance chosen: 0.0
-                uniform ring: (ARCO_HAIRLINE_STRONG)
-                uniform disc: (ARCO_PRIMARY)
+                uniform accent: (ARCO_PRIMARY)
+                uniform rim: (ARCO_HAIRLINE_STRONG)
                 fn pixel(self) -> vec4 {
-                    let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                    let c = self.rect_size * 0.5;
-                    if self.chosen > 0.5 {
-                        sdf.circle(c.x, c.y, 12.0);
-                        sdf.fill(self.disc);
-                        sdf.move_to(c.x - 5.0, c.y + 0.3);
-                        sdf.line_to(c.x - 1.6, c.y + 3.6);
-                        sdf.line_to(c.x + 5.0, c.y - 3.2);
-                        sdf.stroke(#FFFFFF, 0.9);
-                    } else {
-                        sdf.circle(c.x, c.y, 10.25);
-                        sdf.stroke(self.ring, 0.75);
-                    }
+                    let size = self.rect_size;
+                    let p = self.pos * size;
+                    let night = mix(step(0.75, self.night), step(size.x * 0.5, p.x), step(0.25, self.night) * step(self.night, 0.75));
+                    let page = mix(#F2F2F7, #000000, night);
+                    let card = mix(#FFFFFF, #2C2C2E, night);
+                    let line = mix(#D1D1D6, #48484A, night);
+                    let sdf = Sdf2d::viewport(p);
+                    sdf.box(2.0, 2.0, size.x - 4.0, size.y - 4.0, 6.0);
+                    sdf.fill_keep(page);
+                    sdf.stroke(mix(self.rim, self.accent, self.chosen), mix(0.4, 1.2, self.chosen));
+                    sdf.box(9.0, 13.0, 24.0, 5.0, 1.2);
+                    sdf.fill(mix(#000000, #FFFFFF, night));
+                    sdf.box(9.0, 24.0, size.x - 18.0, 25.0, 3.0);
+                    sdf.fill(card);
+                    sdf.box(13.0, 29.0, 9.0, 9.0, 1.4);
+                    sdf.fill(#xD97757);
+                    sdf.rect(26.0, 30.0, 20.0, 2.5);
+                    sdf.rect(26.0, 35.5, 14.0, 2.0);
+                    sdf.rect(13.0, 43.0, size.x - 26.0, 1.0);
+                    sdf.fill(line);
+                    sdf.box(9.0, 54.0, size.x - 18.0, 16.0, 3.0);
+                    sdf.fill(card);
+                    sdf.box(13.0, 58.0, 9.0, 8.0, 1.4);
+                    sdf.fill(#x007AFF);
+                    sdf.rect(26.0, 59.0, 18.0, 2.5);
+                    sdf.rect(26.0, 63.5, 12.0, 2.0);
+                    sdf.fill(line);
+                    sdf.box(9.0, size.y - 21.0, size.x - 18.0, 10.0, 2.5);
+                    sdf.fill(card);
                     return sdf.result;
                 }
             }
         }
+        name = <Label> {
+            padding: 0
+            draw_text: { color: (ARCO_TEXT), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
+        }
+        mark = <Symbol> { icon_walk: { width: 24, height: 24 } }
     }
 
-    // Kettu's settings group: a muted heading, the card of rows, and a footnote.
-    SettingsGroup = <View> {
-        width: Fill, height: Fit
-        flow: Down
-        header = <View> {
-            width: Fill, height: Fit
-            padding: {left: 6, right: 6, bottom: 7}
-            text = <Label> {
-                width: Fill
-                padding: 0
-                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_SECTION) } }
-            }
-        }
-        card = <GroupCard> {}
-        footer_box = <View> {
-            visible: false
-            width: Fill, height: Fit
-            padding: {left: 8, right: 8, top: 7}
-            footer = <Label> {
-                width: Fill
-                padding: 0
-                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_FACTS), line_spacing: 1.3 } }
-            }
-        }
-    }
-
-    // A hidden project, under a hairline, with Kettu's blue text action to show it again.
-    HiddenRow = <View> {
+    // A hidden project, with a word that shows it again.
+    HiddenRow = <SettingsRow> {
         visible: false
-        width: Fill, height: Fit
-        flow: Down
-        <RowDivider> {}
-        <SettingsRow> {
-            icon_box = { icon = {
-                icon_walk: { width: 18, height: 14 }
-                draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg") }
-            } }
-            show = <MiniButton> {
-                draw_text: {
-                    color: (ARCO_PRIMARY)
-                    color_hover: (ARCO_PRIMARY)
-                    color_down: (ARCO_PRIMARY_INK)
-                    color_focus: (ARCO_PRIMARY)
-                    text_style: <THEME_FONT_BOLD> { font_size: (ARCO_SIZE_FACTS) }
-                }
-            }
-        }
+        tile = { draw_bg: { color: (ARCO_GRAY) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/hide.svg") } } }
+        show = <MiniButton> {}
     }
 
     pub SettingsScreen = {{SettingsScreen}} {
@@ -192,158 +188,163 @@ live_design! {
         flow: Down
         show_bg: true
         draw_bg: { color: (ARCO_DESK) }
-        scroll = <ScrollYView> {
+        scroll = <TouchPage> {
             width: Fill, height: Fill
-            flow: Down, spacing: 20
-            padding: {left: 16, right: 16, top: 14, bottom: 36}
-            computer = <SettingsGroup> {
-                card = {
-                    host = <SettingsRow> {
-                        icon_box = { icon = {
-                            icon_walk: { width: 20, height: 17 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/computer.svg"), color: (ARCO_TEXT) }
-                        } }
-                        status = <View> {
-                            width: Fit, height: Fit
-                            spacing: 6
-                            align: {y: 0.5}
-                            status_dot = <SignalDot> { width: 7, height: 7 }
-                            status_text = <Label> {
-                                padding: 0
-                                draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_FACTS) } }
-                            }
-                            // Kettu's route tag: the round trip while online.
-                            latency_tag = <View> {
-                                visible: false
-                                width: Fit, height: Fit
-                                padding: {left: 6, right: 6, top: 2, bottom: 2}
-                                show_bg: true
-                                draw_bg: {
-                                    color: (ARCO_SUBTLE)
-                                    fn pixel(self) -> vec4 {
-                                        let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                                        sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 3.0);
-                                        sdf.fill(self.color);
-                                        return sdf.result;
-                                    }
+            content = {
+                padding: {top: 0, bottom: 40}
+                // The computer: what it is, how it is reached, and the way to another one.
+                computer = <SettingsGroup> {
+                    header = { visible: false }
+                    margin: {top: 10}
+                    card = {
+                        host = <TapRow> {
+                            padding: {left: 16, right: 14, top: 14, bottom: 14}
+                            draw_bg: { last: 0.0, inset: 86.0 }
+                            tile = {
+                                width: 56, height: 56
+                                draw_bg: { corner: 15.0, color: (ARCO_BLUE) }
+                                icon = {
+                                    icon_walk: { width: 34, height: 34 }
+                                    draw_icon: { svg_file: dep("crate://self/resources/icons/computer.svg") }
                                 }
-                                latency = <Label> {
+                            }
+                            text_box = { title = { draw_text: { text_style: <ArcoStrong> { font_size: 14.25 } } } }
+                        }
+                        route = <SettingsRow> {
+                            draw_bg: { first: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_GREEN) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/signal.svg") } } }
+                            status = <View> {
+                                width: Fit, height: Fit
+                                spacing: 6
+                                align: {y: 0.5}
+                                status_dot = <SignalDot> { width: 8, height: 8 }
+                                status_text = <Label> {
                                     padding: 0
-                                    draw_text: { color: (ARCO_TEXT2), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG) } }
+                                    draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_PILL) } }
                                 }
                             }
                         }
                     }
-                    <RowDivider> {}
-                    add_host = <TapRow> {
-                        icon_box = { icon = {
-                            icon_walk: { width: 18, height: 18 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/add.svg"), color: (ARCO_PRIMARY) }
-                        } }
-                        text_box = { title = { draw_text: { color: (ARCO_PRIMARY) } } }
+                }
+                look = <SettingsGroup> {
+                    card = {
+                        <GroupRow> {
+                            padding: {left: 12, right: 12, top: 14, bottom: 12}
+                            draw_bg: { last: 0.0 }
+                            light_theme = <ThemeCard> {}
+                            dark_theme = <ThemeCard> { art = { draw_bg: { night: 1.0 } } }
+                            auto_theme = <ThemeCard> { art = { draw_bg: { night: 0.5 } } }
+                        }
+                        // The size of a conversation's text, between a small and a large letter.
+                        size_row = <GroupRow> {
+                            flow: Down, spacing: 2
+                            padding: {left: 16, right: 16, top: 12, bottom: 8}
+                            draw_bg: { first: 0.0 }
+                            <View> {
+                                width: Fill, height: Fit
+                                align: {y: 0.5}
+                                size_title = <LineText> {}
+                                size_value = <Label> {
+                                    padding: 0
+                                    draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_PILL) } }
+                                }
+                            }
+                            <View> {
+                                width: Fill, height: Fit
+                                spacing: 8
+                                align: {y: 0.5}
+                                <Label> {
+                                    padding: 0, text: "A"
+                                    draw_text: { color: (ARCO_TEXT), text_style: <ArcoRegular> { font_size: 10.5 } }
+                                }
+                                size = <StepSlider> { steps: 5 }
+                                <Label> {
+                                    padding: 0, text: "A"
+                                    draw_text: { color: (ARCO_TEXT), text_style: <ArcoRegular> { font_size: 17.0 } }
+                                }
+                            }
+                        }
                     }
                 }
-            }
-            // What the computer keeps for this phone, its usage first as in Kettu's "On your
-            // computer".
-            on_host = <SettingsGroup> {
-                card = {
-                    usage = <TapRow> {
-                        icon_box = { icon = {
-                            icon_walk: { width: 20, height: 20 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/usage.svg") }
-                        } }
-                    }
-                    <RowDivider> {}
-                    archived = <TapRow> {
-                        icon_box = { icon = {
-                            icon_walk: { width: 20, height: 18 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/archive.svg") }
-                        } }
-                    }
-                    h0 = <HiddenRow> {}
-                    h1 = <HiddenRow> {}
-                    h2 = <HiddenRow> {}
-                    h3 = <HiddenRow> {}
-                    h4 = <HiddenRow> {}
-                    h5 = <HiddenRow> {}
-                }
-            }
-            phone = <SettingsGroup> {
-                card = {
-                    device = <SettingsRow> {
-                        icon_box = { icon = {
-                            icon_walk: { width: 12, height: 20 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/phone.svg") }
-                        } }
-                    }
-                    <RowDivider> {}
-                    pairing = <SettingsRow> {
-                        icon_box = { icon = {
-                            icon_walk: { width: 16, height: 20 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/lock.svg") }
-                        } }
-                    }
-                    <RowDivider> {}
-                    revoke = <TapRow> {
-                        chevron = { visible: false }
-                        icon_box = { icon = {
-                            icon_walk: { width: 18, height: 18 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/remove.svg"), color: (ARCO_DANGER) }
-                        } }
-                        text_box = { title = { draw_text: { color: (ARCO_DANGER) } } }
+                phone_use = <SettingsGroup> {
+                    card = {
+                        notify = <SwitchRow> {
+                            draw_bg: { last: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_RED) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/bell.svg") } } }
+                        }
+                        lock = <SwitchRow> {
+                            draw_bg: { first: 0.0, last: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_GREEN) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/lock.svg") } } }
+                        }
+                        haptics = <SwitchRow> {
+                            draw_bg: { first: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_PURPLE) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/touch.svg") } } }
+                        }
                     }
                 }
-            }
-            appearance = <SettingsGroup> {
-                card = {
-                    auto_theme = <RadioRow> {}
-                    <RowDivider> { margin: {left: 14} }
-                    light_theme = <RadioRow> {}
-                    <RowDivider> { margin: {left: 14} }
-                    dark_theme = <RadioRow> {}
-                }
-            }
-            language = <SettingsGroup> {
-                card = {
-                    system = <RadioRow> {}
-                    <RowDivider> { margin: {left: 14} }
-                    chinese = <RadioRow> {}
-                    <RowDivider> { margin: {left: 14} }
-                    english = <RadioRow> {}
-                }
-            }
-            connection = <SettingsGroup> {
-                card = {
-                    route = <SettingsRow> {
-                        icon_box = { icon = {
-                            icon_walk: { width: 18, height: 17 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/signal.svg") }
-                        } }
+                language = <SettingsGroup> {
+                    card = {
+                        system = <ChoiceRow> { draw_bg: { last: 0.0 } }
+                        chinese = <ChoiceRow> { draw_bg: { first: 0.0, last: 0.0 } }
+                        english = <ChoiceRow> { draw_bg: { first: 0.0 } }
                     }
                 }
-            }
-            about = <SettingsGroup> {
-                card = {
-                    app = <SettingsRow> {
-                        icon_box = { icon = {
-                            icon_walk: { width: 20, height: 20 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/info.svg") }
-                        } }
+                // What the computer keeps for this phone.
+                on_host = <SettingsGroup> {
+                    card = {
+                        usage = <TapRow> {
+                            draw_bg: { last: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_INDIGO) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/usage.svg") } } }
+                        }
+                        changes = <TapRow> {
+                            draw_bg: { first: 0.0, last: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_ORANGE) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/changes.svg") } } }
+                        }
+                        archived = <TapRow> {
+                            draw_bg: { first: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_TEAL) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/archive.svg") } } }
+                        }
+                        h0 = <HiddenRow> { draw_bg: { first: 0.0, last: 0.0 } }
+                        h1 = <HiddenRow> { draw_bg: { first: 0.0, last: 0.0 } }
+                        h2 = <HiddenRow> { draw_bg: { first: 0.0, last: 0.0 } }
+                        h3 = <HiddenRow> { draw_bg: { first: 0.0, last: 0.0 } }
+                        h4 = <HiddenRow> { draw_bg: { first: 0.0, last: 0.0 } }
+                        h5 = <HiddenRow> { draw_bg: { first: 0.0, last: 0.0 } }
                     }
-                    <RowDivider> {}
-                    protocol = <SettingsRow> {
-                        icon_box = { icon = {
-                            icon_walk: { width: 18, height: 18 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/spark.svg") }
-                        } }
+                }
+                phone = <SettingsGroup> {
+                    card = {
+                        device = <SettingsRow> {
+                            draw_bg: { last: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_GRAY) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/phone.svg") } } }
+                        }
+                        pairing = <SettingsRow> {
+                            draw_bg: { first: 0.0, last: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_BLUE) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/link.svg") } } }
+                        }
+                        revoke = <TapRow> {
+                            draw_bg: { first: 0.0 }
+                            chevron = { visible: false }
+                            tile = { draw_bg: { color: (ARCO_RED) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/remove.svg") } } }
+                            text_box = { title = { draw_text: { color: (ARCO_DANGER) } } }
+                        }
                     }
-                    <RowDivider> {}
-                    host_app = <SettingsRow> {
-                        icon_box = { icon = {
-                            icon_walk: { width: 20, height: 17 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/computer.svg") }
-                        } }
+                }
+                about = <SettingsGroup> {
+                    card = {
+                        app = <SettingsRow> {
+                            draw_bg: { last: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_GRAY) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/info.svg") } } }
+                        }
+                        host_app = <SettingsRow> {
+                            draw_bg: { first: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_GRAY) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/computer.svg") } } }
+                        }
+                        crash = <TapRow> {
+                            visible: false
+                            draw_bg: { first: 0.0 }
+                            tile = { draw_bg: { color: (ARCO_ORANGE) }, icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/alert.svg") } } }
+                        }
                     }
                 }
             }
@@ -355,9 +356,20 @@ const HIDDEN_SLOTS: usize = 6;
 const HIDDEN_IDS: [&[LiveId]; HIDDEN_SLOTS] =
     [ids!(h0), ids!(h1), ids!(h2), ids!(h3), ids!(h4), ids!(h5)];
 
-/// Room the rows' text leaves for a title on one line: the page's and the card's padding, the
-/// icon column and its gap, and a value or action beside it.
-const TITLE_MARGIN: f64 = 32.0 + 28.0 + 36.0;
+const THEMES: [(&[LiveId], Appearance); 3] = [
+    (ids!(light_theme), Appearance::Light),
+    (ids!(dark_theme), Appearance::Dark),
+    (ids!(auto_theme), Appearance::System),
+];
+
+const LANGUAGES: [(&[LiveId], Language); 3] = [
+    (ids!(system), Language::System),
+    (ids!(chinese), Language::Chinese),
+    (ids!(english), Language::English),
+];
+
+/// What is beside the title of a row: the margins of the card, its padding, the tile and the gap.
+const TITLE_MARGIN: f64 = 32.0 + 30.0 + 44.0;
 
 #[derive(Live, LiveHook, Widget)]
 pub struct SettingsScreen {
@@ -370,9 +382,6 @@ pub struct SettingsScreen {
     /// again while they stay.
     #[rust]
     filled: Option<(u64, u64, i64)>,
-    /// The phone prefers English, asked once: on Android it is a call into Java.
-    #[rust]
-    system_english: Option<bool>,
 }
 
 impl Widget for SettingsScreen {
@@ -381,48 +390,11 @@ impl Widget for SettingsScreen {
         let Event::Actions(actions) = event else {
             return;
         };
-        let tapped = |view: ViewRef| view.finger_up(actions).is_some_and(|up| up.was_tap());
+        let Some(state) = scope.data.get::<AppState>() else {
+            return;
+        };
         let mut intents = Vec::new();
-        for (id, mode) in [
-            (ids!(auto_theme), Appearance::System),
-            (ids!(light_theme), Appearance::Light),
-            (ids!(dark_theme), Appearance::Dark),
-        ] {
-            if tapped(self.view(id)) {
-                intents.push(AppAction::Work(WorkAction::SetAppearance(mode)));
-            }
-        }
-        for (id, language) in [
-            (ids!(system), Language::System),
-            (ids!(chinese), Language::Chinese),
-            (ids!(english), Language::English),
-        ] {
-            if tapped(self.view(id)) {
-                intents.push(AppAction::Work(WorkAction::SetLanguage(language)));
-            }
-        }
-        if tapped(self.view(ids!(revoke)))
-            && let Some(active) = scope.data.get::<AppState>().and_then(|s| s.active.as_ref())
-        {
-            // The same question and steps as removing the computer from the list.
-            intents.push(AppAction::AskRemoveHost(active.record.id.clone()));
-        }
-        if tapped(self.view(ids!(usage))) {
-            intents.push(AppAction::Work(WorkAction::OpenUsage));
-        }
-        if tapped(self.view(ids!(archived))) {
-            intents.push(AppAction::Work(WorkAction::OpenArchived(None)));
-        }
-        if tapped(self.view(ids!(add_host))) {
-            intents.push(AppAction::AddHost);
-        }
-        for (slot, id) in HIDDEN_IDS.iter().enumerate() {
-            if self.view(id).button(ids!(show)).clicked(actions)
-                && let Some(path) = self.hidden.get(slot)
-            {
-                intents.push(AppAction::Work(WorkAction::ShowProject(path.clone())));
-            }
-        }
+        self.collect(actions, state, &mut intents);
         for intent in intents {
             cx.widget_action(self.widget_uid(), &scope.path, intent);
         }
@@ -447,6 +419,7 @@ impl Widget for SettingsScreen {
 
 /// One row's text: its title, the muted line under it and the value on the right; empty
 /// parts hide.
+#[derive(Default)]
 struct RowText<'a> {
     title: &'a str,
     subtitle: &'a str,
@@ -472,92 +445,259 @@ fn fill_group(cx: &mut Cx, group: &ViewRef, header: &str, footer: &str) {
 }
 
 impl SettingsScreen {
+    fn collect(&self, actions: &Actions, state: &AppState, intents: &mut Vec<AppAction>) {
+        let tapped = |id: &[LiveId]| {
+            self.view(id)
+                .finger_up(actions)
+                .is_some_and(|up| up.was_tap())
+        };
+        let prefs = &state.work.prefs;
+        for (id, appearance) in THEMES {
+            if tapped(id) {
+                intents.push(AppAction::Set(Pref::Appearance(appearance)));
+            }
+        }
+        for (id, language) in LANGUAGES {
+            if tapped(id) {
+                intents.push(AppAction::Set(Pref::Language(language)));
+            }
+        }
+        if let Some(size) = self.step_slider(ids!(size)).moved(actions) {
+            intents.push(AppAction::Set(Pref::TextSize(size)));
+        }
+        for (id, change) in [
+            (ids!(notify), Pref::Notify(!prefs.notify)),
+            (ids!(lock), Pref::Lock(!prefs.lock)),
+            (ids!(haptics), Pref::Haptics(!prefs.haptics)),
+        ] {
+            if tapped(id) {
+                intents.push(AppAction::Set(change));
+            }
+        }
+        if tapped(ids!(host)) {
+            intents.push(AppAction::OpenHosts);
+        }
+        if tapped(ids!(revoke))
+            && let Some(active) = state.active.as_ref()
+        {
+            // The same question and steps as removing the computer from the list.
+            intents.push(AppAction::AskRemoveHost(active.record.id.clone()));
+        }
+        if tapped(ids!(crash))
+            && let Some(report) = state.exit_report.as_ref()
+        {
+            intents.push(AppAction::CopyText(report.text.clone()));
+        }
+        for (id, action) in [
+            (ids!(usage), WorkAction::OpenUsage),
+            (ids!(changes), WorkAction::OpenChanges),
+            (ids!(archived), WorkAction::OpenArchived(None)),
+        ] {
+            if tapped(id) {
+                intents.push(AppAction::Work(action));
+            }
+        }
+        for (slot, id) in HIDDEN_IDS.iter().enumerate() {
+            if self.view(id).button(ids!(show)).clicked(actions)
+                && let Some(path) = self.hidden.get(slot)
+            {
+                intents.push(AppAction::Work(WorkAction::ShowProject(path.clone())));
+            }
+        }
+    }
+
     fn fill(&mut self, cx: &mut Cx2d, state: &AppState, width: f64) {
         let columns = text::columns(width - TITLE_MARGIN, 12.0);
         self.fill_computer(cx, state, columns);
-        self.fill_on_host(cx, state, columns);
-        self.fill_phone(cx, state, columns);
-        fill_group(cx, &self.view(ids!(appearance)), tr!("外观", "Appearance"), "");
-        for (id, mode, title) in [
-            (ids!(auto_theme), Appearance::System, tr!("跟随系统", "System")),
-            (ids!(light_theme), Appearance::Light, tr!("浅色", "Light")),
-            (ids!(dark_theme), Appearance::Dark, tr!("深色", "Dark")),
-        ] {
-            let row = self.view(id);
-            fill_row(cx, &row, RowText { title, subtitle: "", value: "" });
-            let chosen = f64::from(state.work.appearance == mode);
-            row.view(ids!(radio))
-                .apply_over(cx, live! { draw_bg: { chosen: (chosen) } });
-        }
+        self.fill_look(cx, state);
+        self.fill_phone_use(cx, state);
         self.fill_language(cx, state);
-        self.fill_connection(cx, state, columns);
+        self.fill_on_host(cx, state);
+        self.fill_phone(cx, state, columns);
         self.fill_about(cx, state);
     }
 
-    /// The connected computer, its connection and round trip like Kettu's host row, and adding
-    /// another.
+    /// The connected computer, and how this phone reaches it: through its relay or straight to
+    /// its address, with the round trip.
     fn fill_computer(&mut self, cx: &mut Cx, state: &AppState, columns: usize) {
-        fill_group(cx, &self.view(ids!(computer)), tr!("电脑", "Computer"), "");
+        fill_group(cx, &self.view(ids!(computer)), "", "");
         let record = state.active.as_ref().map(|active| &active.record);
         let session = state.session();
-        let info = session.and_then(|session| session.info());
         let link = session.map_or(TrayLink::Offline, |session| TrayLink::of(session.link()));
-        let latency = session
-            .and_then(|session| session.latency_ms())
-            .filter(|_| link == TrayLink::Online);
-        // The status, and the round trip's tag after it, take columns from the name.
-        let status_columns = if latency.is_some() { 14 } else { 8 };
-        let name = record.map_or_else(
-            || tr!("未连接", "Not connected").to_owned(),
-            |record| text::one_line(&record.label, columns.saturating_sub(status_columns)),
+        let system = session.and_then(|session| session.info()).map_or_else(
+            || tr!("切换或添加电脑", "Switch or add computers").to_owned(),
+            |info| format!("Arco {} · {}", info.version, platform_name(&info.platform)),
         );
-        let subtitle = info.map_or_else(String::new, |info| {
-            trf!(
-                "Arco {} · {}",
-                "Arco {} · {}",
-                info.version,
-                platform_name(&info.platform)
-            )
-        });
         fill_row(
             cx,
             &self.view(ids!(host)),
             RowText {
-                title: &name,
-                subtitle: &subtitle,
-                value: "",
+                title: record.map_or(tr!("未连接", "Not connected"), |record| {
+                    record.label.as_str()
+                }),
+                subtitle: &system,
+                ..Default::default()
             },
         );
-        let relay = record.is_some_and(|record| record.relay.is_some());
-        let (label, dot) = link_status(link, relay);
-        set_label(cx, &self.label(ids!(host.status_text)), label);
-        let hollow = if link == TrayLink::Offline { 1.0 } else { 0.0 };
-        let dot = rgb(dot);
-        self.view(ids!(host.status_dot))
-            .apply_over(cx, live! { draw_bg: { color: (dot), hollow: (hollow) } });
-        let tag = self.view(ids!(host.latency_tag));
-        tag.set_visible(cx, latency.is_some());
-        if let Some(ms) = latency {
-            let (ink, fill) = latency_tone(ms);
-            let (ink, fill) = (rgb(ink), rgb(fill));
-            tag.apply_over(cx, live! { draw_bg: { color: (fill) } });
-            let tag_text = self.label(ids!(host.latency));
-            tag_text.apply_over(cx, live! { draw_text: { color: (ink) } });
-            set_label(cx, &tag_text, &latency_text(ms));
-        }
+        let route = record.map(super::hosts::route_text).unwrap_or_default();
         fill_row(
             cx,
-            &self.view(ids!(add_host)),
+            &self.view(ids!(route)),
             RowText {
-                title: tr!("添加电脑…", "Add a computer…"),
-                subtitle: "",
-                value: "",
+                title: tr!("连接方式", "Connection"),
+                subtitle: &text::one_line(&route, columns.saturating_sub(6).max(12)),
+                ..Default::default()
             },
         );
+        let (label, dot) = link_status(link);
+        let latency = session
+            .and_then(|session| session.latency_ms())
+            .filter(|_| link == TrayLink::Online);
+        let label = latency.map_or_else(|| label.to_owned(), latency_text);
+        set_label(cx, &self.label(ids!(status_text)), &label);
+        let hollow = f64::from(link == TrayLink::Offline);
+        let dot = rgb(dot);
+        self.view(ids!(status_dot))
+            .apply_over(cx, live! { draw_bg: { color: (dot), hollow: (hollow) } });
     }
 
-    /// What the computer keeps for this phone: archived conversations and hidden projects.
-    fn fill_on_host(&mut self, cx: &mut Cx, state: &AppState, columns: usize) {
+    fn fill_look(&mut self, cx: &mut Cx, state: &AppState) {
+        fill_group(cx, &self.view(ids!(look)), tr!("外观", "Appearance"), "");
+        for (id, appearance) in THEMES {
+            let card = self.view(id);
+            let chosen = state.work.prefs.appearance == appearance;
+            let title = match appearance {
+                Appearance::Light => tr!("浅色", "Light"),
+                Appearance::Dark => tr!("深色", "Dark"),
+                Appearance::System => tr!("跟随系统", "Automatic"),
+            };
+            set_label(cx, &card.label(ids!(name)), title);
+            let amount = f64::from(chosen);
+            card.view(ids!(art))
+                .apply_over(cx, live! { draw_bg: { chosen: (amount) } });
+            let (symbol, color) = if chosen {
+                (live_id!(done), style::BLUE)
+            } else {
+                (live_id!(pending), style::DISABLED)
+            };
+            style::set_symbol(cx, &card.widget(ids!(mark)), symbol, rgb(color));
+        }
+        let size = state.work.prefs.text_size;
+        set_label(
+            cx,
+            &self.label(ids!(size_title)),
+            tr!("会话文字大小", "Conversation text size"),
+        );
+        let name = match size {
+            0 => tr!("小", "Small"),
+            1 => tr!("较小", "Smaller"),
+            2 => tr!("标准", "Default"),
+            3 => tr!("大", "Large"),
+            _ => tr!("特大", "Larger"),
+        };
+        set_label(cx, &self.label(ids!(size_value)), name);
+        self.step_slider(ids!(size)).set(cx, size);
+    }
+
+    /// What the app may do with the phone; a phone that cannot has no row for it.
+    fn fill_phone_use(&mut self, cx: &mut Cx, state: &AppState) {
+        let offered = services::offered();
+        let prefs = &state.work.prefs;
+        fill_group(
+            cx,
+            &self.view(ids!(phone_use)),
+            tr!("手机", "Phone"),
+            if offered.notices {
+                tr!(
+                    "离开应用后，只要还有会话在进行，Arco 就保持连接，并在完成、失败或等你处理时通知。",
+                    "While a conversation runs, Arco stays connected in the background and tells you when it finishes, fails or waits for you."
+                )
+            } else {
+                ""
+            },
+        );
+        let rows = [
+            (
+                ids!(notify),
+                offered.notices,
+                prefs.notify,
+                tr!("通知", "Notifications"),
+                "",
+            ),
+            (
+                ids!(lock),
+                offered.lock,
+                prefs.lock,
+                tr!("应用锁", "App lock"),
+                tr!(
+                    "打开时验证指纹、面容或锁屏密码",
+                    "Asks for your fingerprint, face or screen lock"
+                ),
+            ),
+            (
+                ids!(haptics),
+                offered.haptics,
+                prefs.haptics,
+                tr!("触感反馈", "Haptic feedback"),
+                "",
+            ),
+        ];
+        let shown: Vec<_> = rows
+            .iter()
+            .filter(|(_, offered, ..)| *offered)
+            .map(|(id, ..)| *id)
+            .collect();
+        self.view(ids!(phone_use))
+            .set_visible(cx, !shown.is_empty());
+        for (id, offered, on, title, subtitle) in rows {
+            let row = self.view(id);
+            row.set_visible(cx, offered);
+            fill_row(
+                cx,
+                &row,
+                RowText {
+                    title,
+                    subtitle,
+                    ..Default::default()
+                },
+            );
+            row.switch(ids!(switch)).set(cx, on);
+            let (first, last) = (shown.first() == Some(&id), shown.last() == Some(&id));
+            style::place_in_group(cx, &self.widget(id), first, last);
+        }
+    }
+
+    /// The interface language. Each keeps its own name in both interfaces, so it can be found
+    /// in either.
+    fn fill_language(&mut self, cx: &mut Cx, state: &AppState) {
+        fill_group(cx, &self.view(ids!(language)), tr!("语言", "Language"), "");
+        // Asked again on every fill: the phone's language can change while the app runs.
+        let english = platform::preferred_language().is_some_and(|tag| i18n::tag_is_english(&tag));
+        let system = if english { "English" } else { "简体中文" };
+        for (id, language) in LANGUAGES {
+            let row = self.view(id);
+            let (title, value) = match language {
+                Language::System => (tr!("跟随系统", "Automatic"), system),
+                Language::Chinese => ("简体中文", ""),
+                Language::English => ("English", ""),
+            };
+            fill_row(
+                cx,
+                &row,
+                RowText {
+                    title,
+                    value,
+                    ..Default::default()
+                },
+            );
+            row.view(ids!(check))
+                .set_visible(cx, state.work.prefs.language == language);
+        }
+    }
+
+    /// What the computer keeps for this phone: its limits, uncommitted changes, archived
+    /// conversations and hidden projects.
+    fn fill_on_host(&mut self, cx: &mut Cx, state: &AppState) {
         let hidden: Vec<(String, String)> = state.session().map_or_else(Vec::new, |session| {
             session
                 .projects
@@ -587,40 +727,38 @@ impl SettingsScreen {
             tr!("在这台电脑上", "On this computer"),
             &footer,
         );
-        fill_row(
-            cx,
-            &self.view(ids!(usage)),
-            RowText {
-                title: tr!("用量", "Usage"),
-                subtitle: tr!("各智能体的额度", "Each agent's limits"),
-                value: "",
-            },
-        );
-        fill_row(
-            cx,
-            &self.view(ids!(archived)),
-            RowText {
-                title: tr!("已归档会话", "Archived conversations"),
-                subtitle: "",
-                value: "",
-            },
-        );
+        for (id, title) in [
+            (ids!(usage), tr!("用量", "Usage")),
+            (ids!(changes), tr!("未提交的改动", "Uncommitted changes")),
+            (ids!(archived), tr!("已归档会话", "Archived conversations")),
+        ] {
+            fill_row(
+                cx,
+                &self.view(id),
+                RowText {
+                    title,
+                    ..Default::default()
+                },
+            );
+        }
         self.hidden = hidden.iter().map(|(path, _)| path.clone()).collect();
+        let shown = hidden.len().min(HIDDEN_SLOTS);
+        style::place_in_group(cx, &self.widget(ids!(archived)), false, shown == 0);
         for (slot, id) in HIDDEN_IDS.iter().enumerate() {
             let row = self.view(id);
-            row.set_visible(cx, slot < hidden.len());
+            row.set_visible(cx, slot < shown);
             if let Some((_, name)) = hidden.get(slot) {
-                let title = text::one_line(name, columns.saturating_sub(6));
                 fill_row(
                     cx,
                     &row,
                     RowText {
-                        title: &title,
-                        subtitle: tr!("已隐藏", "Hidden"),
-                        value: "",
+                        title: name,
+                        subtitle: tr!("已隐藏的项目", "Hidden project"),
+                        ..Default::default()
                     },
                 );
                 style::set_button(cx, &row.button(ids!(show)), tr!("显示", "Show"));
+                style::place_in_group(cx, &self.widget(id), false, slot + 1 == shown);
             }
         }
     }
@@ -630,10 +768,10 @@ impl SettingsScreen {
         fill_group(
             cx,
             &self.view(ids!(phone)),
-            tr!("这台手机", "This phone"),
+            tr!("配对", "Pairing"),
             tr!(
-                "配对的手机只能查看和撤销它自己；其他设备请在电脑的「远程访问」里管理。",
-                "A paired phone sees and revokes only itself; manage other devices under Remote access on the computer."
+                "手机只能查看和撤销它自己；其他设备在电脑的「远程访问」里管理。",
+                "A phone sees and revokes only itself; manage other devices under Remote access on the computer."
             ),
         );
         let record = state.active.as_ref().map(|active| &active.record);
@@ -648,39 +786,33 @@ impl SettingsScreen {
             cx,
             &self.view(ids!(device)),
             RowText {
-                title: tr!("名称", "Name"),
-                subtitle: "",
+                title: tr!("这台手机", "This phone"),
                 value: &text::one_line(&name, (columns / 2).max(8)),
+                ..Default::default()
             },
         );
         let (value, subtitle) = match (listed, device) {
-            (Some(listed), _) => {
-                let seen = listed
+            (Some(listed), _) => (
+                super::ago(listed.created_at),
+                listed
                     .last_seen_at
                     .map(super::ago)
                     .filter(|seen| !seen.is_empty())
-                    .unwrap_or_else(|| tr!("未知", "unknown").to_owned());
-                (
-                    super::ago(listed.created_at),
-                    trf!("最近连接：{seen}", "Last connected {seen}"),
-                )
-            }
+                    .map(|seen| trf!("最近连接：{seen}", "Last connected {seen}"))
+                    .unwrap_or_default(),
+            ),
             (None, Some(device)) if device.loading => (
                 String::new(),
                 tr!("正在向电脑查询…", "Asking the computer…").to_owned(),
             ),
-            (None, Some(device)) if device.error.is_some() => {
-                (String::new(), device.error.clone().unwrap_or_default())
-            }
-            _ => (String::new(), String::new()),
+            (None, Some(device)) => (String::new(), device.error.clone().unwrap_or_default()),
+            (None, None) => (String::new(), String::new()),
         };
-        let host = record.map_or("", |record| record.label.as_str());
-        let title = trf!("已与 {host} 配对", "Paired with {host}");
         fill_row(
             cx,
             &self.view(ids!(pairing)),
             RowText {
-                title: &text::one_line(&title, columns),
+                title: tr!("配对时间", "Paired"),
                 subtitle: &subtitle,
                 value: &value,
             },
@@ -690,92 +822,13 @@ impl SettingsScreen {
             &self.view(ids!(revoke)),
             RowText {
                 title: tr!("撤销这台手机的配对…", "Revoke this phone…"),
-                subtitle: "",
-                value: "",
+                ..Default::default()
             },
         );
     }
 
-    /// The interface language as Kettu's radio rows. Each language keeps its own name in
-    /// both interfaces, so it can be found in either.
-    fn fill_language(&mut self, cx: &mut Cx, state: &AppState) {
-        fill_group(
-            cx,
-            &self.view(ids!(language)),
-            tr!("语言", "Language"),
-            tr!(
-                "立即生效，下次打开也保持。智能体的回答和文件名按电脑发来的原样显示。",
-                "Applies now and stays. Agent replies and file names show as the computer sends them."
-            ),
-        );
-        let english = *self.system_english.get_or_insert_with(|| {
-            crate::platform::preferred_language().is_some_and(|tag| i18n::tag_is_english(&tag))
-        });
-        let system = if english { "English" } else { "简体中文" };
-        let system_note = trf!("当前系统语言：{system}", "System language: {system}");
-        for (id, language, title, subtitle) in [
-            (
-                ids!(system),
-                Language::System,
-                tr!("跟随系统", "Follow the system"),
-                system_note.as_str(),
-            ),
-            (
-                ids!(chinese),
-                Language::Chinese,
-                "简体中文",
-                tr!("", "Chinese, Simplified"),
-            ),
-            (ids!(english), Language::English, "English", tr!("英语", "")),
-        ] {
-            let row = self.view(id);
-            fill_row(
-                cx,
-                &row,
-                RowText {
-                    title,
-                    subtitle,
-                    value: "",
-                },
-            );
-            let chosen = if state.work.language == language {
-                1.0
-            } else {
-                0.0
-            };
-            row.view(ids!(radio))
-                .apply_over(cx, live! { draw_bg: { chosen: (chosen) } });
-        }
-    }
-
-    /// How this phone reaches the computer: through its relay, or straight to its address.
-    fn fill_connection(&mut self, cx: &mut Cx, state: &AppState, columns: usize) {
-        fill_group(
-            cx,
-            &self.view(ids!(connection)),
-            tr!("连接", "Connection"),
-            "",
-        );
-        let record = state.active.as_ref().map(|active| &active.record);
-        let (value, origin) = match record {
-            Some(record) if record.relay.is_some() => {
-                (tr!("中继", "Relay"), record.origin.to_string())
-            }
-            Some(record) => (tr!("直连", "Direct"), record.origin.to_string()),
-            None => (tr!("未连接", "Not connected"), String::new()),
-        };
-        fill_row(
-            cx,
-            &self.view(ids!(route)),
-            RowText {
-                title: tr!("连接方式", "Route"),
-                subtitle: &text::one_line(&origin, columns + 6),
-                value,
-            },
-        );
-    }
-
-    /// The versions of this app, of the protocol and of Arco on the computer.
+    /// The versions of this app and of Arco on the computer, and why the app last ended by
+    /// itself.
     fn fill_about(&mut self, cx: &mut Cx, state: &AppState) {
         fill_group(cx, &self.view(ids!(about)), tr!("关于", "About"), "");
         fill_row(
@@ -783,69 +836,48 @@ impl SettingsScreen {
             &self.view(ids!(app)),
             RowText {
                 title: "Arco Mobile",
-                subtitle: "",
                 value: env!("CARGO_PKG_VERSION"),
-            },
-        );
-        fill_row(
-            cx,
-            &self.view(ids!(protocol)),
-            RowText {
-                title: tr!("协议版本", "Protocol"),
-                subtitle: "",
-                value: &PROTOCOL_VERSION.to_string(),
+                ..Default::default()
             },
         );
         let info = state.session().and_then(|session| session.info());
-        let (value, subtitle) = info.map_or_else(
-            || {
-                (
-                    String::new(),
-                    tr!(
-                        "连接电脑后显示它的 Arco 版本。",
-                        "Connect to see the computer's Arco version."
-                    )
-                    .to_owned(),
-                )
-            },
-            |info| {
-                (
-                    info.version.clone(),
-                    format!("{} · {}", info.hostname, platform_name(&info.platform)),
-                )
-            },
-        );
         fill_row(
             cx,
             &self.view(ids!(host_app)),
             RowText {
                 title: tr!("电脑上的 Arco", "Arco on the computer"),
-                subtitle: &subtitle,
-                value: &value,
+                value: info.map_or("—", |info| info.version.as_str()),
+                ..Default::default()
             },
         );
+        let report = state.exit_report.as_ref();
+        self.view(ids!(crash)).set_visible(cx, report.is_some());
+        style::place_in_group(cx, &self.widget(ids!(host_app)), false, report.is_none());
+        if let Some(report) = report {
+            fill_row(
+                cx,
+                &self.view(ids!(crash)),
+                RowText {
+                    title: tr!("异常退出记录", "Last unexpected exit"),
+                    subtitle: tr!(
+                        "点一下复制原因，不含会话内容",
+                        "Tap to copy the reason. It holds no conversation."
+                    ),
+                    value: &super::ago(report.time as i64),
+                },
+            );
+        }
     }
 }
 
-/// What the computer row says about the connection, and its dot's colour, like Kettu's.
-fn link_status(link: TrayLink, relay: bool) -> (&'static str, u32) {
+/// What the computer's row says about the connection, and its dot's color.
+fn link_status(link: TrayLink) -> (&'static str, u32) {
     match link {
-        TrayLink::Online if relay => (tr!("中继在线", "Via relay"), style::ARCO_ONLINE),
-        TrayLink::Online => (tr!("已连接", "Connected"), style::ARCO_ONLINE),
-        TrayLink::Connecting => (tr!("连接中…", "Connecting…"), 0x0060E2),
-        TrayLink::Reconnecting => (tr!("重新连接中…", "Reconnecting…"), style::ARCO_WARNING),
-        TrayLink::Offline => (tr!("离线", "Offline"), style::ARCO_MUTED),
-        TrayLink::Refused => (tr!("已拒绝", "Refused"), style::ARCO_DANGER),
-    }
-}
-
-/// The ink and fill of the round trip's tag, like Kettu's route tag: green below 80 ms, grey
-/// from there.
-fn latency_tone(ms: u64) -> (u32, u32) {
-    if ms < 80 {
-        (style::ARCO_SUCCESS_INK, style::ARCO_SUCCESS_TINT)
-    } else {
-        (style::ARCO_TEXT2, style::ARCO_SUBTLE)
+        TrayLink::Online => (tr!("已连接", "Connected"), style::GREEN),
+        TrayLink::Connecting => (tr!("连接中…", "Connecting…"), style::BLUE),
+        TrayLink::Reconnecting => (tr!("重新连接中…", "Reconnecting…"), style::ORANGE),
+        TrayLink::Offline => (tr!("离线", "Offline"), style::MUTED),
+        TrayLink::Refused => (tr!("已拒绝", "Refused"), style::RED),
     }
 }
 
@@ -867,20 +899,11 @@ mod tests {
 
     #[test]
     fn the_computer_row_names_the_connection() {
-        assert_eq!(link_status(TrayLink::Online, false).0, "已连接");
-        assert_eq!(link_status(TrayLink::Online, true).0, "中继在线");
-        assert_eq!(
-            link_status(TrayLink::of(&Link::Offline { reason: "x".into() }), false).1,
-            style::ARCO_MUTED
-        );
+        assert_eq!(link_status(TrayLink::Online).0, "已连接");
+        let offline = TrayLink::of(&Link::Offline { reason: "x".into() });
+        assert_eq!(link_status(offline).1, style::MUTED);
         assert_eq!(platform_name("macos"), "macOS");
         assert_eq!(platform_name("freebsd"), "freebsd");
-    }
-
-    #[test]
-    fn a_quick_round_trip_is_tagged_green() {
-        assert_eq!(latency_tone(79).0, style::ARCO_SUCCESS_INK);
-        assert_eq!(latency_tone(80), (style::ARCO_TEXT2, style::ARCO_SUBTLE));
         assert_eq!(latency_text(0), "<1 ms");
         assert_eq!(latency_text(42), "42 ms");
     }

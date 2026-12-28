@@ -1,6 +1,6 @@
 //! The few phone features Makepad does not cover, bridged per platform: picking an image, the
-//! camera permission, moving the app to the back, the preferred language, the iOS safe area and
-//! iOS lifecycle events.
+//! camera permission, moving the app to the back, the preferred language, Android's record of how
+//! the app last ended, the iOS safe area and iOS lifecycle events.
 //!
 //! Results that arrive on another thread (a picked image, a permission answer, a lifecycle
 //! notification) wait in this module and wake the UI with `SignalToUI`; the app collects them in
@@ -80,6 +80,28 @@ pub fn device_model(_cx: &makepad_widgets::Cx) -> Option<String> {
     None
 }
 
+/// The build and the phone, the first line of a crash report.
+pub fn about(cx: &makepad_widgets::Cx) -> String {
+    let app = concat!("Arco Mobile ", env!("CARGO_PKG_VERSION"));
+    let model = device_model(cx).unwrap_or_default();
+    match cx.os_type() {
+        makepad_widgets::OsType::Android(params) => format!(
+            "{app} · Android {} ({}) · {model}",
+            params.android_version, params.build_number
+        ),
+        _ => format!("{app} · {model}"),
+    }
+}
+
+/// Android's records of the app's abnormal ends after `after`, for [`crate::diagnostics`].
+pub fn exits(_after: u64) -> String {
+    #[cfg(target_os = "android")]
+    if let Some(json) = android::exits(_after) {
+        return json;
+    }
+    "[]".to_owned()
+}
+
 pub fn system_dark() -> bool {
     #[cfg(target_os = "android")]
     return android::system_dark();
@@ -89,14 +111,26 @@ pub fn system_dark() -> bool {
     false
 }
 
-pub fn set_dark_bars(_dark: bool) {
-    #[cfg(target_os = "android")]
-    android::set_dark_bars(_dark);
+/// The colors, as `0xRRGGBB`, of the system's bars above and below the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bars {
+    pub top: u32,
+    pub bottom: u32,
+    /// The clock and the icons are light, for a dark page.
+    pub light_ink: bool,
 }
 
-pub fn take_appearance_change() -> bool {
+/// Android draws its bars beside the app; on iOS the page reaches under them.
+pub fn paint_bars(_bars: Bars) {
     #[cfg(target_os = "android")]
-    return android::THEME_CHANGED.swap(false, std::sync::atomic::Ordering::Relaxed);
+    android::paint_bars(_bars);
+}
+
+/// The phone's night mode or language changed since the last call. Android tells a running app;
+/// iOS restarts it for a new language.
+pub fn take_system_change() -> bool {
+    #[cfg(target_os = "android")]
+    return android::SYSTEM_CHANGED.swap(false, std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(target_os = "android"))]
     false
 }
@@ -197,7 +231,7 @@ pub fn take_lifecycle() -> Option<Lifecycle> {
 }
 
 #[cfg(target_os = "android")]
-mod android {
+pub(crate) mod android {
     use jni::{
         JNIEnv,
         objects::{JByteArray, JClass, JObject, JString, JValue},
@@ -212,9 +246,9 @@ mod android {
     const CAMERA_REQUEST: i32 = 0x4152;
 
     /// Runs `call` on Makepad's activity, clearing any Java exception it left behind.
-    fn with_activity(call: impl FnOnce(&mut JNIEnv<'static>, &JObject<'static>)) {
-        // SAFETY: Makepad attaches this thread to the JVM; the activity is its global reference,
-        // valid while the app runs and never deleted here.
+    pub(crate) fn with_activity(call: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>)) {
+        // SAFETY: Makepad attaches this thread to the JVM. The activity is its global reference: only
+        // this thread, the render thread, deletes it, after it has switched to the next activity.
         unsafe {
             let raw = android_jni::attach_jni_env();
             let Ok(mut env) = JNIEnv::from_raw(raw as *mut jni::sys::JNIEnv) else {
@@ -225,14 +259,18 @@ mod android {
             if activity.is_null() {
                 return;
             }
-            call(&mut env, &activity);
+            // This thread never returns to Java, which would free the references a call leaves.
+            let _ = env.with_local_frame(24, |env| -> jni::errors::Result<()> {
+                call(env, &activity);
+                Ok(())
+            });
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_clear();
             }
         }
     }
 
-    pub(super) static THEME_CHANGED: std::sync::atomic::AtomicBool =
+    pub(super) static SYSTEM_CHANGED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
     #[unsafe(no_mangle)]
@@ -240,7 +278,7 @@ mod android {
         _env: JNIEnv,
         _class: JClass,
     ) {
-        THEME_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+        SYSTEM_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
         super::SignalToUI::set_ui_signal();
     }
 
@@ -253,9 +291,16 @@ mod android {
         dark
     }
 
-    pub fn set_dark_bars(dark: bool) {
+    pub fn paint_bars(bars: super::Bars) {
+        let color = |rgb: u32| JValue::Int((rgb | 0xFF00_0000) as i32);
+        let ink = JValue::Bool(bars.light_ink.into());
         with_activity(|env, activity| {
-            let _ = env.call_method(activity, "arcoDarkBars", "(Z)V", &[JValue::Bool(dark.into())]);
+            let _ = env.call_method(
+                activity,
+                "arcoBars",
+                "(IIZ)V",
+                &[color(bars.top), color(bars.bottom), ink],
+            );
         });
     }
 
@@ -306,6 +351,21 @@ mod android {
             tag = env.get_string(&JString::from(text)).ok().map(String::from);
         });
         tag
+    }
+
+    pub fn exits(after: u64) -> Option<String> {
+        let mut json = None;
+        with_activity(|env, activity| {
+            let after = JValue::Long(after.try_into().unwrap_or(i64::MAX));
+            let Ok(text) = env
+                .call_method(activity, "arcoExits", "(J)Ljava/lang/String;", &[after])
+                .and_then(|value| value.l())
+            else {
+                return;
+            };
+            json = env.get_string(&JString::from(text)).ok().map(String::from);
+        });
+        json
     }
 
     pub fn camera_access() -> CameraAccess {

@@ -14,10 +14,8 @@ Moly Kit (https://github.com/moly-ai/moly-ai)
     app/src/kit/chat_line.rs            from moly-kit/src/widgets/chat_line.rs
     app/src/kit/messages.rs             from moly-kit/src/widgets/messages.rs
     app/src/kit/prompt_input.rs         from moly-kit/src/widgets/prompt_input.rs
-  Unmodified resources: app/resources/kit/copy.svg and jump_to_bottom.svg from
-  moly-kit/resources.
-  Changes: the widgets render Arco timeline items instead of AITK chat messages, restyled after
-  Kettu's phone app. They never send model requests, run tools, read phone files or use AITK,
+  Changes: the widgets render Arco timeline items instead of AITK chat messages, in Arco's own
+  look. They never send model requests, run tools, read phone files or use AITK,
   MCP, speech or realtime features.
 
 Makepad (https://github.com/makepad/makepad, fork https://github.com/wyeworks/makepad)
@@ -29,6 +27,28 @@ Makepad (https://github.com/makepad/makepad, fork https://github.com/wyeworks/ma
   font exceptions (LICENSES/GPL-2.0.txt).
   The Android and iOS packages use Arco Sans SC in place of LXGW WenKai.
   The Noto Color Emoji subset retains its name, copyright and license records.
+
+Framework7 Icons 5.0.5 (https://github.com/framework7io/framework7-icons)
+  Copyright (c) 2016 Vladimir Kharlampidi. Licensed under the MIT License (LICENSES/MIT.txt).
+  The icons in app/resources/icons come from it, each as one path on the set's square, written by
+  import.py there. The logos of the agents (logo-*.svg) have the two sources below.
+
+Lobe Icons 1.107.0 (https://github.com/lobehub/lobe-icons, @lobehub/icons-static-svg)
+  Copyright (c) 2023 LobeHub. Licensed under the MIT License (LICENSES/MIT.txt).
+  The logos of the agents in app/resources/icons, except the two below.
+
+Agent Client Protocol registry (https://github.com/agentclientprotocol/registry)
+  Commit 2a118ea41d9aad87141310bf9a7f465ee3b349ee. Licensed under the Apache License, Version 2.0
+  (LICENSES/Apache-2.0.txt).
+  The logos of Auggie and Factory Droid: logo-auggie.svg and logo-droid.svg.
+
+  Changes to both: app/resources/icons/logos.py makes one path of each logo, in one size.
+  The names and logos of the agents are trademarks of their owners. The app shows a logo only to
+  say which agent a conversation runs on.
+
+Geist Mono (https://github.com/vercel/geist-font)
+  Copyright (c) 2023 Vercel, in collaboration with basement.studio. Licensed under the SIL Open
+  Font License 1.1 (LICENSES/OFL-1.1.txt). app/resources/fonts/GeistMono-Regular.ttf is a subset.
 
 Every other package the app links keeps its own license. notices.py writes
 THIRD_PARTY_NOTICES.txt for one build target from `cargo metadata`: each linked package with its
@@ -42,3 +62,5 @@ Arco Sans SC Regular and SemiBold
   Derived from Noto Sans SC 2.04. Copyright 2014-2021 Adobe (http://www.adobe.com/),
   with Reserved Font Name 'Source'. This distribution includes static subsets at
   weights 400 and 600 under the SIL Open Font License 1.1 (LICENSES/OFL-1.1.txt).
+  Their Latin letters, digits and punctuation are those of Inter 4.1. Copyright (c) 2016-2018
+  The Inter Project Authors (me@rsms.me), under the same license.

@@ -4,6 +4,8 @@
 use arco_mobile_core::session::Draft;
 use makepad_widgets::*;
 
+use crate::kit::swipe_row::surface;
+
 pub mod chat;
 pub mod chat_actions;
 pub mod files;
@@ -21,13 +23,18 @@ pub mod folders;
 pub mod git;
 pub mod menu;
 pub mod search;
+pub mod select;
 pub mod settings;
 // Every agent's limits and the open conversation's usage.
 pub mod usage;
+pub(crate) mod usage_text;
+pub mod usage_tokens;
 // The frame of a computer's tabs, its changes tab and the overview of its top bar.
 pub mod changes;
 pub mod chrome;
 pub mod overview;
+// Workflow runs and the form that starts one.
+pub mod workflows;
 
 pub fn live_design(cx: &mut Cx) {
     sheet::live_design(cx);
@@ -53,7 +60,9 @@ pub fn live_design(cx: &mut Cx) {
     changes::live_design(cx);
     // The overview reuses the rows of the home.
     overview::live_design(cx);
+    workflows::live_design(cx);
     chrome::live_design(cx);
+    select::live_design(cx);
 }
 
 /// Rows of `list` the user tapped (not dragged) in this batch of actions.
@@ -61,11 +70,28 @@ pub fn tapped_rows(list: &PortalListRef, actions: &Actions) -> Vec<(usize, Widge
     list.items_with_actions(actions)
         .into_iter()
         .filter(|(_, item)| {
-            item.as_view()
+            surface(item)
+                .as_view()
                 .finger_up(actions)
                 .is_some_and(|up| up.was_tap())
         })
         .collect()
+}
+
+/// Goes back to the last of `rows` rows when the list is scrolled beyond it, because rows went away
+/// since it was drawn. The list would draw nothing at all otherwise.
+pub fn keep_in_range(list: &PortalListRef, rows: usize) {
+    if list.first_id() >= rows.max(1) {
+        list.set_first_id_and_scroll(rows.saturating_sub(1), 0.0);
+    }
+}
+
+/// Whether the line at `index` is the first and the last of its run: the neighbouring lines that
+/// `belongs` names share its card.
+pub fn run_ends<T>(lines: &[T], index: usize, belongs: impl Fn(&T) -> bool) -> (bool, bool) {
+    let outside = |line: Option<&T>| !line.is_some_and(&belongs);
+    let before = index.checked_sub(1).and_then(|before| lines.get(before));
+    (outside(before), outside(lines.get(index + 1)))
 }
 
 /// What a composer last showed of its draft. An edit it reports is made on this text, and a

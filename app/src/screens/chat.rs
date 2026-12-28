@@ -24,12 +24,11 @@ use makepad_widgets::*;
 
 use crate::{
     kit::{
+        composer_tray::{ComposerTrayWidgetExt, TrayFooter, TrayLink},
         messages::MessagesWidgetExt,
-        prompt_input::{
-            self, ComposerTrayWidgetExt, PromptInputRef, PromptInputWidgetExt, Task, TrayFooter,
-            TrayLink,
-        },
+        prompt_input::{PromptInputRef, PromptInputWidgetExt, Task},
     },
+    plan_limits,
     screens::{
         chat_actions::{self, ChatAction, FindRow, SideRow},
         sheet::{self, SheetHit, SheetRow},
@@ -45,39 +44,23 @@ live_design! {
     use link::widgets::*;
     use crate::style::*;
     use crate::kit::messages::*;
-    use crate::kit::prompt_input::*;
+    use crate::kit::composer_tray::*;
     use crate::screens::sheet::Sheet;
     use crate::screens::chat_actions::*;
 
-    // Kettu's queue actions: 30-unit icon buttons, "Send now" on a blue tint.
-    QueueAction = <Button> {
-        width: 30, height: 30
-        padding: 0, margin: 0
-        text: ""
-        align: {x: 0.5, y: 0.5}
-        icon_walk: { width: 14, height: 14, margin: 0 }
+    // What can be done with a waiting message; "Send now" stands on a tint of the accent.
+    QueueAction = <IconButton> {
+        width: 34, height: 34
+        icon_walk: { width: 19, height: 19 }
         draw_icon: {
             color: (ARCO_TEXT2)
             color_hover: (ARCO_TEXT2)
             color_down: (ARCO_TEXT)
             color_focus: (ARCO_TEXT2)
-            color_disabled: (ARCO_FAINT)
         }
         draw_bg: {
             instance enabled: 1.0
-            uniform base: #00000000
-            // Pressed: a tinted face darkens, a bare one takes Kettu's 6% fill.
-            fn face(self) -> vec4 {
-                let pressed = vec4(self.base.xyz * 0.9, max(self.base.w, 0.06));
-                let color = mix(self.base, pressed, self.down);
-                return vec4(color.xyz, color.w * mix(0.45, 1.0, self.enabled));
-            }
-            fn pixel(self) -> vec4 {
-                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 4.0);
-                sdf.fill(self.face());
-                return sdf.result;
-            }
+            base: #00000000
         }
     }
 
@@ -88,26 +71,26 @@ live_design! {
         flow: Right, spacing: 8
         align: {y: 0.5}
         <RoundedView> {
-            width: 20, height: 20
+            width: 21, height: 21
             align: {x: 0.5, y: 0.5}
-            draw_bg: { color: (ARCO_SUBTLE), border_radius: 3.0 }
+            draw_bg: { color: (ARCO_FILL), border_radius: 5.0 }
             number = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_BOLD> { font_size: (ARCO_SIZE_TAG) } }
+                draw_text: { color: (ARCO_MUTED), text_style: <ArcoStrong> { font_size: (ARCO_SIZE_TAG) } }
             }
         }
         text = <Label> {
             width: Fill
             padding: 0
             flow: Right
-            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_FACTS) } }
+            draw_text: { color: (ARCO_TEXT), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SUB) } }
         }
         status_box = <View> {
             visible: false
             width: Fit, height: Fit
             status = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG) } }
+                draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_TAG) } }
             }
         }
         actions = <View> {
@@ -117,7 +100,6 @@ live_design! {
             steer_box = <View> {
                 width: Fit, height: Fit
                 steer = <QueueAction> {
-                    icon_walk: { width: 11, height: 14 }
                     draw_icon: {
                         svg_file: dep("crate://self/resources/icons/bolt.svg")
                         color: (ARCO_PRIMARY)
@@ -132,38 +114,15 @@ live_design! {
                 draw_icon: { svg_file: dep("crate://self/resources/icons/edit.svg") }
             }
             cancel = <QueueAction> {
-                icon_walk: { width: 12, height: 12 }
                 draw_icon: { svg_file: dep("crate://self/resources/icons/close.svg"), color: (ARCO_MUTED) }
-                draw_bg: {
-                    fn pixel(self) -> vec4 {
-                        let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                        let c = self.rect_size * 0.5;
-                        sdf.circle(c.x, c.y, min(c.x, c.y));
-                        sdf.fill(self.face());
-                        return sdf.result;
-                    }
-                }
             }
         }
     }
 
-    // A white card with Kettu's 12dp corners and hairline, above the composer.
-    StripCard = <View> {
-        width: Fill, height: Fit
-        flow: Down
-        show_bg: true
-        draw_bg: {
-            color: (ARCO_SURFACE)
-            uniform radius: (ARCO_RADIUS_ROW)
-            uniform rim: (ARCO_HAIRLINE)
-            fn pixel(self) -> vec4 {
-                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, self.radius);
-                sdf.fill_keep(self.color);
-                sdf.stroke(self.rim, 0.4);
-                return sdf.result;
-            }
-        }
+    // A card between the conversation and the composer, as wide as the composer.
+    StripCard = <FloatingCard> {
+        margin: {left: 4, right: 4}
+        padding: 6
     }
 
     pub ChatScreen = {{ChatScreen}} {
@@ -173,39 +132,50 @@ live_design! {
             width: Fill, height: Fill
             flow: Down
             find = <FindBar> {}
+            // What the conversation waits for. It has a row of its own: some of these stay for as
+            // long as the chat is open, and a card over the messages would hide the first of them.
             status = <View> {
                 visible: false
                 width: Fill, height: Fit
-                flow: Right, spacing: 8
-                align: {y: 0.5}
-                padding: {left: 18, right: 14, top: 2, bottom: 6}
-                dot = <Dot> { width: 7, height: 7 }
-                text = <MutedText> { width: Fill }
+                align: {x: 0.5}
+                padding: {left: 16, right: 16, top: 2, bottom: 6}
+                <FloatingCard> {
+                    width: Fit
+                    flow: Right, spacing: 7
+                    align: {y: 0.5}
+                    padding: {left: 19, right: 20, top: 11, bottom: 13}
+                    draw_bg: { corner: 17.0 }
+                    dot = <Dot> { width: 7, height: 7 }
+                    text = <Label> {
+                        width: Fit { max: 290 }
+                        padding: 0
+                        draw_text: { color: (ARCO_TEXT2), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS), line_spacing: 1.3 } }
+                    }
+                }
             }
             messages = <Messages> {}
-            // Kettu's strip for a message whose delivery is not confirmed: what it was, what
-            // the phone does about it, and the one way to send it again.
+            // A message whose delivery is not confirmed: what it was, what the phone does about
+            // it, and the one way to send it again.
             delivery = <View> {
                 visible: false
                 width: Fill, height: Fit
-                padding: {left: 12, right: 12, top: 6, bottom: 0}
                 <StripCard> {
                     flow: Right, spacing: 8
                     align: {y: 0.5}
-                    padding: {left: 10, right: 6, top: 7, bottom: 7}
+                    padding: {left: 18, right: 14, top: 12, bottom: 14}
                     draw_bg: { color: (ARCO_WARNING_BG) }
                     checking_box = <View> {
                         width: Fit, height: Fit
-                        <Icon> {
-                            icon_walk: { width: 14, height: 14 }
+                        <Symbol> {
+                            icon_walk: { width: 20, height: 20 }
                             draw_icon: { svg_file: dep("crate://self/resources/icons/clock.svg"), color: (ARCO_WARNING) }
                         }
                     }
                     unknown_box = <View> {
                         visible: false
                         width: Fit, height: Fit
-                        <Icon> {
-                            icon_walk: { width: 14, height: 14 }
+                        <Symbol> {
+                            icon_walk: { width: 20, height: 20 }
                             draw_icon: { svg_file: dep("crate://self/resources/icons/alert.svg"), color: (ARCO_DANGER) }
                         }
                     }
@@ -216,55 +186,46 @@ live_design! {
                             width: Fill
                             padding: 0
                             flow: Right
-                            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_FACTS) } }
+                            draw_text: { color: (ARCO_TEXT), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
                         }
                         text = <Label> {
                             width: Fill
                             padding: 0
                             flow: Right
-                            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG), line_spacing: 1.3 } }
+                            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_TAG), line_spacing: 1.3 } }
                         }
                     }
-                    send_new = <MiniButton> {
-                        draw_text: {
-                            color: (ARCO_PRIMARY)
-                            color_hover: (ARCO_PRIMARY)
-                            color_down: (ARCO_PRIMARY_INK)
-                            color_focus: (ARCO_PRIMARY)
-                            text_style: <THEME_FONT_BOLD> { font_size: (ARCO_SIZE_FACTS) }
-                        }
-                    }
+                    send_new = <MiniButton> {}
                 }
             }
-            // Kettu's queue strip: folded to the first waiting message and the count, and
-            // unfolded to every message with its actions.
+            // The waiting messages: folded to the first one and the count, and unfolded to every
+            // message with its actions.
             queue = <View> {
                 visible: false
                 width: Fill, height: Fit
-                padding: {left: 12, right: 12, top: 6, bottom: 0}
                 <StripCard> {
                     summary = <View> {
                         width: Fill, height: Fit
-                        padding: {left: 10, right: 10, top: 10, bottom: 10}
+                        padding: {left: 12, right: 12, top: 9, bottom: 10}
                         spacing: 8
                         align: {y: 0.5}
                         cursor: Hand
-                        <Icon> {
-                            icon_walk: { width: 16, height: 12 }
+                        <Symbol> {
+                            icon_walk: { width: 20, height: 20 }
                             draw_icon: { svg_file: dep("crate://self/resources/icons/queue.svg"), color: (ARCO_PRIMARY) }
                         }
                         first = <Label> {
                             width: Fill
                             padding: 0
                             flow: Right
-                            draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_FACTS) } }
+                            draw_text: { color: (ARCO_TEXT), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
                         }
                         count = <Label> {
                             padding: 0
-                            draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG) } }
+                            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_META) } }
                         }
-                        <Icon> {
-                            icon_walk: { width: 12, height: 7 }
+                        <Symbol> {
+                            icon_walk: { width: 14, height: 14 }
                             draw_icon: { svg_file: dep("crate://self/resources/icons/chevron_up.svg"), color: (ARCO_MUTED) }
                         }
                     }
@@ -272,7 +233,7 @@ live_design! {
                         visible: false
                         width: Fill, height: Fit
                         flow: Down, spacing: 6
-                        padding: {left: 10, right: 10, top: 8, bottom: 4}
+                        padding: {left: 12, right: 10, top: 6, bottom: 6}
                         <View> {
                             width: Fill, height: Fit
                             spacing: 6
@@ -283,13 +244,13 @@ live_design! {
                                 padding: {top: 2, bottom: 2}
                                 align: {y: 0.5}
                                 cursor: Hand
-                                <Icon> {
-                                    icon_walk: { width: 16, height: 12 }
+                                <Symbol> {
+                                    icon_walk: { width: 20, height: 20 }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/queue.svg"), color: (ARCO_PRIMARY) }
                                 }
                                 title = <Label> {
                                     padding: 0
-                                    draw_text: { color: (ARCO_TEXT), text_style: <THEME_FONT_BOLD> { font_size: (ARCO_SIZE_FACTS) } }
+                                    draw_text: { color: (ARCO_TEXT), text_style: <ArcoStrong> { font_size: (ARCO_SIZE_FACTS) } }
                                 }
                             }
                             collapse = <View> {
@@ -300,10 +261,10 @@ live_design! {
                                 cursor: Hand
                                 collapse_text = <Label> {
                                     padding: 0
-                                    draw_text: { color: (ARCO_MUTED), text_style: <THEME_FONT_REGULAR> { font_size: (ARCO_SIZE_TAG) } }
+                                    draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_TAG) } }
                                 }
-                                <Icon> {
-                                    icon_walk: { width: 12, height: 7 }
+                                <Symbol> {
+                                    icon_walk: { width: 14, height: 14 }
                                     draw_icon: { svg_file: dep("crate://self/resources/icons/down.svg"), color: (ARCO_MUTED) }
                                 }
                             }
@@ -427,6 +388,10 @@ fn question_rows(state: &AppState) -> Vec<QuestionRow<'_>> {
     let mut rows = Vec::new();
     for question in questions {
         rows.extend(crate::text::plain_parts(&question.text).into_iter().map(QuestionRow::Header));
+        if question.optional {
+            let optional = tr!("（可以不回答）", "(Optional)");
+            rows.push(QuestionRow::Header(optional.to_owned()));
+        }
         let chosen = draft.chosen.get(&question.id);
         for choice in &question.choices {
             let mut description = choice.description.as_deref();
@@ -485,14 +450,23 @@ pub fn fill_capsules(
     prompt: &PromptInputRef,
     options: &[arco_mobile_core::proto::ConfigOption],
     fallback: Option<&str>,
-    changing: Option<&str>,
+    changing: Option<(&str, &str)>,
 ) {
     let roles = options::roles(options);
+    let requested = |option: &arco_mobile_core::proto::ConfigOption| {
+        changing.and_then(|(id, value)| (id == option.id).then_some(value))
+    };
     let busy = |option: Option<&arco_mobile_core::proto::ConfigOption>| {
-        option.is_some_and(|option| changing == Some(option.id.as_str()))
+        option.is_some_and(|option| requested(option).is_some())
     };
     let name = match roles.model {
-        Some(model) => Some(options::split_model_name(options::current_name(model)).0),
+        // The model asked for shows at once, with dots after it until the agent uses it.
+        Some(model) => {
+            let value = requested(model).unwrap_or(&model.current_value);
+            let name = options::split_model_name(options::value_name(model, value)).0;
+            // A conversation that never ran here can leave its model open.
+            Some(name).filter(|name| !name.is_empty()).or(fallback)
+        }
         None if !options.is_empty() => Some(fallback.unwrap_or(tr!("设置", "Settings"))),
         None => fallback,
     };
@@ -505,7 +479,8 @@ pub fn fill_capsules(
         cx,
         roles
             .mode
-            .map(|mode| (options::current_name(mode), options::is_danger(mode))),
+            .map(|mode| (options::current_name(mode), options::is_danger(mode)))
+            .filter(|(name, _)| !name.is_empty()),
     );
 }
 
@@ -523,7 +498,7 @@ pub fn tray_footer(
     };
     let session = &active.session;
     let agent = agent_id.and_then(|id| session.agents.iter().find(|agent| agent.id == id));
-    let (limits, _) = prompt_input::conversation_limits(usage, agent);
+    let (limits, _) = plan_limits::conversation_limits(usage, agent);
     TrayFooter {
         host: active.record.label.clone(),
         latency_ms: active
@@ -533,8 +508,13 @@ pub fn tray_footer(
             .and(session.latency_ms()),
         project: project.map(str::to_owned),
         link: TrayLink::of(session.link()),
-        limit: prompt_input::limit_meter(limits, arco_mobile_core::now_ms()),
-        context: usage.and_then(prompt_input::context_percent),
+        limit: plan_limits::limit_meter(limits, arco_mobile_core::now_ms()).map(|meter| {
+            plan_limits::LimitMeter {
+                left: state.work.prefs.limits_left,
+                ..meter
+            }
+        }),
+        context: usage.and_then(plan_limits::context_percent),
     }
 }
 
@@ -918,11 +898,7 @@ impl ChatScreen {
             &crate::text::one_line(first, columns),
         );
         let label = self.label(ids!(delivery.text));
-        let ink = style::rgb(if unknown {
-            style::ARCO_DANGER
-        } else {
-            style::ARCO_MUTED
-        });
+        let ink = style::rgb(if unknown { style::RED } else { style::MUTED });
         label.apply_over(cx, live! { draw_text: { color: (ink) } });
         style::set_label(cx, &label, text);
         let send_new = self.button(ids!(delivery.send_new));
@@ -981,12 +957,16 @@ impl ChatScreen {
 
     /// How many characters of 10-point text fit across the screen, less `margin`.
     fn columns(&self, margin: f64) -> usize {
+        self.columns_of(margin, 10.0)
+    }
+
+    fn columns_of(&self, margin: f64, font_pt: f64) -> usize {
         let width = if self.size.x > 0.0 {
             self.size.x
         } else {
             360.0
         };
-        crate::text::columns(width - margin, 10.0)
+        crate::text::columns(width - margin, font_pt)
     }
 
     /// Replaces the `@` word with the tapped entry of the `@` menu. A project file goes along
@@ -1129,12 +1109,24 @@ impl ChatScreen {
             Vec::new()
         };
         chat_actions::fill_mentions(cx, &self.view(ids!(mentions)), &self.suggestions);
-        self.side_rows = if ops.side.open {
+        let rows = if ops.side.open {
             chat_actions::side_rows(session)
         } else {
             Vec::new()
         };
-        chat_actions::fill_side(cx, &self.view(ids!(side)), session, self.side_rows.len());
+        if rows.len() != self.side_rows.len() {
+            // The newest question and its answer come into view.
+            self.portal_list(ids!(side.list)).set_tail_range(true);
+        }
+        self.side_rows = rows;
+        let columns = self.columns_of(56.0, 11.25);
+        chat_actions::fill_side(
+            cx,
+            &self.view(ids!(side)),
+            session,
+            &self.side_rows,
+            columns,
+        );
         chat_actions::fill_rewind(cx, &self.view(ids!(rewind)), ops.rewind.as_ref());
     }
 
@@ -1151,17 +1143,17 @@ impl ChatScreen {
         let (status, color) = if let Some(error) = &thread.error {
             (
                 trf!("无法打开：{error}", "Could not open: {error}"),
-                0xDC3F3A,
+                crate::style::RED,
             )
         } else if thread.timeline.is_none() {
             (
                 tr!("正在加载最新消息…", "Loading the latest messages…").to_owned(),
-                0x0060E2,
+                crate::style::BLUE,
             )
         } else if thread.is_syncing() {
             (
                 tr!("正在同步会话…", "Updating the conversation…").to_owned(),
-                0x0060E2,
+                crate::style::BLUE,
             )
         } else if !resumable {
             (
@@ -1170,7 +1162,7 @@ impl ChatScreen {
                     "This history is read-only; the agent cannot continue it."
                 )
                 .to_owned(),
-                0x9A9A9A,
+                crate::style::GRAY,
             )
         } else if waiting {
             (
@@ -1179,10 +1171,10 @@ impl ChatScreen {
                     "The agent waits for you below"
                 )
                 .to_owned(),
-                0xF2581B,
+                crate::style::ORANGE,
             )
         } else {
-            (String::new(), 0x9A9A9A)
+            (String::new(), crate::style::GRAY)
         };
         self.view(ids!(status)).set_visible(cx, !status.is_empty());
         style::set_label(cx, &self.label(ids!(status.text)), &status);
@@ -1220,7 +1212,9 @@ impl ChatScreen {
             cx,
             task,
             enabled,
-            draft.is_locked() || held,
+            // A history that cannot be continued takes no keyboard either. Text already typed
+            // stays editable, so it can still be copied out.
+            draft.is_locked() || held || (!resumable && !typed),
             in_flight(draft),
         );
         prompt.set_stop(
@@ -1251,10 +1245,7 @@ impl ChatScreen {
         );
         let fallback =
             summary.and_then(|summary| summary.model.as_deref().or(Some(&summary.agent_id)));
-        let changing = thread
-            .option_change
-            .as_ref()
-            .map(|change| change.option_id.as_str());
+        let changing = state.option_change(false);
         fill_capsules(cx, &prompt, &thread.options, fallback, changing);
         let project = summary
             .and_then(|summary| summary.cwd.as_deref())
@@ -1386,7 +1377,7 @@ fn draw_questions(cx: &mut Cx2d, widget: &WidgetRef, state: &AppState) {
                 item.view(ids!(check)).set_visible(cx, *chosen);
                 // A chosen answer is tinted blue, like Kettu's selected choice.
                 let fill = if *chosen {
-                    crate::screens::hosts::rgb(0xEEF4FD)
+                    crate::screens::hosts::rgb(crate::style::BLUE_SOFT)
                 } else {
                     vec4(0.0, 0.0, 0.0, 0.0)
                 };

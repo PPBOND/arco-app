@@ -10,8 +10,9 @@ use std::{
 use arco_mobile_core::{
     media,
     proto::{
-        ContentBlock, InteractionRequest, Item, ItemKind, PermissionOptionKind, PlanStatus,
-        RequestBody, RequestResolution, StopReason, ToolCall, ToolContent, ToolKind, ToolStatus,
+        ContentBlock, InteractionRequest, Item, ItemKind, PermissionOptionKind, PlanEntry,
+        PlanStatus, RequestBody, RequestResolution, StopReason, ToolCall, ToolContent, ToolKind,
+        ToolStatus,
     },
     tr, trf,
 };
@@ -889,23 +890,42 @@ fn truncated_mark() -> &'static str {
     tr!("\n…（已截断）", "\n… (truncated)")
 }
 
-pub fn plan_text(entries: &[arco_mobile_core::proto::PlanEntry]) -> String {
+const PLAN_MARKS: [(PlanStatus, &str); 3] = [
+    (PlanStatus::Completed, "✓ "),
+    (PlanStatus::InProgress, "→ "),
+    (PlanStatus::Pending, "○ "),
+];
+
+fn plan_step(entry: &PlanEntry) -> String {
+    let mark = PLAN_MARKS
+        .iter()
+        .find(|(status, _)| *status == entry.status);
+    format!("{}{}", mark.map_or("", |(_, mark)| mark), entry.content)
+}
+
+/// A plan as text, a line for each step after the mark of its state.
+pub fn plan_text(entries: &[PlanEntry]) -> String {
+    entries.iter().map(plan_step).collect::<Vec<_>>().join("\n")
+}
+
+/// The rows of a plan: one for each step, and more for a step too long for one.
+pub fn plan_parts(entries: &[PlanEntry]) -> Vec<String> {
     entries
         .iter()
-        .map(|entry| {
-            let mark = match entry.status {
-                PlanStatus::Completed => "✓",
-                PlanStatus::InProgress => "→",
-                PlanStatus::Pending => "○",
-            };
-            format!("{mark} {}", entry.content)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .flat_map(|entry| crate::text::plain_parts(&plan_step(entry)))
+        .collect()
+}
+
+/// The state and the text of a row from [`plan_parts`]; no state where a step goes on.
+pub fn plan_part(part: &str) -> (Option<PlanStatus>, &str) {
+    PLAN_MARKS
+        .iter()
+        .find_map(|(status, mark)| part.strip_prefix(mark).map(|text| (Some(*status), text)))
+        .unwrap_or((None, part))
 }
 
 /// "3 / 5" of a plan: done steps and all steps.
-pub fn plan_progress(entries: &[arco_mobile_core::proto::PlanEntry]) -> String {
+pub fn plan_progress(entries: &[PlanEntry]) -> String {
     let done = entries
         .iter()
         .filter(|entry| entry.status == PlanStatus::Completed)
@@ -986,8 +1006,10 @@ pub fn turn_end(
     }
     if let Some((input, output)) = tokens {
         parts.push(trf!(
-            "输入 {input} / 输出 {output}",
-            "{input} in / {output} out"
+            "输入 {} / 输出 {}",
+            "{} in / {} out",
+            crate::text::compact(input),
+            crate::text::compact(output)
         ));
     }
     parts.join(" · ")

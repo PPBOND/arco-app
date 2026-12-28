@@ -27,148 +27,88 @@ live_design! {
     use link::widgets::*;
     use crate::style::*;
 
-    TabButton = <Button> {
-        width: Fit, height: 30
-        padding: {left: 14, right: 14, top: 0, bottom: 0}
-        margin: 0
-        align: {x: 0.5, y: 0.5}
-        draw_text: {
-            color: (ARCO_TEXT2)
-            color_hover: (ARCO_TEXT2)
-            color_down: (ARCO_TEXT2)
-            color_focus: (ARCO_TEXT2)
-            color_disabled: (ARCO_FAINT)
-            text_style: <ConversationBody> { font_size: 9.5 }
-        }
-        draw_bg: {
-            instance chosen: 0.0
-            uniform theme_raised: (ARCO_RAISED)
-            uniform theme_border: (ARCO_BORDER)
-            fn pixel(self) -> vec4 {
-                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 3.5);
-                sdf.fill_keep(mix(mix(#FFFFFF00, self.theme_border, self.down), self.theme_raised, self.chosen));
-                sdf.stroke(mix(#FFFFFF00, self.theme_border, self.chosen), 1.0);
-                return sdf.result;
-            }
-        }
-    }
-
-    CommitRow = <View> {
-        width: Fill, height: Fit
-        flow: Down, spacing: 3
-        padding: {left: 20, right: 20, top: 10, bottom: 10}
-        cursor: Hand
-        subject = <Label> {
-            width: Fill
-            padding: 0
-            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 11.0 } }
-        }
-        meta = <Label> {
-            width: Fill
-            padding: 0
-            flow: Right, draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 9.0 } }
-        }
+    CommitRow = <TapGroupRow> {
+        flow: Down, spacing: 2
+        padding: {left: 16, right: 14, top: 10, bottom: 11}
+        subject = <LineText> {}
+        meta = <LineText> { draw_text: { color: (ARCO_MUTED), text_style: { font_size: (ARCO_SIZE_FACTS) } } }
         refs_box = <View> {
             width: Fill, height: Fit
-            refs = <Label> {
-                width: Fill
-                padding: 0
-                flow: Right, draw_text: { color: (ARCO_PRIMARY), text_style: <ConversationBody> { font_size: 9.0 } }
-            }
+            refs = <LineText> { draw_text: { color: (ARCO_PRIMARY), text_style: { font_size: (ARCO_SIZE_FACTS) } } }
         }
     }
 
-    BranchRow = <View> {
-        width: Fill, height: Fit
-        padding: {left: 20, right: 20, top: 11, bottom: 11}
-        spacing: 10
-        align: {y: 0.5}
-        <Icon> {
-            icon_walk: { width: 16, height: 16 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/branch.svg"), color: (ARCO_MUTED) }
+    BranchRow = <GroupRow> {
+        padding: {left: 14, right: 14, top: 12, bottom: 12}
+        draw_bg: { inset: 48.0 }
+        <Symbol> {
+            draw_icon: { svg_file: dep("crate://self/resources/icons/branch.svg"), color: (ARCO_PRIMARY) }
         }
-        name = <Label> {
-            width: Fill
-            padding: 0
-            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 11.0 } }
-        }
+        name = <LineText> {}
         current = <View> {
             width: Fit, height: Fit
-            <Tag> {}
+            <CheckMark> {}
         }
-    }
-
-    Note = <View> {
-        width: Fill, height: Fit
-        padding: {left: 20, right: 20, top: 8, bottom: 8}
-        text = <MutedText> { width: Fill }
     }
 
     pub GitLogScreen = {{GitLogScreen}} {
         width: Fill, height: Fill
         flow: Down
+        show_bg: true
+        draw_bg: { color: (ARCO_DESK) }
         <View> {
             width: Fill, height: Fit
-            padding: {left: 14, right: 14, top: 4, bottom: 6}
+            padding: {left: 16, right: 16, top: 4, bottom: 4}
+            <SegmentTrack> {
+                commits_tab = <SegmentButton> {}
+                branches_tab = <SegmentButton> {}
+            }
+        }
+        <View> {
+            width: Fill, height: 44
+            padding: {left: 32, right: 20}
             spacing: 8
             align: {y: 0.5}
-            <RoundedView> {
-                width: Fit, height: Fit
-                flow: Right, spacing: 2
-                padding: 3
-                draw_bg: { color: (ARCO_SUBTLE), border_radius: 5.0 }
-                commits_tab = <TabButton> {}
-                branches_tab = <TabButton> {}
+            status = <View> {
+                width: Fill, height: Fit
+                text = <MutedText> { width: Fill }
             }
-            <View> { width: Fill, height: 1 }
-            scope = <ChipButton> {}
-        }
-        status = <View> {
-            width: Fill, height: Fit
-            padding: {left: 20, right: 20, top: 2, bottom: 4}
-            text = <MutedText> { width: Fill }
+            scope = <MiniButton> {}
         }
         list = <PortalList> {
             width: Fill, height: Fill
+            scroll_bar: { bar_size: 0.0 }
             Commit = <CommitRow> {}
             Branch = <BranchRow> {}
-            More = <Note> { align: {x: 0.5} }
-            Tail = <View> { width: Fill, height: 24 }
+            More = <ListNote> { align: {x: 0.5}, text = { width: Fit } }
+            Tail = <View> { width: Fill, height: 28 }
         }
     }
 
-    FileRow = <View> {
-        width: Fill, height: Fit
-        padding: {left: 20, right: 16, top: 9, bottom: 9}
-        spacing: 8
-        align: {y: 0.5}
-        cursor: Hand
-        status = <Label> {
-            width: 52
+    // A changed file with how many lines came and went.
+    FileRow = <EntryRow> {
+        added = <Label> {
             padding: 0
-            draw_text: { color: (ARCO_ACCENT), text_style: <ConversationBody> { font_size: 8.75 } }
+            draw_text: { color: (ARCO_SUCCESS_INK), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
         }
-        path = <Label> {
-            width: Fill
+        removed = <Label> {
             padding: 0
-            flow: Right, draw_text: { color: (ARCO_TEXT), text_style: <ConversationBody> { font_size: 10.0 } }
-        }
-        counts = <Label> {
-            padding: 0
-            draw_text: { color: (ARCO_FAINT), text_style: <ConversationBody> { font_size: 8.75 } }
+            draw_text: { color: (ARCO_DANGER), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
         }
     }
 
     pub CommitScreen = {{CommitScreen}} {
         width: Fill, height: Fill
         flow: Down
+        show_bg: true
+        draw_bg: { color: (ARCO_DESK) }
         list = <PortalList> {
             width: Fill, height: Fill
-            Head = <View> {
-                width: Fill, height: Fit
-                flow: Down, spacing: 5
-                padding: {left: 20, right: 20, top: 6, bottom: 8}
+            scroll_bar: { bar_size: 0.0 }
+            Head = <GroupRow> {
+                flow: Down, spacing: 6
+                margin: {top: 6}
+                padding: {left: 16, right: 16, top: 14, bottom: 14}
                 subject = <TitleText> { width: Fill }
                 meta = <MutedText> { width: Fill }
                 refs_box = <View> {
@@ -176,15 +116,14 @@ live_design! {
                     refs = <MutedText> { width: Fill, draw_text: { color: (ARCO_PRIMARY) } }
                 }
             }
-            Body = <View> {
-                width: Fill, height: Fit
-                padding: {left: 20, right: 20, top: 2, bottom: 2}
-                text = <ArcoText> { width: Fill, draw_text: { text_style: { font_size: 10.5 } } }
+            Body = <GroupRow> {
+                padding: {left: 16, right: 16, top: 2, bottom: 12}
+                text = <ArcoText> { width: Fill, draw_text: { color: (ARCO_TEXT2), text_style: { font_size: (ARCO_SIZE_PILL) } } }
             }
-            Section = <SectionTitle> { padding: {left: 20, right: 20, top: 14, bottom: 4} }
+            Section = <SectionTitle> {}
             File = <FileRow> {}
-            Note = <Note> {}
-            Tail = <View> { width: Fill, height: 24 }
+            Note = <ListNote> {}
+            Tail = <View> { width: Fill, height: 28 }
         }
     }
 
@@ -193,16 +132,16 @@ live_design! {
         padding: {left: 6, right: 10, top: 1, bottom: 1}
         spacing: 4
         show_bg: true
-        draw_bg: { color: (ARCO_RAISED) }
+        draw_bg: { color: (ARCO_BG) }
         old = <Label> {
             width: 34
             padding: 0
-            draw_text: { text_style: <THEME_FONT_CODE> { font_size: 8.0 }, color: (ARCO_MUTED) }
+            draw_text: { text_style: <ARCO_FONT_CODE> { font_size: 8.0 }, color: (ARCO_FAINT) }
         }
         new = <Label> {
             width: 34
             padding: 0
-            draw_text: { text_style: <THEME_FONT_CODE> { font_size: 8.0 }, color: (ARCO_MUTED) }
+            draw_text: { text_style: <ARCO_FONT_CODE> { font_size: 8.0 }, color: (ARCO_FAINT) }
         }
         text = <Label> {
             width: Fill
@@ -216,13 +155,15 @@ live_design! {
         flow: Down
         <View> {
             width: Fill, height: Fit
-            flow: Down, spacing: 4
-            padding: {left: 18, right: 16, top: 2, bottom: 8}
-            path = <StrongText> { width: Fill }
+            flow: Down, spacing: 2
+            padding: {left: 20, right: 20, top: 2, bottom: 10}
+            path = <ArcoText> { width: Fill, draw_text: { text_style: { font_size: (ARCO_SIZE_SUB) } } }
             note = <MutedText> { width: Fill }
         }
+        <Hairline> {}
         lines = <PortalList> {
             width: Fill, height: Fill
+            scroll_bar: { bar_size: 0.0 }
             Line = <DiffLine> {}
         }
     }
@@ -304,7 +245,6 @@ impl Widget for GitLogScreen {
             let Some(mut list) = list_ref.borrow_mut() else {
                 continue;
             };
-            let width = cx.turtle().inner_rect().size.x;
             self.drawn.clear();
             match state.work.git_tab {
                 GitTab::Commits => {
@@ -317,7 +257,7 @@ impl Widget for GitLogScreen {
                             let subject = if commit.subject.trim().is_empty() {
                                 tr!("（没有说明）", "(no message)").to_owned()
                             } else {
-                                text::one_line(&commit.subject, text::columns(width - 40.0, 11.0))
+                                text::flat(&commit.subject)
                             };
                             set_label(cx, &row.label(ids!(subject)), &subject);
                             let meta = format!(
@@ -326,18 +266,11 @@ impl Widget for GitLogScreen {
                                 commit.author_name,
                                 super::ago(commit.author_time.saturating_mul(1000))
                             );
-                            set_label(
-                                cx,
-                                &row.label(ids!(meta)),
-                                &text::one_line(&meta, text::columns(width - 40.0, 9.0)),
-                            );
+                            set_label(cx, &row.label(ids!(meta)), &meta);
                             let refs = refs_text(&commit.refs);
                             row.view(ids!(refs_box)).set_visible(cx, !refs.is_empty());
-                            set_label(
-                                cx,
-                                &row.label(ids!(refs)),
-                                &text::one_line(&refs, text::columns(width - 40.0, 9.0)),
-                            );
+                            set_label(cx, &row.label(ids!(refs)), &refs);
+                            style::place_in_group(cx, &row, index == 0, index + 1 == commits.len());
                             self.drawn.insert(index, commit.id.clone());
                             row
                         } else if more && index == commits.len() {
@@ -363,14 +296,15 @@ impl Widget for GitLogScreen {
                     while let Some(index) = list.next_visible_item(cx) {
                         let row = if let Some(branch) = branches.get(index) {
                             let row = list.item(cx, index, live_id!(Branch));
-                            set_label(
-                                cx,
-                                &row.label(ids!(name)),
-                                &text::one_line(branch, text::columns(width - 120.0, 11.0)),
-                            );
+                            set_label(cx, &row.label(ids!(name)), branch);
                             let is_current = current == Some(branch.as_str());
                             row.view(ids!(current)).set_visible(cx, is_current);
-                            set_label(cx, &row.label(ids!(current.text)), tr!("当前", "Current"));
+                            style::place_in_group(
+                                cx,
+                                &row,
+                                index == 0,
+                                index + 1 == branches.len(),
+                            );
                             row
                         } else {
                             list.item(cx, index, live_id!(Tail))
@@ -436,6 +370,8 @@ impl GitLogScreen {
                     )
                 } else if log.has_more() {
                     trf!("已显示 {} 个提交", "{} commits so far", log.commits.len())
+                } else if log.commits.len() == 1 {
+                    tr!("1 个提交", "1 commit").to_owned()
                 } else {
                     trf!("{} 个提交", "{} commits", log.commits.len())
                 }
@@ -582,7 +518,6 @@ impl Widget for CommitScreen {
             let Some(mut list) = list_ref.borrow_mut() else {
                 continue;
             };
-            let width = cx.turtle().inner_rect().size.x;
             self.drawn.clear();
             let Some(commit) = view.commit.as_ref() else {
                 let text = view
@@ -611,11 +546,15 @@ impl Widget for CommitScreen {
                     Some(CommitLine::Head) => {
                         let row = list.item(cx, index, live_id!(Head));
                         fill_head(cx, &row, commit);
+                        let last = !matches!(lines.get(index + 1), Some(CommitLine::Body(_)));
+                        style::place_in_group(cx, &row, true, last);
                         row
                     }
                     Some(CommitLine::Body(text)) => {
                         let row = list.item(cx, index, live_id!(Body));
                         set_label(cx, &row.label(ids!(text)), text);
+                        let last = !matches!(lines.get(index + 1), Some(CommitLine::Body(_)));
+                        style::place_in_group(cx, &row, false, last);
                         row
                     }
                     Some(CommitLine::Files(count)) => {
@@ -633,27 +572,32 @@ impl Widget for CommitScreen {
                             continue;
                         };
                         let row = list.item(cx, index, live_id!(File));
-                        set_label(
-                            cx,
-                            &row.label(ids!(status)),
-                            super::files::change_label(&file.status),
-                        );
-                        let path = match &file.old_path {
-                            Some(old) if *old != file.path => format!("{old} → {}", file.path),
-                            _ => file.path.clone(),
+                        super::files::fill_change(cx, &row, &file.path, &file.status);
+                        if let Some(old) = file.old_path.as_ref().filter(|old| **old != file.path) {
+                            style::fill_entry(
+                                cx,
+                                &row,
+                                crate::app::project_name(&file.path),
+                                &format!("← {old}"),
+                            );
+                        }
+                        let lines = |sign: char, count: Option<u32>| {
+                            count
+                                .filter(|count| *count > 0)
+                                .map_or_else(String::new, |count| format!("{sign}{count}"))
                         };
-                        set_label(
+                        // The counts take the word's place once the host reports them.
+                        if file.additions.is_some() || file.deletions.is_some() {
+                            set_label(cx, &row.label(ids!(tag)), "");
+                        }
+                        set_label(cx, &row.label(ids!(added)), &lines('+', file.additions));
+                        set_label(cx, &row.label(ids!(removed)), &lines('−', file.deletions));
+                        style::place_in_group(
                             cx,
-                            &row.label(ids!(path)),
-                            &super::tail(&path, text::columns(width - 150.0, 10.0)),
+                            &row,
+                            *position == 0,
+                            *position + 1 == commit.files.len(),
                         );
-                        let counts = match (file.additions, file.deletions) {
-                            (None, None) => String::new(),
-                            (added, removed) => {
-                                format!("+{} −{}", added.unwrap_or(0), removed.unwrap_or(0))
-                            }
-                        };
-                        set_label(cx, &row.label(ids!(counts)), &counts);
                         self.drawn
                             .insert(index, (file.path.clone(), file.old_path.clone()));
                         row
@@ -828,11 +772,11 @@ impl Widget for CommitDiffScreen {
                 };
                 let item = list.item(cx, index, live_id!(Line));
                 let color = match row.kind {
-                    GitReviewRowKind::Added => rgb(0xDCFAE6),
-                    GitReviewRowKind::Removed => rgb(0xFFE8E8),
-                    GitReviewRowKind::Hunk => rgb(0xEDF2FF),
-                    GitReviewRowKind::Meta => rgb(0xF4F4F5),
-                    GitReviewRowKind::Context => rgb(0xFFFFFF),
+                    GitReviewRowKind::Added => rgb(crate::style::GREEN_SOFT),
+                    GitReviewRowKind::Removed => rgb(crate::style::RED_SOFT),
+                    GitReviewRowKind::Hunk => rgb(crate::style::BLUE_SOFT),
+                    GitReviewRowKind::Meta => rgb(crate::style::SUBTLE),
+                    GitReviewRowKind::Context => rgb(crate::style::SURFACE),
                 };
                 item.apply_over(cx, live! { draw_bg: { color: (color) } });
                 item.label(ids!(old)).set_text(cx, &row.old);

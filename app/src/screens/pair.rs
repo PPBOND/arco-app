@@ -6,6 +6,7 @@ use arco_mobile_core::{pairing, relay, tr, trf};
 use makepad_widgets::*;
 
 use crate::{
+    kit::controls::SwitchWidgetExt,
     state::{AppAction, AppState},
     style::{self, set_label},
 };
@@ -16,122 +17,156 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
+    use crate::kit::touch_scroll::*;
+    use crate::kit::controls::*;
+
+    // A field under its name, on a card.
+    PairCard = <Card> {
+        padding: {left: 16, right: 16, top: 14, bottom: 16}
+        draw_bg: { corner: (ARCO_CORNER_CARD) }
+    }
+
+    FieldName = <ArcoText> {
+        draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_SECTION) } }
+    }
 
     pub PairScreen = {{PairScreen}} {
         show_bg: true
-        draw_bg: {color: (ARCO_DESK)}
+        draw_bg: { color: (ARCO_DESK) }
         width: Fill, height: Fill
         flow: Down
-        <ScrollYView> {
+        <TouchPage> {
             width: Fill, height: Fill
-            flow: Down, spacing: 14
-            padding: {left: 16, right: 16, top: 10, bottom: 20}
-            intro = <View> {
-                width: Fill, height: Fit
-                flow: Down, spacing: 7
-                padding: {left: 2, right: 2, bottom: 3}
-                title = <LargeTitle> { width: Fill }
-                body = <MutedText> { width: Fill }
-            }
-            scan = <ArcoButton> {
-                visible: false
-                width: Fill
-                draw_icon: { svg_file: dep("crate://self/resources/icons/scan.svg") }
-            }
-            <Card> {
-                link_title = <StrongText> {}
-                link_box = <View> {
+            content = {
+                spacing: 14
+                padding: {left: 16, right: 16, top: 12, bottom: 24}
+                intro = <View> {
                     width: Fill, height: Fit
-                    link = <Field> { input_mode: Url, autocapitalize: None, autocorrect: Disabled }
-                }
-                // A recognized invitation is a secret: it is summarized instead of shown.
-                invite = <RoundedView> {
-                    visible: false
-                    width: Fill, height: Fit
-                    padding: {left: 12, right: 8, top: 10, bottom: 10}
-                    spacing: 10
-                    align: {y: 0.5}
-                    draw_bg: { color: (ARCO_PRIMARY_SOFT), border_radius: 6.0 }
-                    <Icon> {
-                        icon_walk: { width: 18, height: 18 }
-                        draw_icon: { svg_file: dep("crate://self/resources/icons/check.svg"), color: (ARCO_PRIMARY) }
+                    flow: Down, spacing: 8
+                    align: {x: 0.5}
+                    padding: {left: 12, right: 12, bottom: 8}
+                    <SymbolTile> {
+                        width: 72, height: 72
+                        margin: {bottom: 6}
+                        draw_bg: { corner: 19.0 }
+                        icon = {
+                            icon_walk: { width: 45, height: 45 }
+                            draw_icon: { svg_file: dep("crate://self/resources/icons/computer.svg") }
+                        }
                     }
+                    title = <ArcoText> {
+                        width: Fill
+                        align: {x: 0.5}
+                        draw_text: { text_style: <ArcoStrong> { font_size: 18.0 } }
+                    }
+                    body = <ArcoText> {
+                        width: Fill
+                        align: {x: 0.5}
+                        draw_text: { color: (ARCO_MUTED), text_style: { font_size: (ARCO_SIZE_SUB), line_spacing: 1.4 } }
+                    }
+                }
+                scan = <ArcoButton> {
+                    visible: false
+                    width: Fill
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/scan.svg") }
+                }
+                <PairCard> {
+                    link_title = <FieldName> {}
+                    link_box = <View> {
+                        width: Fill, height: Fit
+                        link = <Field> { input_mode: Url, autocapitalize: None, autocorrect: Disabled }
+                    }
+                    // A recognized invitation is a secret: it is summarized instead of shown.
+                    invite = <View> {
+                        visible: false
+                        width: Fill, height: Fit
+                        spacing: 10
+                        align: {y: 0.5}
+                        <Symbol> {
+                            icon_walk: { width: 26, height: 26 }
+                            draw_icon: { svg_file: dep("crate://self/resources/icons/done.svg"), color: (ARCO_GREEN) }
+                        }
+                        <View> {
+                            width: Fill, height: Fit
+                            flow: Down, spacing: 2
+                            invite_title = <StrongText> { width: Fill }
+                            invite_address = <MutedText> { width: Fill, flow: Right }
+                        }
+                        clear = <MiniButton> {}
+                    }
+                    destination = <View> {
+                        visible: false
+                        width: Fill, height: Fit
+                        spacing: 6
+                        <Symbol> {
+                            icon_walk: { width: 17, height: 17 }
+                            draw_icon: { svg_file: dep("crate://self/resources/icons/lock.svg"), color: (ARCO_GREEN) }
+                        }
+                        text = <MutedText> { width: Fill }
+                    }
+                    problem_box = <View> {
+                        visible: false
+                        width: Fill, height: Fit
+                        problem = <ErrorText> { width: Fill, draw_text: { text_style: { font_size: (ARCO_SIZE_FACTS) } } }
+                    }
+                    insecure = <View> {
+                        visible: false
+                        width: Fill, height: Fit
+                        flow: Down, spacing: 8
+                        warning = <ErrorText> { width: Fill, draw_text: { text_style: { font_size: (ARCO_SIZE_FACTS) } } }
+                        // The whole row turns it on and off.
+                        allow_insecure = <View> {
+                            width: Fill, height: 44
+                            align: {y: 0.5}
+                            spacing: 10
+                            cursor: Hand
+                            label = <ArcoText> { width: Fill }
+                            switch = <Switch> {}
+                        }
+                    }
+                }
+                direct = <PairCard> {
+                    visible: false
+                    code_title = <FieldName> {}
+                    code = <Field> { autocapitalize: None, autocorrect: Disabled }
+                    name_title = <FieldName> { margin: {top: 4} }
+                    device_name = <Field> {}
+                }
+                waiting = <PairCard> {
+                    visible: false
+                    spacing: 12
                     <View> {
                         width: Fill, height: Fit
-                        flow: Down, spacing: 2
-                        invite_title = <StrongText> { width: Fill, draw_text: { color: (ARCO_PRIMARY_DOWN) } }
-                        invite_address = <MutedText> { width: Fill, flow: Right }
+                        spacing: 8
+                        align: {y: 0.5}
+                        <Dot> { draw_bg: { color: (ARCO_ACCENT) } }
+                        wait_title = <StrongText> { width: Fill }
                     }
-                    clear = <ChipButton> {}
-                }
-                destination = <View> {
-                    visible: false
-                    width: Fill, height: Fit
-                    spacing: 8
-                    icon = <Icon> {
-                        icon_walk: { width: 16, height: 16, margin: {top: 1} }
-                        draw_icon: {
-                            svg_file: dep("crate://self/resources/icons/lock.svg")
-                            color: (ARCO_SUCCESS)
+                    code_groups = <SmoothView> {
+                        width: Fill, height: Fit
+                        padding: {top: 16, bottom: 16, left: 12, right: 12}
+                        align: {x: 0.5}
+                        draw_bg: { color: (ARCO_ACCENT_SOFT), corner: (ARCO_CORNER_FIELD) }
+                        text = <Label> {
+                            padding: 0
+                            draw_text: { color: (ARCO_TEXT), text_style: <ARCO_FONT_CODE> { font_size: 14.5 } }
                         }
                     }
-                    text = <MutedText> { width: Fill }
+                    wait_body = <MutedText> { width: Fill }
                 }
-                problem_box = <View> {
+                error_box = <View> {
                     visible: false
                     width: Fill, height: Fit
-                    problem = <ErrorText> { width: Fill, draw_text: { text_style: { font_size: 9.5 } } }
+                    padding: {left: 16, right: 16}
+                    error = <ErrorText> { width: Fill, draw_text: { text_style: { font_size: (ARCO_SIZE_SUB) } } }
                 }
-                insecure = <View> {
-                    visible: false
-                    width: Fill, height: Fit
-                    flow: Down, spacing: 6
-                    warning = <ErrorText> { width: Fill, draw_text: { text_style: { font_size: 9.5 } } }
-                    allow_insecure = <CheckBox> {
-                        draw_text: { color: (ARCO_TEXT) }
-                    }
-                }
-            }
-            direct = <Card> {
-                visible: false
-                code_title = <StrongText> {}
-                code = <Field> { autocapitalize: None, autocorrect: Disabled }
-                name_title = <StrongText> {}
-                device_name = <Field> {}
-            }
-            waiting = <Card> {
-                visible: false
-                spacing: 12
+                submit = <ArcoButton> { width: Fill }
                 <View> {
                     width: Fill, height: Fit
-                    spacing: 8
-                    align: {y: 0.5}
-                    <Dot> { draw_bg: { color: (ARCO_ACCENT) } }
-                    wait_title = <StrongText> { width: Fill }
+                    padding: {left: 16, right: 16}
+                    note = <MutedText> { width: Fill, align: {x: 0.5} }
                 }
-                code_groups = <RoundedView> {
-                    width: Fill, height: Fit
-                    padding: {top: 16, bottom: 16, left: 12, right: 12}
-                    align: {x: 0.5}
-                    draw_bg: { color: (ARCO_ACCENT_SOFT), border_radius: 6.0 }
-                    text = <Label> {
-                        padding: 0
-                        draw_text: {
-                            color: (ARCO_TEXT)
-                            text_style: <THEME_FONT_CODE> { font_size: 15.0 }
-                        }
-                    }
-                }
-                wait_body = <MutedText> { width: Fill }
             }
-            error_box = <View> {
-                visible: false
-                width: Fill, height: Fit
-                padding: {left: 6, right: 6}
-                error = <ErrorText> { width: Fill }
-            }
-            submit = <ArcoButton> { width: Fill }
-            note = <SmallText> { width: Fill, draw_text: { color: (ARCO_MUTED) } }
         }
     }
 }
@@ -163,9 +198,15 @@ impl Widget for PairScreen {
             if let Some(text) = self.text_input(ids!(device_name)).changed(actions) {
                 form.device_name = text;
             }
-            if let Some(allowed) = self.check_box(ids!(allow_insecure)).changed(actions) {
+            let tapped = self
+                .view(ids!(allow_insecure))
+                .finger_up(actions)
+                .is_some_and(|up| up.was_tap());
+            if tapped {
                 // The confirmation covers the address in the field now, and only that one.
-                form.set_trusted(allowed);
+                let trusted =
+                    pairing::parse_link(&form.link).is_ok_and(|link| form.trusts(&link.origin));
+                form.set_trusted(!trusted);
                 state.revision += 1;
             }
             // The destination line and the Pair button depend on what was typed.
@@ -247,6 +288,11 @@ impl PairScreen {
             &self.label(ids!(name_title)),
             tr!("这台手机的名称", "Name for this phone"),
         );
+        style::set_placeholder(
+            cx,
+            &self.text_input(ids!(device_name)),
+            tr!("手机名称", "Phone name"),
+        );
 
         let relay = form.is_relay();
         let mut address = None;
@@ -313,12 +359,12 @@ impl PairScreen {
                 "This private network address uses plain HTTP. Anyone on the same network can read the session. Only continue on a network you trust."
             ),
         );
-        let check = self.check_box(ids!(allow_insecure));
-        check.set_active(cx, trusted);
-        let trust = tr!("我信任这个网络", "I trust this network");
-        if check.text() != trust {
-            check.set_text(trust);
-        }
+        set_label(
+            cx,
+            &self.label(ids!(allow_insecure.label)),
+            tr!("我信任这个网络", "I trust this network"),
+        );
+        self.switch(ids!(allow_insecure.switch)).set(cx, trusted);
         self.view(ids!(direct)).set_visible(cx, typed && !relay);
 
         let waiting = form.relaying || form.code_groups.is_some();

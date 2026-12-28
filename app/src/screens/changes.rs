@@ -1,7 +1,7 @@
-//! The changes tab, where Kettu lists artifacts: an agent's work in Arco is the code it changed,
-//! so each project shows its branch and how many files are left uncommitted
-//! (`workspace.gitStatus`, asked for when the tab opens). A tap opens the project's files,
-//! which start with those changes; a long press opens the project's menu.
+//! What is left uncommitted across the projects: an agent's work is the code it changed, so each
+//! project shows its branch and how many files wait (`workspace.gitStatus`, asked for when the
+//! page opens). A tap opens the project's files, which start with those changes; a long press
+//! opens the project's menu.
 
 use std::collections::HashMap;
 
@@ -15,8 +15,7 @@ use makepad_widgets::*;
 use crate::{
     screens::threads::fill_section,
     state::{AppAction, AppState},
-    style::set_label,
-    text,
+    style::{self, set_label},
     workbench::WorkAction,
 };
 
@@ -29,63 +28,53 @@ live_design! {
     use crate::screens::threads::*;
 
     // One project: its folder, name, branch and changes, and a chevron.
-    ChangeRow = <View> {
-        width: Fill, height: Fit
-        padding: {left: 20, right: 16, top: 11, bottom: 11}
-        spacing: 12
-        align: {y: 0.5}
-        cursor: Hand
+    ChangeRow = <TapGroupRow> {
+        padding: {left: 14, right: 12, top: 11, bottom: 11}
+        draw_bg: { inset: 64.0 }
         <View> {
-            width: 20, height: 20
+            width: 38, height: 38
             align: {x: 0.5, y: 0.5}
-            <Icon> {
-                icon_walk: { width: 18, height: 18 }
-                draw_icon: { svg_file: dep("crate://self/resources/icons/folder.svg"), color: (ARCO_FOLDER) }
+            <Symbol> {
+                icon_walk: { width: 34, height: 34 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/folder_fill.svg"), color: (ARCO_FOLDER) }
             }
         }
         <View> {
             width: Fill, height: Fit
-            flow: Down, spacing: 3
-            name = <Label> {
-                padding: 0
-                draw_text: { color: (ARCO_TEXT), text_style: <ConversationStrong> { font_size: 12.0 } }
-            }
-            facts = <Label> {
-                padding: 0
-                draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> { font_size: 9.75 } }
-            }
+            flow: Down, spacing: 1
+            name = <LineText> { draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_BODY) } } }
+            facts = <LineText> { draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } } }
         }
         count_box = <RoundedView> {
             visible: false
-            width: Fit, height: 22
-            padding: {left: 8, right: 8}
+            width: Fit, height: 24
+            padding: {left: 9, right: 9}
             align: {x: 0.5, y: 0.5}
-            draw_bg: { color: (ARCO_ACCENT_SOFT), border_radius: 5.5 }
+            draw_bg: { color: (ARCO_ACCENT_SOFT), border_radius: 6.0 }
             count = <Label> {
                 padding: 0
-                draw_text: { color: (ARCO_ACCENT_DOWN), text_style: <ConversationStrong> { font_size: 9.0 } }
+                draw_text: { color: (ARCO_ACCENT), text_style: <ArcoStrong> { font_size: (ARCO_SIZE_META) } }
             }
         }
-        <Icon> {
-            icon_walk: { width: 10, height: 10 }
-            draw_icon: { svg_file: dep("crate://self/resources/icons/next.svg"), color: (ARCO_FAINT) }
-        }
+        <ChevronMark> {}
     }
 
     pub ChangesScreen = {{ChangesScreen}} {
         width: Fill, height: Fill
         flow: Down
+        show_bg: true, draw_bg: { color: (ARCO_DESK) }
         list = <PortalList> {
             width: Fill, height: Fill
-            Section = <KettuSection> {}
+            reuse_items: true
+            scroll_bar: { bar_size: 0.0 }
+            Section = <GroupHeading> { padding: {top: 8} }
             Change = <ChangeRow> {}
             Note = <View> {
                 width: Fill, height: Fit
-                padding: {left: 20, right: 20, top: 8, bottom: 8}
+                padding: {left: 32, right: 32, top: 8, bottom: 8}
                 text = <MutedText> { width: Fill }
             }
-            // Room for the last rows above the dock.
-            Tail = <View> { width: Fill, height: 96 }
+            Tail = <View> { width: Fill, height: 32 }
         }
     }
 }
@@ -172,10 +161,12 @@ fn facts(changes: Option<&ProjectChanges>, online: bool) -> (String, Option<usiz
                 )
             } else {
                 let count = git.files.len();
-                (
-                    trf!("{branch} · {count} 处变更", "{branch} · {count} changes"),
-                    Some(count),
-                )
+                let line = if count == 1 {
+                    trf!("{branch} · 1 处变更", "{branch} · 1 change")
+                } else {
+                    trf!("{branch} · {count} 处变更", "{branch} · {count} changes")
+                };
+                (line, Some(count))
             }
         }
     }
@@ -214,8 +205,8 @@ impl Widget for ChangesScreen {
                 continue;
             };
             let lines = lines(session);
-            let width = cx.turtle().inner_rect().size.x;
             let list = widget.as_portal_list();
+            super::keep_in_range(&list, lines.len());
             let Some(mut list) = list.borrow_mut() else {
                 continue;
             };
@@ -228,25 +219,20 @@ impl Widget for ChangesScreen {
                 let row = match line {
                     Line::Section(count) => {
                         let row = list.item(cx, index, live_id!(Section));
-                        fill_section(cx, &row, tr!("变更", "Changes"), Some(*count));
+                        fill_section(cx, &row, tr!("项目", "Projects"), Some(*count));
                         row
                     }
                     Line::Change(project) => {
                         let row = list.item(cx, index, live_id!(Change));
+                        let (first, last) =
+                            super::run_ends(&lines, index, |line| matches!(line, Line::Change(_)));
+                        style::place_in_group(cx, &row, first, last);
                         let (facts, count) = facts(
                             session.changes.by_project.get(&project.path),
                             *session.link() == Link::Ready,
                         );
-                        set_label(
-                            cx,
-                            &row.label(ids!(name)),
-                            &text::one_line(&project.name, text::columns(width - 150., 12.)),
-                        );
-                        set_label(
-                            cx,
-                            &row.label(ids!(facts)),
-                            &text::one_line(&facts, text::columns(width - 150., 9.75)),
-                        );
+                        set_label(cx, &row.label(ids!(name)), &project.name);
+                        set_label(cx, &row.label(ids!(facts)), &facts);
                         row.view(ids!(count_box)).set_visible(cx, count.is_some());
                         set_label(
                             cx,

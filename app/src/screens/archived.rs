@@ -1,6 +1,5 @@
-//! Archived conversations, like Kettu's archived list: grouped by when they last changed, each
-//! with Restore and Delete. Opened from the home, a project's page (that project only) or
-//! Settings. A tap opens the conversation, a long press its menu.
+//! Archived conversations, grouped by when they last changed, each with Restore and Delete.
+//! Opened from the conversations tab, a project's page (that project only) or Settings. A tap opens the conversation, a long press its menu.
 
 use std::collections::HashMap;
 
@@ -8,12 +7,14 @@ use arco_mobile_core::{tr, workbench::ARCHIVED_SCREEN};
 use makepad_widgets::*;
 
 use crate::{
+    kit::agent_mark::AgentMarkWidgetRefExt,
     screens::{
         menu,
-        threads::{Line, fill_section, fill_session_row, lines, local_offset_ms},
+        threads::{Line, fill_section, lines, local_offset_ms},
     },
-    state::{AppAction, AppState, Tab},
+    state::{AppAction, AppState},
     style::{self, set_label},
+    text,
     workbench::WorkAction,
 };
 
@@ -23,45 +24,54 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
+    use crate::kit::agent_mark::*;
     use crate::screens::threads::*;
 
-    ArchivedRow = <SessionRow> {
-        padding: {right: 10}
-        restore = <MiniButton> {}
-        delete = <PlainIconButton> {
-            icon_walk: {width: 14, height: 14}
-            draw_icon: { svg_file: dep("crate://self/resources/icons/remove.svg") }
+    // An archived conversation, with the way back to the lists.
+    ArchivedRow = <TapGroupRow> {
+        padding: {left: 14, right: 6, top: 11, bottom: 11}
+        spacing: 12
+        draw_bg: { inset: 64.0 }
+        mark = <AgentMark> {}
+        <View> {
+            width: Fill, height: Fit
+            flow: Down, spacing: 2
+            title = <LineText> { draw_text: { text_style: <ArcoStrong> { font_size: (ARCO_SIZE_BODY) } } }
+            facts = <LineText> { draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } } }
+        }
+        <View> {
+            width: Fit, height: Fit
+            align: {y: 0.5}
+            restore = <MiniButton> { enable_long_press: true }
+            delete = <PlainIconButton> {
+                enable_long_press: true
+                draw_icon: { svg_file: dep("crate://self/resources/icons/remove.svg") }
+            }
         }
     }
 
     pub ArchivedScreen = {{ArchivedScreen}} {
-        show_bg:true, draw_bg:{color:(ARCO_DESK)}
+        show_bg: true, draw_bg: { color: (ARCO_DESK) }
         width: Fill, height: Fill
         flow: Down
-        // As a tab of the dock, under the frame's top bar, the page names itself.
-        tab_title = <PageTitleRow> {
-            visible: false
-            text = <LargeTitle> {}
-            count = <MutedText> {}
-        }
         status = <View> {
             width: Fill, height: Fit
-            padding: {left: 20, right: 20, top: 6, bottom: 4}
+            padding: {left: 32, right: 32, top: 12, bottom: 4}
             text = <MutedText> { width: Fill }
         }
         list = <PortalList> {
             reuse_items: true
             width: Fill, height: Fill
-            Header = <KettuSection> { padding: {top: 14, bottom: 4} }
+            scroll_bar: { bar_size: 0.0 }
+            Header = <GroupHeading> {}
             Row = <ArchivedRow> {}
             More = <View> {
                 width: Fill, height: Fit
-                padding: 14
+                padding: 18
                 align: {x: 0.5}
-                more = <QuietButton> {}
+                more = <QuietButton> { enable_long_press: true }
             }
-            // Room for the last rows above the dock.
-            Tail = <View> { width: Fill, height: 96 }
+            Tail = <View> { width: Fill, height: 32 }
         }
     }
 }
@@ -114,30 +124,6 @@ impl Widget for ArchivedScreen {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        if let Some(state) = scope.data.get::<AppState>() {
-            let as_tab = state.tab() == Some(Tab::Archived);
-            let title = self.view(ids!(tab_title));
-            title.set_visible(cx, as_tab);
-            if as_tab {
-                let count = state
-                    .session()
-                    .map_or(0, |session| session.workbench.archived.threads.len());
-                set_label(
-                    cx,
-                    &title.label(ids!(text)),
-                    tr!("归档", "Archive"),
-                );
-                set_label(
-                    cx,
-                    &title.label(ids!(count)),
-                    &if count > 0 {
-                        count.to_string()
-                    } else {
-                        String::new()
-                    },
-                );
-            }
-        }
         if let Some(session) = scope.data.get::<AppState>().and_then(AppState::session) {
             let archived = &session.workbench.archived;
             let text = if let Some(error) = &archived.error {
@@ -180,10 +166,10 @@ impl Widget for ArchivedScreen {
             let more = archived.has_more() && archived.loaded;
             let lines = lines(&archived.threads, more, now, offset);
             let list = widget.as_portal_list();
+            super::keep_in_range(&list, lines.len());
             let Some(mut list) = list.borrow_mut() else {
                 continue;
             };
-            let width = cx.turtle().inner_rect().size.x;
             self.drawn.clear();
             list.set_item_range(cx, 0, lines.len());
             while let Some(index) = list.next_visible_item(cx) {
@@ -198,8 +184,25 @@ impl Widget for ArchivedScreen {
                             continue;
                         };
                         let row = list.item(cx, index, live_id!(Row));
-                        // Reserve the trailing actions. Archived timestamps read below the title.
-                        fill_session_row(cx, &row, thread, width - 174.0);
+                        let (first, last) =
+                            super::run_ends(&lines, index, |line| matches!(line, Line::Thread(_)));
+                        style::place_in_group(cx, &row, first, last);
+                        row.agent_mark(ids!(mark)).set(cx, &thread.agent_id);
+                        let title = text::flat(&thread.title);
+                        let title = if title.is_empty() {
+                            tr!("未命名会话", "Untitled")
+                        } else {
+                            &title
+                        };
+                        set_label(cx, &row.label(ids!(title)), title);
+                        let project = thread.cwd.as_deref().map(crate::app::project_name);
+                        let when = super::ago(thread.updated_at);
+                        let facts: Vec<&str> = [project, Some(when.as_str())]
+                            .into_iter()
+                            .flatten()
+                            .filter(|fact| !fact.is_empty())
+                            .collect();
+                        set_label(cx, &row.label(ids!(facts)), &facts.join(" · "));
                         style::set_button(cx, &row.button(ids!(restore)), tr!("恢复", "Restore"));
                         self.drawn.insert(index, thread.id.clone());
                         row

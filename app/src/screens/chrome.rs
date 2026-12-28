@@ -1,4 +1,5 @@
-//! Shared navigation, with a host switcher and a full-width bottom tab bar.
+//! The frame of a computer's pages: which computer it is and the page's tools on top, and at the
+//! bottom a floating tab bar beside the button that starts a conversation.
 use arco_mobile_core::{
     session::{Link, Session},
     tr,
@@ -7,9 +8,12 @@ use makepad_widgets::*;
 
 use crate::{
     state::{AppAction, AppState, Tab},
-    style::set_label,
+    style::{self, set_label},
     workbench::WorkAction,
 };
+
+/// The height of the bar on top, which the page starts under.
+pub const TOP_BAR: f64 = 52.0;
 
 live_design! {
     use link::theme::*;
@@ -17,49 +21,59 @@ live_design! {
     use link::shaders::*;
     use link::widgets::*;
     use crate::style::*;
+    use crate::screens::threads::*;
 
-    // An icon and its label share one hit area.
-    DockTab = <View> {
+    // A symbol over its name. The tab on screen has the filled symbol in the accent color on a
+    // soft capsule; the whole cell takes the tap.
+    BarTab = <View> {
         width: Fill, height: Fill
-        flow: Down, spacing: 4
+        flow: Down, spacing: 1
         align: {x: 0.5, y: 0.5}
         cursor: Hand
         show_bg: true
         draw_bg: {
-            color: #00000000
+            instance chosen: 0.0
+            uniform glow: (ARCO_GLASS_ON)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(5.0, 5.0, self.rect_size.x - 10.0, self.rect_size.y - 10.0, 7.0);
-                sdf.fill(self.color);
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, self.rect_size.y * 0.25);
+                sdf.fill(vec4(self.glow.xyz, self.glow.w * self.chosen));
                 return sdf.result;
             }
         }
-        // A single blue tint indicates selection; the whole cell accepts taps.
-        // Makepad fits an icon's paths into the top left of its walk, so the walk takes the
-        // icon's own shape and the tab centers it.
-        icon = <Icon> {
-            icon_walk: { width: 19, height: Fit }
-            draw_icon: { color: (ARCO_MUTED) }
+        off = <View> {
+            width: Fit, height: Fit
+            off_icon = <Symbol> { icon_walk: { width: 27, height: 27 }, draw_icon: { color: (ARCO_TEXT2) } }
+        }
+        on = <View> {
+            visible: false
+            width: Fit, height: Fit
+            on_icon = <Symbol> { icon_walk: { width: 27, height: 27 }, draw_icon: { color: (ARCO_PRIMARY) } }
         }
         caption = <Label> {
             padding: 0, flow: Right
-            draw_text: { color: (ARCO_MUTED), text_style: <ConversationBody> {font_size: 8.5} }
+            draw_text: { color: (ARCO_TEXT2), text_style: <ArcoStrong> { font_size: 7.9 } }
         }
     }
 
-    ComposeAction = <ToolbarButton> {
-        draw_icon: {
-            color: (ARCO_PRIMARY_INK)
-            color_hover: (ARCO_PRIMARY_INK)
-            color_focus: (ARCO_PRIMARY_INK)
-            color_down: (ARCO_PRIMARY_INK)
-        }
+    // The glass capsule that holds the tabs, with its shadow inside its own rectangle.
+    pub GlassBar = <View> {
+        show_bg: true
         draw_bg: {
-            uniform theme_primary_soft: (ARCO_PRIMARY_SOFT)
+            uniform glass: (ARCO_GLASS)
+            uniform rim: (ARCO_GLASS_RIM)
+            uniform shadow: (ARCO_SHADOW)
             fn pixel(self) -> vec4 {
-                let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                sdf.box(5.0, 6.0, self.rect_size.x - 10.0, self.rect_size.y - 12.0, 7.0);
-                sdf.fill(mix(self.theme_primary_soft, self.theme_primary_soft, self.down));
+                let size = self.rect_size;
+                let p = self.pos * size;
+                let shade = Sdf2d::viewport(p);
+                shade.box(6.0, 8.0, size.x - 12.0, size.y - 13.0, (size.y - 13.0) * 0.25);
+                let fall = clamp(1.0 - shade.shape / 6.0, 0.0, 1.0);
+                let sdf = Sdf2d::viewport(p);
+                sdf.clear(vec4(0.0, 0.0, 0.0, self.shadow.w * fall * fall));
+                sdf.box(5.0, 5.0, size.x - 10.0, size.y - 10.0, (size.y - 10.0) * 0.25);
+                sdf.fill_keep(self.glass);
+                sdf.stroke(self.rim, 0.35);
                 return sdf.result;
             }
         }
@@ -69,66 +83,81 @@ live_design! {
         width: Fill, height: Fill
         flow: Overlay
         top = <View> {
-            width: Fill, height: 58
-            padding: {left: 18,right: 10}
-            spacing: 1, align: {y:0.5}
+            width: Fill, height: 52
+            padding: {left: 11, right: 10}
+            spacing: 4, align: {y: 0.5}
             show_bg: true
-            draw_bg: {color:(ARCO_DESK)}
-            computer = <View> {
-                width: Fill, height: 44, cursor: Hand, spacing: 7, align: {y:0.5}
-                dot = <Dot> {width: 8,height: 8}
+            draw_bg: { color: (ARCO_DESK) }
+            // The computer, and the way to another one.
+            computer = <GlassBar> {
+                width: Fit, height: 50
+                padding: {left: 19, right: 16}
+                spacing: 8, align: {y: 0.5}
+                cursor: Hand
+                dot = <Dot> {}
                 host = <Label> {
                     width: Fit
                     padding: 0, flow: Right
-                    draw_text: {color: (ARCO_TEXT),text_style:<ConversationStrong>{font_size:11.5}}
+                    draw_text: { color: (ARCO_TEXT), text_style: <ArcoStrong> { font_size: (ARCO_SIZE_PILL) } }
                 }
-                <Icon> { icon_walk: {width: 10,height: Fit} draw_icon: {svg_file: dep("crate://self/resources/icons/down.svg"),color:(ARCO_MUTED)} }
+                <Symbol> {
+                    icon_walk: { width: 13, height: 13 }
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/down.svg"), color: (ARCO_MUTED) }
+                }
             }
-            refresh = <ToolbarButton> {
+            <View> { width: Fill, height: 1 }
+            refresh = <GlassButton> {
                 visible: false
-                draw_icon: {svg_file: dep("crate://self/resources/icons/refresh.svg")}
+                draw_icon: { svg_file: dep("crate://self/resources/icons/refresh.svg") }
             }
-            avatar = <ToolbarButton> {
-                draw_icon: {svg_file: dep("crate://self/resources/icons/settings.svg")}
+            search = <GlassButton> {
+                draw_icon: { svg_file: dep("crate://self/resources/icons/search.svg") }
             }
-            search = <ToolbarButton> {
-                draw_icon: {svg_file: dep("crate://self/resources/icons/search.svg")}
-            }
-            plus = <ComposeAction> {
-                draw_icon: {svg_file: dep("crate://self/resources/icons/nav-write.svg")}
+            settings = <GlassButton> {
+                draw_icon: { svg_file: dep("crate://self/resources/icons/settings.svg") }
             }
         }
-        <View> {
-            width: Fill,height: Fill,align:{y:1.0}
-            dock = <View> {
-                width: Fill,height: 64
-                flow: Down, show_bg:true, draw_bg: {color:(ARCO_SURFACE)}
-                <View> {width:Fill,height:0.5,show_bg:true,draw_bg:{color:(ARCO_BORDER)}}
-                <View> {
-                    width:Fill,height:Fill,padding:{left:4,right:4,bottom:2}
-                    sessions = <DockTab> {
-                        icon = {draw_icon: {svg_file: dep("crate://self/resources/icons/nav-chats.svg")}}
+        dock = <View> {
+            width: Fill, height: Fill
+            flow: Overlay
+            align: {y: 1.0}
+            <BottomFade> {}
+            <View> {
+                width: Fill, height: Fit
+                padding: {left: 11, right: 11, bottom: 7}
+                spacing: 1
+                align: {y: 0.5}
+                <GlassBar> {
+                    width: Fill, height: 72
+                    padding: 9
+                    chats = <BarTab> {
+                        off = { off_icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/tab-chats.svg") } } }
+                        on = { on_icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/tab-chats-on.svg") } } }
                     }
-                    projects = <DockTab> {
-                        icon = {draw_icon: {svg_file: dep("crate://self/resources/icons/folder.svg")}}
+                    projects = <BarTab> {
+                        off = { off_icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/tab-projects.svg") } } }
+                        on = { on_icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/tab-projects-on.svg") } } }
                     }
-                    archived = <DockTab> {
-                        icon = {draw_icon: {svg_file: dep("crate://self/resources/icons/nav-archive.svg")}}
+                    workflows = <BarTab> {
+                        off = { off_icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/tab-workflows.svg") } } }
+                        on = { on_icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/tab-workflows-on.svg") } } }
                     }
-                    usage = <DockTab> {
-                        icon = {icon_walk:{width:19,height:Fit},draw_icon: {svg_file: dep("crate://self/resources/icons/nav-stats.svg")}}
+                    usage = <BarTab> {
+                        off = { off_icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/tab-usage.svg") } } }
+                        on = { on_icon = { draw_icon: { svg_file: dep("crate://self/resources/icons/tab-usage-on.svg") } } }
                     }
                 }
+                compose = <ComposeButton> { width: 72, height: 72 }
             }
         }
     }
 }
 
-/// The dock's tabs, in order, and their views.
-const TAB_IDS: [(Tab, &[LiveId]); 4] = [
-    (Tab::Sessions, ids!(sessions)),
+/// The tabs of the bar, in order, and their views.
+const TABS: [(Tab, &[LiveId]); 4] = [
+    (Tab::Sessions, ids!(chats)),
     (Tab::Projects, ids!(projects)),
-    (Tab::Archived, ids!(archived)),
+    (Tab::Workflows, ids!(workflows)),
     (Tab::Usage, ids!(usage)),
 ];
 
@@ -137,13 +166,15 @@ const TAB_IDS: [(Tab, &[LiveId]); 4] = [
 struct Shown {
     tab: Tab,
     host: String,
+    /// Columns of the computer's name that fit beside the tools.
     host_columns: usize,
     english: bool,
     dark: bool,
     /// The color of the connection's dot.
     link: u32,
-
     refresh: Option<bool>,
+    /// The bar of [`crate::screens::select`] is in the place of the tabs.
+    selecting: bool,
 }
 
 #[derive(Live, LiveHook, Widget)]
@@ -162,18 +193,27 @@ impl Widget for MainChrome {
         };
         let tapped = |view: ViewRef| view.finger_up(actions).is_some_and(|up| up.was_tap());
         let mut intents = Vec::new();
-        for (tab, id) in TAB_IDS {
+        for (tab, id) in TABS {
             if tapped(self.view(id)) {
                 intents.push(AppAction::Tab(tab));
             }
         }
-        if self.button(ids!(plus)).clicked(actions) {
-            intents.push(AppAction::NewSession);
+        if self.button(ids!(compose)).clicked(actions) {
+            // On the workflows' page the button starts one of them.
+            let workflows = scope
+                .data
+                .get::<AppState>()
+                .is_some_and(|state| state.tab() == Some(Tab::Workflows));
+            intents.push(if workflows {
+                AppAction::Work(WorkAction::NewWorkflow)
+            } else {
+                AppAction::NewSession
+            });
         }
         if tapped(self.view(ids!(computer))) {
             intents.push(AppAction::OpenHosts);
         }
-        if self.button(ids!(avatar)).clicked(actions) {
+        if self.button(ids!(settings)).clicked(actions) {
             intents.push(AppAction::Work(WorkAction::OpenSettings));
         }
         if self.button(ids!(search)).clicked(actions) {
@@ -192,30 +232,28 @@ impl Widget for MainChrome {
             && let Some(tab) = state.tab()
         {
             let session = state.session();
-            let actions = if tab == Tab::Usage { 4.0 } else { 3.0 };
-            let width = cx.turtle().inner_rect().size.x;
-            // Keep all toolbar targets at their own width even with a long host name.
-            // Budget for the wider Latin glyphs as well as Han, the dot and the chevron.
-            let host_columns = ((width - 65.0 - actions * 44.0).max(0.0) / 14.5) as usize;
+            // Beside the name: the bar's padding, two tools with their gaps, and in the capsule
+            // its padding, the dot and the chevron.
+            let room = cx.turtle().inner_rect().size.x - 21.0 - 100.0 - 72.0;
             let shown = Shown {
                 tab,
-                host_columns,
+                host_columns: crate::text::columns(room, 11.25).max(6),
                 english: arco_mobile_core::i18n::is_english(),
-                dark: crate::style::is_dark(),
+                dark: style::is_dark(),
                 host: state
                     .active
                     .as_ref()
                     .map(|active| active.record.label.clone())
                     .unwrap_or_default(),
                 link: match session.map(Session::link) {
-                    Some(Link::Ready) => 0x2FB26A,
-                    Some(Link::Connecting { attempt: 0 }) => 0x0060E2,
-                    Some(Link::Connecting { .. }) => 0xF2581B,
-                    _ => 0x9A9A9A,
+                    Some(Link::Ready) => style::GREEN,
+                    Some(Link::Connecting { attempt: 0 }) => style::BLUE,
+                    Some(Link::Connecting { .. }) => style::ORANGE,
+                    _ => style::GRAY,
                 },
-
                 refresh: (tab == Tab::Usage)
                     .then(|| state.is_ready() && !session.is_some_and(Session::refreshing_agents)),
+                selecting: state.work.selection.is_some(),
             };
             if self.shown.as_ref() != Some(&shown) {
                 self.fill(cx, &shown);
@@ -228,44 +266,40 @@ impl Widget for MainChrome {
 
 impl MainChrome {
     fn fill(&mut self, cx: &mut Cx, shown: &Shown) {
-        for (tab, id) in TAB_IDS {
-            let ink = crate::style::rgb(if tab == shown.tab {
-                0x0060E2
-            } else {
-                crate::style::ARCO_MUTED
-            });
+        for (tab, id) in TABS {
             let view = self.view(id);
-            let fill = if tab == shown.tab {
-                crate::style::rgb(0xE9F1FC)
-            } else {
-                vec4(0., 0., 0., 0.)
-            };
-            view.apply_over(cx, live! { draw_bg: { color: (fill) } });
+            let chosen = tab == shown.tab;
+            let amount = f64::from(chosen);
+            view.apply_over(cx, live! { draw_bg: { chosen: (amount) } });
+            view.view(ids!(off)).set_visible(cx, !chosen);
+            view.view(ids!(on)).set_visible(cx, chosen);
             let title = match tab {
                 Tab::Sessions => tr!("会话", "Chats"),
                 Tab::Projects => tr!("项目", "Projects"),
-                Tab::Archived => tr!("归档", "Archive"),
+                Tab::Workflows => tr!("工作流", "Workflows"),
                 Tab::Usage => tr!("用量", "Usage"),
             };
             let caption = view.label(ids!(caption));
             set_label(cx, &caption, title);
-            caption.apply_over(cx, live! { draw_text:{color:(ink)} });
-
-            view.widget(ids!(icon))
-                .apply_over(cx, live! { draw_icon: { color: (ink) } });
+            let ink = style::rgb(if chosen { style::BLUE } else { style::TEXT2 });
+            caption.apply_over(cx, live! { draw_text: { color: (ink) } });
         }
+        self.view(ids!(dock)).set_visible(cx, !shown.selecting);
         let host = if shown.host.is_empty() {
             tr!("电脑", "Computer").to_owned()
         } else {
             crate::text::one_line(&shown.host, shown.host_columns)
         };
         set_label(cx, &self.label(ids!(host)), &host);
-        let dot = crate::style::rgb(shown.link);
+        let dot = style::rgb(shown.link);
         self.view(ids!(dot))
             .apply_over(cx, live! { draw_bg: { color: (dot) } });
+        // The usage page reads the limits again where the others search.
         let refresh = self.button(ids!(refresh));
         refresh.set_visible(cx, shown.refresh.is_some());
         refresh.set_enabled(cx, shown.refresh == Some(true));
+        self.button(ids!(search))
+            .set_visible(cx, shown.refresh.is_none());
         self.redraw(cx);
     }
 }

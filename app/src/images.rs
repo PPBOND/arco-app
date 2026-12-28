@@ -18,9 +18,9 @@ use arco_mobile_core::media;
 use makepad_widgets::{image_cache::ImageBuffer, *};
 
 /// Thumbnails are scaled to at most this many pixels on the long side.
-pub const THUMB_SIDE: usize = 480;
+pub const THUMB_SIDE: usize = media::THUMB_SIDE as usize;
 /// The viewer keeps at most this; phones send images at 1568 px.
-pub const FULL_SIDE: usize = 2048;
+pub const FULL_SIDE: usize = media::FULL_SIDE as usize;
 /// Larger images are not decoded at all: their pixels alone would take over 100 MB.
 pub const MAX_PIXELS: usize = 24_000_000;
 /// Nor are payloads of more than this many base64 characters.

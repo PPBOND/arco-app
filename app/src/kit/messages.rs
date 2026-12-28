@@ -23,10 +23,10 @@ use std::{
 use arco_mobile_core::{
     media,
     proto::{
-        InteractionRequest, Item, ItemKind, NoticeLevel, RequestBody, RequestResolution,
-        StopReason, ThreadStatus, ToolStatus,
+        InteractionRequest, Item, ItemKind, NoticeLevel, PlanStatus, RequestBody,
+        RequestResolution, StopReason, ThreadStatus, ToolStatus,
     },
-    session::{Answerable, ChatPicture, Session},
+    session::{Answerable, ChatPicture, Link, PictureKey, Session},
     timeline::Timeline,
     tr, trf,
 };
@@ -38,7 +38,7 @@ use makepad_widgets::{
 use super::motion::Motion;
 
 use crate::{
-    images::{self, Cache as ImageCache},
+    images::{self, Cache as ImageCache, Decoded},
     kit::{chat_line::ChatLineAction, message_markdown::visit_code_text},
     render::{self, Anchor, Line, StepIcon, Tone},
     state::{AppAction, AppState, ImageKey, Picker},
@@ -108,6 +108,15 @@ struct DrawnRow {
     pictures: usize,
     picture_start: usize,
     project_path: Option<String>,
+    /// The row's pictures that the host sends on request.
+    requested: Vec<PictureKey>,
+}
+
+impl DrawnRow {
+    fn set_project_path(&mut self, path: Option<String>) {
+        self.requested.extend(path.clone().map(PictureKey::Project));
+        self.project_path = path;
+    }
 }
 
 /// What the rows of one item draw, worked out again only when the item changes.
@@ -119,8 +128,8 @@ struct ItemView {
     parts: Rc<Vec<String>>,
     /// The files a user message names.
     files: Rc<str>,
-    /// A cache key per picture the item carries, in order.
-    pictures: Rc<Vec<String>>,
+    /// A cache key per picture the item carries, in order. `None` where its page left it out.
+    pictures: Rc<Vec<Option<String>>>,
     /// Local Markdown links by the part immediately preceding their preview.
     links: Rc<Vec<(usize, String)>>,
     /// Inline pictures stored in the source at this part, by original image number.
@@ -508,6 +517,7 @@ live_design! {
     use link::moly_kit_theme::*;
     use link::shaders::*;
 
+    use crate::style::*;
     use crate::kit::chat_line::*;
     use crate::kit::message_markdown::MessageCodeFont;
 
@@ -524,8 +534,8 @@ live_design! {
         icon_tool: dep("crate://self/resources/icons/tool.svg"),
         icon_closed: dep("crate://self/resources/icons/next.svg"),
         icon_open: dep("crate://self/resources/icons/down.svg"),
-        icon_done: dep("crate://self/resources/icons/check.svg"),
-        icon_stopped: dep("crate://self/resources/icons/stop.svg"),
+        icon_done: dep("crate://self/resources/icons/done.svg"),
+        icon_stopped: dep("crate://self/resources/icons/stop_round.svg"),
 
         list = <PortalList> {
             width: Fill, height: Fill
@@ -562,35 +572,9 @@ live_design! {
             width: Fill, height: Fill
             align: {x: 1.0, y: 1.0},
             padding: {right: 12, bottom: 8}
-            jump_to_bottom = <Button> {
-                width: 36,
-                height: 36,
-                text: "",
-                margin: {left: 2, right: 2, top: 2, bottom: 10},
-                icon_walk: {
-                    width: 16, height: 16
-                    margin: {left: 4.5, top: 6.5},
-                }
-                draw_icon: {
-                    svg_file: dep("crate://self/resources/kit/jump_to_bottom.svg")
-                    color: (ARCO_TEXT),
-                    color_hover: (ARCO_TEXT)
-                }
-                draw_bg: {
-                    uniform theme_border: (ARCO_BORDER)
-                    uniform theme_raised: (ARCO_RAISED)
-                    fn pixel(self) -> vec4 {
-                        let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                        let center = self.rect_size * 0.5;
-                        let radius = min(self.rect_size.x, self.rect_size.y) * 0.5;
-
-                        sdf.circle(center.x, center.y, radius - 1.0);
-                        sdf.fill_keep(self.theme_raised);
-                        sdf.stroke(self.theme_border, 1.5);
-
-                        return sdf.result
-                    }
-                }
+            jump_to_bottom = <GlassButton> {
+                icon_walk: { width: 19, height: 19 }
+                draw_icon: { svg_file: dep("crate://self/resources/icons/down.svg") }
             }
         }
     }
@@ -843,34 +827,17 @@ impl Widget for Messages {
         if let Some(state) = scope.data.get::<AppState>()
             && let Some(active) = &state.active
             && let Some(thread) = &active.session.thread
-            && let Some(cwd) = thread.summary.as_ref().and_then(|s| s.cwd.as_ref())
-            && self
-                .drawn
-                .values()
-                .filter_map(|row| row.project_path.as_deref())
-                .any(|path| thread.picture(path).is_none())
         {
-            let mut visible: Vec<_> = self
-                .drawn
-                .iter()
-                .filter_map(|(index, row)| row.project_path.as_ref().map(|path| (*index, path)))
-                .collect();
-            visible.sort_unstable();
-            let mut paths = Vec::new();
-            for (_, path) in visible {
-                if !paths.contains(path) {
-                    paths.push(path.clone());
-                }
-            }
-            if active.session.wants_chat_pictures(&paths) {
+            let in_view = in_view(&self.drawn);
+            if active.session.wants_pictures(&in_view) {
                 cx.widget_action(
                     self.widget_uid(),
                     &scope.path,
                     AppAction::LoadPictures {
                         host: active.record.id.clone(),
                         thread: thread.id.clone(),
-                        cwd: cwd.clone(),
-                        paths,
+                        cwd: thread.summary.as_ref().and_then(|s| s.cwd.clone()),
+                        in_view,
                     },
                 );
             }
@@ -1048,7 +1015,7 @@ impl Messages {
                 && index < dirty
                 && let Some(previous) = self.drawn.get_mut(&index)
                 && (previous.pictures == 0 || !self.thumbs_changed)
-                && (previous.project_path.is_none() || (same_session_state && !self.thumbs_changed))
+                && (previous.requested.is_empty() || (same_session_state && !self.thumbs_changed))
                 && let Some((template, widget)) = list.get_item(index)
                 && previous.widget == Some(widget.widget_uid())
                 && (template != live_id!(RequestLine) || same_session_state)
@@ -1093,9 +1060,8 @@ impl Messages {
                         let key = render::work_key(&items[first]);
                         let open = state.expanded.contains(&key);
                         let summary = &self.rows.summaries[&first];
-                        let columns = text::columns(width - 110.0, 10.0);
                         row.label(ids!(summary))
-                            .set_text(cx, &text::one_line(&summary.text, columns));
+                            .set_text(cx, &text::flat(&summary.text));
                         let tone = if summary.failed {
                             Tone::Danger
                         } else if summary.live {
@@ -1120,7 +1086,9 @@ impl Messages {
                         index: at,
                         part,
                         grouped,
-                    } => self.draw_step_part(cx, &mut list, index, &items[at], part, grouped),
+                    } => {
+                        self.draw_step_part(cx, &mut list, index, &items[at], state, part, grouped)
+                    }
                 };
                 drawn.visible = true;
                 drawn.widget = Some(row.widget_uid());
@@ -1221,8 +1189,7 @@ impl Messages {
                 row.view(ids!(files_box)).set_visible(cx, files);
                 row.label(ids!(files)).set_text(cx, &view.files);
                 if part == 0 {
-                    drawn.pictures =
-                        fill_pictures(cx, &row, item, &view.pictures, 0, 4, &mut self.thumbs);
+                    self.fill_pictures(cx, &row, session, item, &view.pictures, 4, &mut drawn);
                 }
                 row
             }
@@ -1242,7 +1209,7 @@ impl Messages {
                     .iter()
                     .find(|(at, _)| *at == part)
                     .map(|(_, href)| href.as_str());
-                drawn.project_path = fill_project_picture(
+                let path = fill_project_picture(
                     cx,
                     &row,
                     session,
@@ -1250,10 +1217,12 @@ impl Messages {
                     self.measured_width - 36.0,
                     &mut self.thumbs,
                 );
+                drawn.set_project_path(path);
                 if let Some(&(_, picture)) = view.inline_pictures.iter().find(|(at, _)| *at == part) {
                     drawn.picture_start = picture;
-                    let keys = view.pictures.get(picture..picture + 1).unwrap_or_default();
-                    drawn.pictures = fill_pictures(cx, &row, item, keys, picture, 4, &mut self.thumbs);
+                    let keys = view.pictures.clone();
+                    let keys = keys.get(picture..picture + 1).unwrap_or_default();
+                    self.fill_pictures(cx, &row, session, item, keys, 4, &mut drawn);
                 } else {
                     hide_pictures(cx, &row, 4);
                 }
@@ -1261,10 +1230,33 @@ impl Messages {
             }
             ItemKind::Plan { entries } => {
                 let row = list.item(cx, index, live_id!(PlanLine));
+                let parts = &self.rows.views[&item.id].parts;
+                let (first, last) = (part == 0, part + 1 == parts.len());
                 row.label(ids!(title)).set_text(cx, tr!("计划", "Plan"));
                 row.label(ids!(progress))
                     .set_text(cx, &render::plan_progress(entries));
-                row.label(ids!(text)).set_text(cx, &self.rows.views[&item.id].parts[part]);
+                row.view(ids!(head)).set_visible(cx, first);
+                row.view(ids!(foot)).set_visible(cx, last);
+                let (status, text) = render::plan_part(&parts[part]);
+                // Text a long step goes on with has no mark of its own, only its room.
+                let (symbol, color) = match status {
+                    Some(PlanStatus::Completed) => (live_id!(done), rgb(crate::style::GREEN)),
+                    Some(PlanStatus::InProgress) => (live_id!(running), rgb(crate::style::BLUE)),
+                    Some(PlanStatus::Pending) => (live_id!(pending), rgb(crate::style::DISABLED)),
+                    None => (live_id!(pending), vec4(0., 0., 0., 0.)),
+                };
+                crate::style::set_symbol(cx, &row.widget(ids!(mark)), symbol, color);
+                let label = row.label(ids!(text));
+                label.set_text(cx, text);
+                let ink = rgb(if status == Some(PlanStatus::Completed) {
+                    crate::style::MUTED
+                } else {
+                    crate::style::LABEL
+                });
+                label.apply_over(cx, live! { draw_text: { color: (ink) } });
+                crate::style::place_in_group(cx, &row, first, last);
+                let (above, below) = (if first { 8.0 } else { 0.0 }, if last { 8.0 } else { 0.0 });
+                row.apply_over(cx, live! { margin: { top: (above), bottom: (below) } });
                 row
             }
             ItemKind::Request(request) => {
@@ -1284,12 +1276,16 @@ impl Messages {
             ItemKind::Notice { level, text, .. } => {
                 let row = list.item(cx, index, live_id!(NoticeLine));
                 let (fill, ink) = match level {
-                    NoticeLevel::Info if text == "Codex hook preToolUse: blocked" => {
-                        (rgb(0xF9F4E6), rgb(0x936600))
-                    }
-                    NoticeLevel::Info => (vec4(0., 0., 0., 0.), rgb(0x697380)),
-                    NoticeLevel::Warning => (rgb(0xF9F4E6), rgb(0x936600)),
-                    NoticeLevel::Error => (rgb(0xFAF3F2), rgb(0xAC3B2D)),
+                    NoticeLevel::Info if text == "Codex hook preToolUse: blocked" => (
+                        rgb(crate::style::ORANGE_SOFT),
+                        rgb(crate::style::ORANGE_INK),
+                    ),
+                    NoticeLevel::Info => (vec4(0., 0., 0., 0.), rgb(crate::style::MUTED)),
+                    NoticeLevel::Warning => (
+                        rgb(crate::style::ORANGE_SOFT),
+                        rgb(crate::style::ORANGE_INK),
+                    ),
+                    NoticeLevel::Error => (rgb(crate::style::RED_SOFT), rgb(crate::style::RED_INK)),
                 };
                 row.view(ids!(box))
                     .apply_over(cx, live! { draw_bg: { color: (fill) } });
@@ -1310,9 +1306,9 @@ impl Messages {
                 row.label(ids!(text))
                     .set_text(cx, &render::turn_end(*stop_reason, *duration_ms, tokens));
                 let (icon, color) = match stop_reason {
-                    StopReason::EndTurn => (self.icon_done.clone(), rgb(0x22A06B)),
-                    StopReason::Cancelled => (self.icon_stopped.clone(), rgb(0x9A9A9A)),
-                    _ => (self.icon_stopped.clone(), rgb(0xDC3F3A)),
+                    StopReason::EndTurn => (self.icon_done.clone(), rgb(crate::style::GREEN)),
+                    StopReason::Cancelled => (self.icon_stopped.clone(), rgb(crate::style::GRAY)),
+                    _ => (self.icon_stopped.clone(), rgb(crate::style::RED)),
                 };
                 row.widget(ids!(icon)).apply_over(
                     cx,
@@ -1342,10 +1338,8 @@ impl Messages {
         let row = list.item(cx, index, live_id!(StepLine));
         let open = state.expanded.contains(&item.id);
         let (title, status) = render::step_line(item);
-        let indent = if grouped { 30.0 } else { 12.0 };
-        let columns = text::columns(width - indent - 110.0, 10.0);
-        row.label(ids!(title))
-            .set_text(cx, &text::one_line(&title, columns));
+        let indent = if grouped { 32.0 } else { 14.0 };
+        row.label(ids!(title)).set_text(cx, &text::flat(&title));
         row.view(ids!(state_box)).set_visible(cx, status.is_some());
         let tone = status.map_or(Tone::Muted, |(_, tone)| tone);
         if let Some((text, tone)) = status {
@@ -1364,9 +1358,8 @@ impl Messages {
             ..Default::default()
         };
         if open {
-            let view = self.view_of(item);
-            let single = view.parts.len() <= 1;
-            drawn.pictures = self.fill_step_body(cx, &row, item, &view, 0, single);
+            let single = self.view_of(item).parts.len() <= 1;
+            self.fill_step_body(cx, &row, state, item, 0, single, &mut drawn);
         } else {
             hide_pictures(cx, &row, 2);
         }
@@ -1381,7 +1374,7 @@ impl Messages {
             _ => None,
         };
         if let Some(session) = state.session() {
-            drawn.project_path = fill_project_picture(
+            let path = fill_project_picture(
                 cx,
                 &row,
                 session,
@@ -1389,45 +1382,49 @@ impl Messages {
                 width - indent - 26.0 - 18.0,
                 &mut self.thumbs,
             );
+            drawn.set_project_path(path);
         }
         (row, drawn)
     }
 
     /// A later part of an expanded step's output.
+    #[allow(clippy::too_many_arguments)]
     fn draw_step_part(
         &mut self,
         cx: &mut Cx2d,
         list: &mut PortalList,
         index: usize,
         item: &Item,
+        state: &AppState,
         part: usize,
         grouped: bool,
     ) -> (WidgetRef, DrawnRow) {
         let row = list.item(cx, index, live_id!(StepPart));
-        let indent = if grouped { 56.0 } else { 38.0 };
+        let indent = if grouped { 58.0 } else { 40.0 };
         row.apply_over(cx, live! { padding: { left: (indent) } });
-        let view = self.view_of(item);
-        let last = part + 1 >= view.parts.len();
-        let pictures = self.fill_step_body(cx, &row, item, &view, part, last);
-        let drawn = DrawnRow {
+        let last = part + 1 >= self.view_of(item).parts.len();
+        let mut drawn = DrawnRow {
             item_id: item.id.clone(),
-            pictures,
             ..Default::default()
         };
+        self.fill_step_body(cx, &row, state, item, part, last, &mut drawn);
         (row, drawn)
     }
 
     /// One part of a step's output: reasoning as muted Markdown, a tool's output as code, and
-    /// under the last part the tool's pictures. Returns how many pictures it shows.
+    /// under the last part the tool's pictures.
+    #[allow(clippy::too_many_arguments)]
     fn fill_step_body(
         &mut self,
         cx: &mut Cx2d,
         row: &WidgetRef,
+        state: &AppState,
         item: &Item,
-        view: &ItemView,
         part: usize,
         last: bool,
-    ) -> usize {
+        drawn: &mut DrawnRow,
+    ) {
+        let view = self.view_of(item);
         let text = view.parts.get(part).map_or("", String::as_str);
         let reasoning = matches!(item.kind, ItemKind::Reasoning { .. });
         row.view(ids!(code)).set_visible(cx, !reasoning && !text.is_empty());
@@ -1437,12 +1434,91 @@ impl Messages {
         } else {
             row.label(ids!(code.text)).set_text(cx, text);
         }
-        if last && !reasoning {
-            fill_pictures(cx, row, item, &view.pictures, 0, 2, &mut self.thumbs)
-        } else {
-            hide_pictures(cx, row, 2);
-            0
+        match state.session() {
+            Some(session) if last && !reasoning => {
+                self.fill_pictures(cx, row, session, item, &view.pictures, 2, drawn);
+            }
+            _ => hide_pictures(cx, row, 2),
         }
+    }
+
+    /// Shows the item's pictures from `drawn.picture_start` in the row's slots, decoding them in
+    /// the background, and notes them in `drawn`. With more pictures than slots, the last slot
+    /// says how many more there are; they are paged through full screen.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_pictures(
+        &mut self,
+        cx: &mut Cx2d,
+        row: &WidgetRef,
+        session: &Session,
+        item: &Item,
+        keys: &[Option<String>],
+        slots: usize,
+        drawn: &mut DrawnRow,
+    ) {
+        let shown = keys.len().min(slots);
+        let side = if shown > 1 {
+            PICTURE_SIDE_MANY
+        } else {
+            PICTURE_SIDE
+        };
+        let mut visible = 0;
+        let mut blank: Option<Blank> = None;
+        for (position, slot) in PICTURE_SLOTS.iter().take(slots).enumerate() {
+            let view = row.view(slot);
+            let index = drawn.picture_start + position;
+            let picture = keys.get(position).map(|key| match key {
+                Some(key) => {
+                    let data = || media::item_images(item).get(index).map(|image| image.data);
+                    thumbnail(&mut self.thumbs, key, data)
+                }
+                None => {
+                    let key = PictureKey::Item {
+                        item_id: item.id.clone(),
+                        index,
+                    };
+                    let picture = requested_picture(session, &key, &mut self.thumbs);
+                    drawn.requested.push(key);
+                    picture
+                }
+            });
+            let decoded = match picture {
+                Some(Ok(decoded)) => Some(decoded),
+                Some(Err(this)) => {
+                    // One that still loads says more than one that failed.
+                    blank = blank
+                        .filter(|first| first.waiting || !this.waiting)
+                        .or(Some(this));
+                    None
+                }
+                None => None,
+            };
+            view.set_visible(cx, decoded.is_some());
+            let Some(decoded) = decoded else {
+                // A reused row lets go of the picture it showed for another line.
+                release_picture(cx, &view.image(ids!(image)));
+                continue;
+            };
+            visible += 1;
+            let (width, height) = images::fit(decoded.width, decoded.height, side, side);
+            let picture = view.image(ids!(image));
+            picture.set_texture(cx, Some(decoded.texture));
+            picture.apply_over(cx, live! { width: (width), height: (height) });
+            let more = keys.len().saturating_sub(slots);
+            let badge = position + 1 == slots && more > 0;
+            view.view(ids!(more)).set_visible(cx, badge);
+            if badge {
+                view.label(ids!(count)).set_text(cx, &format!("+{more}"));
+            }
+        }
+        row.view(ids!(images)).set_visible(cx, visible > 0);
+        let status = row.view(ids!(picture_status));
+        let blank = blank.filter(|_| visible == 0);
+        status.set_visible(cx, blank.is_some());
+        if let Some(blank) = blank {
+            crate::style::set_label(cx, &status.label(ids!(picture_label)), blank.text);
+        }
+        drawn.pictures = shown;
     }
 
     fn set_icon(&self, cx: &mut Cx, row: &WidgetRef, icon: StepIcon, tone: Tone) {
@@ -1454,7 +1530,7 @@ impl Messages {
             StepIcon::Tool => self.icon_tool.clone(),
         };
         let color = match tone {
-            Tone::Muted => rgb(0x6E6E6E),
+            Tone::Muted => rgb(crate::style::MUTED),
             tone => tone_color(tone),
         };
         row.widget(ids!(badge.icon))
@@ -1500,11 +1576,18 @@ impl Messages {
             Answerable::OnHost
         };
         let frozen = busy || answerable != Answerable::Yes;
-        let buttons = if pending {
-            request_buttons(request)
+        let (buttons, paired) = if pending {
+            beside(request_buttons(request))
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
+        let pair = row.view(ids!(pair));
+        pair.set_visible(cx, !buttons.is_empty());
+        if paired {
+            pair.apply_over(cx, live! { flow: Right });
+        } else {
+            pair.apply_over(cx, live! { flow: Down });
+        }
         let mut first_allow = true;
         for (position, id) in [ids!(opt0), ids!(opt1), ids!(opt2), ids!(opt3)]
             .iter()
@@ -1515,12 +1598,14 @@ impl Messages {
                 Some((label, reject, _)) => {
                     button.set_visible(cx, true);
                     button.set_text(cx, label);
-                    // Kettu's order of emphasis: the first allowing choice is soft blue, other
-                    // allowing choices are outlined, declining choices are outlined in red.
-                    let (base, line, text) = match (*reject, first_allow) {
-                        (true, _) => (rgb(0xFFFFFF), rgb(0xE2E2E4), rgb(0xDC3F3A)),
-                        (false, true) => (rgb(0xE8F0FC), vec4(0.0, 0.0, 0.0, 0.0), rgb(0x0060E2)),
-                        (false, false) => (rgb(0xFFFFFF), rgb(0xE2E2E4), rgb(0x1F1F1F)),
+                    // The first allowing choice is the main action; declining choices are red.
+                    let (base, text) = match (*reject, first_allow) {
+                        (true, _) => (rgb(crate::style::SURFACE), rgb(crate::style::RED)),
+                        (false, true) => (
+                            rgb(crate::style::BLUE),
+                            crate::style::fixed_color(0xFFFFFF, 1.0),
+                        ),
+                        (false, false) => (rgb(crate::style::SURFACE), rgb(crate::style::LABEL)),
                     };
                     if !*reject {
                         first_allow = false;
@@ -1529,7 +1614,7 @@ impl Messages {
                     button.apply_over(
                         cx,
                         live! {
-                            draw_bg: { base: (base), line: (line), enabled: (enabled) }
+                            draw_bg: { base: (base), enabled: (enabled) }
                             draw_text: { color: (text), color_hover: (text), color_down: (text), color_focus: (text) }
                         },
                     );
@@ -1539,6 +1624,7 @@ impl Messages {
             }
         }
         let questions = matches!(request.body, RequestBody::Questions { .. });
+        row.view(ids!(ask)).set_visible(cx, pending && questions);
         for (id, text) in [
             (ids!(answer), tr!("回答问题", "Answer")),
             (ids!(dismiss), tr!("忽略", "Dismiss")),
@@ -1582,12 +1668,12 @@ impl Messages {
         };
         row.label(ids!(name)).set_text(cx, name);
         let (badge, label) = if pending {
-            (rgb(0xF2581B), rgb(0xF2581B))
+            (rgb(crate::style::ORANGE), rgb(crate::style::ORANGE_INK))
         } else {
-            (rgb(0x9A9A9A), rgb(0x6E6E6E))
+            (rgb(crate::style::GRAY), rgb(crate::style::MUTED))
         };
-        row.view(ids!(badge))
-            .apply_over(cx, live! { draw_bg: { color: (badge) } });
+        row.widget(ids!(badge))
+            .apply_over(cx, live! { draw_icon: { color: (badge) } });
         row.label(ids!(name))
             .apply_over(cx, live! { draw_text: { color: (label) } });
         buttons.into_iter().map(|(_, _, action)| action).collect()
@@ -1610,7 +1696,8 @@ impl Messages {
             ChatLineAction::Option(position) => drawn.choices.get(position).cloned(),
             ChatLineAction::ProjectPicture => {
                 let path = drawn.project_path.as_ref()?;
-                matches!(thread.picture(path), Some(ChatPicture::Ready { .. }))
+                let ready = thread.picture(&PictureKey::Project(path.clone()));
+                matches!(ready, Some(ChatPicture::Ready { .. }))
                     .then(|| AppAction::ViewImage(ImageKey::Project(path.clone())))
             }
             ChatLineAction::Image(position) if position < drawn.pictures => {
@@ -1914,64 +2001,84 @@ pub(crate) fn release_picture(cx: &mut Cx, image: &ImageRef) {
     }
 }
 
-/// Shows the item's pictures in the row's slots, decoding them in the background, and returns
-/// how many slots it fills. With more pictures than slots, the last slot says how many more
-/// there are; they are paged through full screen.
-fn fill_pictures(
-    cx: &mut Cx2d,
-    row: &WidgetRef,
-    item: &Item,
-    keys: &[String],
-    start: usize,
-    slots: usize,
-    thumbs: &mut ImageCache,
-) -> usize {
-    let shown = keys.len().min(slots);
-    let side = if shown > 1 {
-        PICTURE_SIDE_MANY
-    } else {
-        PICTURE_SIDE
-    };
-    let mut visible = 0;
-    for (position, slot) in PICTURE_SLOTS.iter().take(slots).enumerate() {
-        let view = row.view(slot);
-        let decoded = keys.get(position).and_then(|key| {
-            thumbs.get(key, images::THUMB_SIDE, || {
-                media::item_images(item)
-                    .get(start + position)
-                    .map(|image| image.data)
-            })
-        });
-        view.set_visible(cx, decoded.is_some());
-        let Some(decoded) = decoded else {
-            // A reused row lets go of the picture it showed for another line.
-            release_picture(cx, &view.image(ids!(image)));
-            continue;
-        };
-        visible += 1;
-        let (width, height) = images::fit(decoded.width, decoded.height, side, side);
-        let picture = view.image(ids!(image));
-        picture.set_texture(cx, Some(decoded.texture));
-        picture.apply_over(cx, live! { width: (width), height: (height) });
-        let more = keys.len().saturating_sub(slots);
-        let badge = position + 1 == slots && more > 0;
-        view.view(ids!(more)).set_visible(cx, badge);
-        if badge {
-            view.label(ids!(count)).set_text(cx, &format!("+{more}"));
+/// What a row says in place of a picture.
+#[derive(Debug, Clone, Copy)]
+struct Blank {
+    waiting: bool,
+    text: &'static str,
+}
+
+impl Blank {
+    fn waiting(text: &'static str) -> Self {
+        Self {
+            waiting: true,
+            text,
         }
     }
-    row.view(ids!(images)).set_visible(cx, visible > 0);
-    let hint = row.view(ids!(picture_status));
-    hint.set_visible(cx, shown > 0 && visible == 0);
-    if shown > 0 && visible == 0 {
-        let text = if keys.iter().take(slots).any(|key| thumbs.pending(key)) {
-            tr!("正在加载图片…", "Loading picture…")
-        } else {
-            tr!("图片无法预览", "Picture unavailable")
-        };
-        crate::style::set_label(cx, &hint.label(ids!(picture_label)), text);
+
+    fn failed(text: &'static str) -> Self {
+        Self {
+            waiting: false,
+            text,
+        }
     }
-    shown
+}
+
+/// A picture at thumbnail size.
+fn thumbnail<'a>(
+    thumbs: &mut ImageCache,
+    key: &str,
+    data: impl FnOnce() -> Option<&'a str>,
+) -> Result<Decoded, Blank> {
+    match thumbs.get(key, images::THUMB_SIDE, data) {
+        Some(decoded) => Ok(decoded),
+        None if thumbs.pending(key) => {
+            Err(Blank::waiting(tr!("正在加载图片…", "Loading picture…")))
+        }
+        None => Err(Blank::failed(tr!("图片无法预览", "Picture unavailable"))),
+    }
+}
+
+/// Like [`thumbnail`], of a picture that the host sends on request.
+fn requested_picture(
+    session: &Session,
+    key: &PictureKey,
+    thumbs: &mut ImageCache,
+) -> Result<Decoded, Blank> {
+    let thread = session.thread.as_ref();
+    let blank = match thread.and_then(|thread| thread.picture(key)) {
+        Some(ChatPicture::Ready { id, data, .. }) => {
+            return thumbnail(thumbs, &format!("requested/{id}"), || Some(data.as_ref()));
+        }
+        Some(ChatPicture::TooLarge) => Blank::failed(tr!(
+            "图片过大，无法预览",
+            "The picture is too large to preview"
+        )),
+        Some(ChatPicture::Missing) => Blank::failed(tr!("图片无法预览", "Picture unavailable")),
+        None if !matches!(session.link(), Link::Ready) => {
+            Blank::waiting(tr!("连接电脑后加载图片", "Connect to load the picture"))
+        }
+        Some(ChatPicture::Loading) | None => {
+            Blank::waiting(tr!("正在读取图片…", "Loading picture…"))
+        }
+    };
+    Err(blank)
+}
+
+/// The pictures on screen that the host sends on request, from top to bottom.
+fn in_view(drawn: &HashMap<usize, DrawnRow>) -> Vec<PictureKey> {
+    let mut rows: Vec<_> = drawn
+        .iter()
+        .filter(|(_, row)| !row.requested.is_empty())
+        .collect();
+    rows.sort_unstable_by_key(|(index, _)| **index);
+    let mut pictures = Vec::new();
+    for key in rows.into_iter().flat_map(|(_, row)| &row.requested) {
+        if !pictures.contains(key) {
+            pictures.push(key.clone());
+        }
+    }
+    pictures
 }
 
 /// Split after a project image, before the following paragraph or table. Parsing the original
@@ -2089,46 +2196,27 @@ fn fill_project_picture(
         .as_ref()
         .and_then(|s| s.cwd.as_deref())
         .and_then(path_from_cwd);
-    let loading = tr!("正在读取图片…", "Loading picture…");
-    let missing = tr!("图片无法预览", "Picture unavailable");
-    let mut decoded = None;
-    let hint = match path.as_deref().map(|p| thread.picture(p)) {
-        None => tr!(
+    let picture = match &path {
+        Some(path) => requested_picture(session, &PictureKey::Project(path.clone()), thumbs),
+        None => Err(Blank::failed(tr!(
             "只能预览当前项目内的图片",
             "Only pictures in this project can be previewed"
-        ),
-        Some(Some(ChatPicture::Ready { id, data })) => {
-            let key = format!("project/{id}");
-            decoded = thumbs.get(&key, images::THUMB_SIDE, || Some(data.as_ref()));
-            if thumbs.pending(&key) {
-                loading
-            } else {
-                missing
-            }
-        }
-        Some(Some(ChatPicture::TooLarge)) => tr!(
-            "图片超过 4 MiB，无法预览",
-            "Picture exceeds the 4 MiB preview limit"
-        ),
-        Some(Some(ChatPicture::Missing)) => missing,
-        Some(None) if !matches!(session.link(), arco_mobile_core::session::Link::Ready) => {
-            tr!("连接电脑后加载图片", "Connect to load the picture")
-        }
-        _ => loading,
+        ))),
     };
     container
         .view(ids!(linked))
-        .set_visible(cx, decoded.is_some());
-    container
-        .view(ids!(hint))
-        .set_visible(cx, decoded.is_none());
-    if let Some(decoded) = decoded {
-        let (w, h) = images::fit(decoded.width, decoded.height, width.max(1.), 360.);
-        image.set_texture(cx, Some(decoded.texture));
-        image.apply_over(cx, live! { width: (w), height: (h) });
-    } else {
-        release_picture(cx, &image);
-        crate::style::set_label(cx, &container.label(ids!(hint.text)), hint);
+        .set_visible(cx, picture.is_ok());
+    container.view(ids!(hint)).set_visible(cx, picture.is_err());
+    match picture {
+        Ok(decoded) => {
+            let (w, h) = images::fit(decoded.width, decoded.height, width.max(1.), 360.);
+            image.set_texture(cx, Some(decoded.texture));
+            image.apply_over(cx, live! { width: (w), height: (h) });
+        }
+        Err(blank) => {
+            release_picture(cx, &image);
+            crate::style::set_label(cx, &container.label(ids!(hint.text)), blank.text);
+        }
     }
     path
 }
@@ -2146,11 +2234,13 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
             ..Default::default()
         };
     }
-    let pictures: Vec<String> = media::item_images(item)
+    let pictures: Vec<Option<String>> = media::item_images(item)
         .iter()
         .enumerate()
         .map(|(position, image)| {
-            images::content_key(&format!("{scope}/{}/{position}", item.id), image.data)
+            let key =
+                || images::content_key(&format!("{scope}/{}/{position}", item.id), image.data);
+            (!image.data.is_empty()).then(key)
         })
         .collect();
     let mut links = Vec::new();
@@ -2168,7 +2258,7 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
             };
             (parts, text::one_line(&files, 96))
         }
-        ItemKind::Plan { entries } => (text::plain_parts(&render::plan_text(entries)), String::new()),
+        ItemKind::Plan { entries } => (render::plan_parts(entries), String::new()),
         ItemKind::Notice { text, detail, .. } => (
             text::plain_parts(&render::notice_text(text.trim(), detail.as_ref())),
             String::new(),
@@ -2254,11 +2344,28 @@ fn request_buttons(request: &InteractionRequest) -> Vec<(String, bool, AppAction
     buttons
 }
 
+/// Puts declining and the first allowing choice in front, to stand side by side like the buttons
+/// of a system dialog, with "yes" on the right. True when both are there and short enough.
+fn beside(mut buttons: Vec<(String, bool, AppAction)>) -> (Vec<(String, bool, AppAction)>, bool) {
+    let find = |declines: bool| buttons.iter().position(|(_, reject, _)| *reject == declines);
+    let (Some(no), Some(yes)) = (find(true), find(false)) else {
+        return (buttons, false);
+    };
+    let short = |index: usize| text::one_line(&buttons[index].0, 14) == buttons[index].0;
+    if !short(no) || !short(yes) {
+        return (buttons, false);
+    }
+    let no_button = buttons.remove(no);
+    let yes_button = buttons.remove(if yes > no { yes - 1 } else { yes });
+    buttons.splice(0..0, [no_button, yes_button]);
+    (buttons, true)
+}
+
 fn tone_color(tone: Tone) -> Vec4 {
     match tone {
-        Tone::Muted => rgb(0x6E6E6E),
-        Tone::Active => rgb(0x0060E2),
-        Tone::Danger => rgb(0xDC3F3A),
+        Tone::Muted => rgb(crate::style::MUTED),
+        Tone::Active => rgb(crate::style::BLUE),
+        Tone::Danger => rgb(crate::style::RED),
     }
 }
 
@@ -2673,6 +2780,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn no_and_yes_stand_side_by_side_when_they_fit() {
+        let button = |label: &str, reject| (label.to_owned(), reject, AppAction::None);
+        let shown = |buttons: Vec<(String, bool, AppAction)>| {
+            let (buttons, paired) = beside(buttons);
+            let labels: Vec<String> = buttons.into_iter().map(|(label, ..)| label).collect();
+            (labels.join("|"), paired)
+        };
+        assert_eq!(
+            shown(vec![
+                button("允许一次", false),
+                button("本次会话都允许", false),
+                button("拒绝", true),
+            ]),
+            ("拒绝|允许一次|本次会话都允许".to_owned(), true)
+        );
+        // Every action stays with its label.
+        let (buttons, _) = beside(request_buttons(&request(3)));
+        let chosen = |index: usize| match &buttons[index].2 {
+            AppAction::Respond {
+                resolution: RequestResolution::Selected { option_id },
+                ..
+            } => option_id.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!([chosen(0), chosen(1), chosen(2)], ["o2", "o0", "o1"]);
+        let long = "Yes, and don't ask again for cargo test";
+        assert_eq!(
+            shown(vec![button(long, false), button("No", true)]),
+            (format!("{long}|No"), false)
+        );
+        assert_eq!(
+            shown(vec![button("Yes", false), button("Always", false)]),
+            ("Yes|Always".to_owned(), false)
+        );
+    }
+
     fn item(kind: ItemKind) -> Item {
         Item {
             id: "i".into(),
@@ -2775,6 +2919,34 @@ mod tests {
                 assert!(view.parts.iter().all(String::is_empty));
             }
         }
+    }
+
+    #[test]
+    fn pictures_left_out_of_a_page_are_asked_for_from_top_to_bottom() {
+        let picture = |data: &str| ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some(data.into()),
+            uri: None,
+        };
+        let user = item(ItemKind::UserMessage {
+            content: vec![picture(""), picture("AAAA")],
+        });
+        let view = derive(&user, false, "h/t");
+        assert_eq!(
+            view.pictures
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
+
+        let file = |path: &str| PictureKey::Project(path.into());
+        let row = |paths: &[&str]| DrawnRow {
+            requested: paths.iter().map(|path| file(path)).collect(),
+            ..Default::default()
+        };
+        let drawn = HashMap::from([(9, row(&["c", "a"])), (5, row(&[])), (2, row(&["a", "b"]))]);
+        assert_eq!(in_view(&drawn), ["a", "b", "c"].map(file));
     }
 
     #[test]

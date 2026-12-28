@@ -13,9 +13,16 @@
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Notifications, and the service that keeps the connection while a conversation goes on in
+         the background. Both only once the user turned them on in the settings. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- The app lock. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
-    <!-- Arco's own Rust sockets enforce the opt-in private LAN HTTP policy. The light theme keeps
-         the status bar visible; the patched activity paints it in the page color. -->
+    <!-- Arco's own Rust sockets enforce the opt-in private LAN HTTP policy. The theme keeps the bars
+         of the system visible; the app paints them in the colors of its page. The app follows
+         every configuration change itself, and lays itself out around the keyboard. -->
     <application
         android:allowBackup="false"
         android:debuggable="false"
@@ -24,16 +31,59 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="Arco Mobile"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:theme="@style/ArcoTheme"
         android:usesCleartextTraffic="false">
         <activity
             android:name=".MakepadApp"
-            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|layoutDirection|colorMode|fontScale|fontWeightAdjustment"
+            android:windowSoftInputMode="adjustNothing"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
+        <!-- Shows nothing: it passes shares and shortcuts on to the activity above. -->
+        <activity
+            android:name="dev.makepad.android.EntryActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
+        <!-- The files the user sends to another app, which may read just these. -->
+        <provider
+            android:name="dev.makepad.android.ExchangeFiles"
+            android:authorities="dev.arco.mobile.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <!-- The plan limits on the home screen. -->
+        <receiver
+            android:name="dev.makepad.android.LimitsWidget"
+            android:exported="false"
+            android:label="@string/widget_limits">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/limits_widget_info" />
+        </receiver>
+        <service
+            android:name="dev.makepad.android.WatchService"
+            android:exported="false"
+            android:stopWithTask="true" />
     </application>
 </manifest>

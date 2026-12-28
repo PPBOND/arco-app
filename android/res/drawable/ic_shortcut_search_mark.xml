@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- resources/icons/search.svg of the app, in the middle of an adaptive icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.64"
+        android:scaleY="0.64"
+        android:translateX="36"
+        android:translateY="36">
+        <path
+            android:fillColor="#FF007AFF"
+            android:pathData="M 23.96 41.77 C 27.85 41.77 31.48 40.5 34.43 38.39 L 45.54 49.5 C 46.06 50.02 46.74 50.28 47.44 50.28 C 48.96 50.28 50.07 49.11 50.07 47.61 C 50.07 46.9 49.83 46.25 49.32 45.73 L 38.28 34.67 C 40.6 31.62 41.98 27.85 41.98 23.75 C 41.98 13.83 33.87 5.72 23.96 5.72 C 14.02 5.72 5.93 13.83 5.93 23.75 C 5.93 33.66 14.02 41.77 23.96 41.77 Z M 23.96 37.88 C 16.2 37.88 9.82 31.48 9.82 23.75 C 9.82 16.01 16.2 9.61 23.96 9.61 C 31.69 9.61 38.09 16.01 38.09 23.75 C 38.09 31.48 31.69 37.88 23.96 37.88 Z" />
+    </group>
+</vector>

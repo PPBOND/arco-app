@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="shortcut_new">新建会话</string>
+  <string name="shortcut_search">搜索会话</string>
+  <string name="shortcut_usage">用量</string>
+  <string name="widget_limits">套餐额度</string>
+  <string name="widget_limits_about">各智能体的套餐额度用了多少、什么时候重置。</string>
+  <string name="widget_limits_none">打开 Arco 连上电脑后，这里显示套餐额度。</string>
+  <string name="widget_limits_when">5 小时 · 14:00</string>
+  <string name="widget_limits_when_week">7 天 · 周三</string>
+</resources>

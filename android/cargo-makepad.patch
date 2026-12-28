@@ -293,7 +293,7 @@ index 7ffa57f..92f47b8 100644
 +        }).start();
 +    }
 +
-+    private static byte[] arcoScaledJpeg(ContentResolver resolver, Uri uri) throws IOException {
++    static byte[] arcoScaledJpeg(ContentResolver resolver, Uri uri) throws IOException {
 +        BitmapFactory.Options bounds = new BitmapFactory.Options();
 +        bounds.inJustDecodeBounds = true;
 +        try (InputStream in = resolver.openInputStream(uri)) {

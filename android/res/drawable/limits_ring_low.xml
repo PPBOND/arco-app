@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The ring in the picture of the widget that the launcher offers. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="42dp"
+    android:height="42dp"
+    android:viewportWidth="42"
+    android:viewportHeight="42">
+  <path android:strokeColor="#33787880" android:strokeWidth="4.5"
+      android:pathData="M 21 3 A 18 18 0 1 1 20.99 3 Z" />
+  <path android:strokeColor="#FF007AFF" android:strokeWidth="4.5" android:strokeLineCap="round"
+      android:pathData="M 21 3 A 18 18 0 0 1 38.68 24.37" />
+</vector>

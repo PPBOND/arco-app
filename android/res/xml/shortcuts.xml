@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What a long press on the launcher icon offers, the first one next to the icon. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new"
+        android:enabled="true"
+        android:icon="@mipmap/ic_shortcut_new"
+        android:shortcutShortLabel="@string/shortcut_new">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="arco:new"
+            android:targetClass="dev.makepad.android.EntryActivity"
+            android:targetPackage="dev.arco.mobile" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="search"
+        android:enabled="true"
+        android:icon="@mipmap/ic_shortcut_search"
+        android:shortcutShortLabel="@string/shortcut_search">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="arco:search"
+            android:targetClass="dev.makepad.android.EntryActivity"
+            android:targetPackage="dev.arco.mobile" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="usage"
+        android:enabled="true"
+        android:icon="@mipmap/ic_shortcut_usage"
+        android:shortcutShortLabel="@string/shortcut_usage">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="arco:usage"
+            android:targetClass="dev.makepad.android.EntryActivity"
+            android:targetPackage="dev.arco.mobile" />
+    </shortcut>
+</shortcuts>

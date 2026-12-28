@@ -1,0 +1,2062 @@
+diff --git a/platform/src/os/linux/android/android.rs b/platform/src/os/linux/android/android.rs
+index dfcec47..f981057 100644
+--- a/platform/src/os/linux/android/android.rs
++++ b/platform/src/os/linux/android/android.rs
+@@ -29,10 +29,12 @@
+         //libc_sys,
+     },
+     crate::{
++        area::Area,
+         cx_api::{CxOsOp, CxOsApi, OpenUrlInPlace},
+         cx_stdin::{PollTimers,PollTimer},
+         makepad_math::*,
+         makepad_live_id::*,
++        ime::TextInputConfig,
+         //makepad_live_compiler::LiveFileChange,
+         thread::SignalToUI,
+         studio::{AppToStudio,GPUSample},
+@@ -112,35 +114,15 @@ pub fn main_loop(&mut self, from_java_rx: mpsc::Receiver<FromJavaMessage>) {
+                 Ok(FromJavaMessage::RenderLoop) => {
+                     while let Ok(msg) = from_java_rx.try_recv() {
+                         self.handle_message(msg);
++                        // An edit still in the queue has to meet the text field this message left.
++                        self.handle_platform_ops();
+                     }
+                     self.handle_other_events();
+                     self.handle_drawing();
++                    self.handle_platform_ops();
+                 },
+                 Ok(message) => {
+                     self.handle_message(message);
+-                    // ================================================================
+-                    // IME ECHO PREVENTION - IMMEDIATE PLATFORM OPS PROCESSING
+-                    // ================================================================
+-                    // Process queued platform ops immediately after handling messages.
+-                    // This is critical for IME shadow buffer synchronization.
+-                    //
+-                    // Without immediate processing, the sequence would be:
+-                    //   1. Java InputConnection sends text to Rust (ImeTextStateChanged)
+-                    //   2. Rust widget updates state and queues SyncImeState
+-                    //   3. ... wait until next frame ...
+-                    //   4. Gboard queries Java's stale buffer (before SyncImeState runs)
+-                    //   5. Autocorrect/prediction breaks due to stale data
+-                    //
+-                    // With immediate processing:
+-                    //   1. Java InputConnection sends text to Rust
+-                    //   2. Rust widget updates and queues SyncImeState
+-                    //   3. handle_platform_ops() runs SyncImeState immediately
+-                    //   4. Java buffer updated before Gboard's next query
+-                    //
+-                    // There's three layers of echo preventions, see also:
+-                    //   - MakepadInputConnection.java
+-                    //   - text_input.rs: update_ime_context() and ime_update_frame
+-                    // ================================================================
+                     self.handle_platform_ops();
+                 },
+                 Err(e) => {
+@@ -157,13 +139,20 @@ pub fn main_loop(&mut self, from_java_rx: mpsc::Receiver<FromJavaMessage>) {
+     
+     pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+         match msg {
+-            FromJavaMessage::SwitchedActivity(activity_handle, activity_thread_id)=>{
+-                self.os.activity_thread_id = Some(activity_thread_id);
++            FromJavaMessage::SwitchedActivity { activity, previous, thread_id } => {
++                self.os.activity_thread_id = Some(thread_id);
+                 if self.os.in_xr_mode{
+-                    if let Err(e) = self.os.openxr.create_instance(activity_handle){
++                    if let Err(e) = self.os.openxr.create_instance(activity){
+                         crate::error!("OpenXR init failed: {}", e);
+                     }
+                 }
++                // SAFETY: only this thread calls the activity, and it has the new one from here on.
++                unsafe { android_jni::delete_global_ref(previous) };
++                // The new activity has no text field yet; a tap opens one again.
++                self.os.editor.open = false;
++                self.set_key_focus(Area::Empty);
++                self.keyboard_moved(0.0, false);
++                self.redraw_all();
+             },
+             FromJavaMessage::RenderLoop => {
+                 // This should not happen here, as it's handled in the main loop
+@@ -172,10 +161,12 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+                 self.call_event_handler(&Event::BackPressed { handled: Cell::new(false)});
+             }
+             FromJavaMessage::SurfaceCreated {window} => unsafe {
+-                self.os.display.as_mut().unwrap().update_surface(window);
++                // Android always announces the size next, with the same window.
++                ndk_sys::ANativeWindow_release(window);
+             },
+-            FromJavaMessage::SurfaceDestroyed => unsafe {
+-                self.os.display.as_mut().unwrap().destroy_surface();
++            FromJavaMessage::SurfaceDestroyed { released } => {
++                unsafe { self.os.display.as_mut().unwrap().release_surface() };
++                drop(released);
+             },
+             FromJavaMessage::SurfaceChanged {
+                 window,
+@@ -201,33 +192,7 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+                     self.os.display.as_mut().unwrap().update_surface(window);
+                 }
+                 
+-                self.os.display_size = dvec2(width as f64, height as f64);
+-                let window_id = CxWindowPool::id_zero();
+-                let window = &mut self.windows[window_id];
+-                let old_geom = window.window_geom.clone();
+-                
+-                let dpi_factor = window.dpi_override.unwrap_or(self.os.dpi_factor);
+-                let size = self.os.display_size / dpi_factor;
+-                window.window_geom = WindowGeom {
+-                    dpi_factor,
+-                    can_fullscreen: false,
+-                    xr_is_presenting: false,
+-                    is_fullscreen: true,
+-                    is_topmost: true,
+-                    position: dvec2(0.0, 0.0),
+-                    inner_size: size,
+-                    outer_size: size,
+-                };
+-                let new_geom = window.window_geom.clone();
+-                self.call_event_handler(&Event::WindowGeomChange(WindowGeomChangeEvent {
+-                    window_id,
+-                    new_geom,
+-                    old_geom
+-                }));
+-                if let Some(main_pass_id) = self.windows[window_id].main_pass_id {
+-                    self.redraw_pass_and_child_passes(main_pass_id);
+-                }
+-                self.redraw_all();
++                self.set_display_size(dvec2(width as f64, height as f64));
+                 self.os.first_after_resize = true;
+                 self.call_event_handler(&Event::ClearAtlasses);
+             }
+@@ -354,22 +319,7 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+                 self.call_event_handler(&e);
+             }
+             FromJavaMessage::ResizeTextIME {keyboard_height, is_open} => {
+-                let keyboard_height = (keyboard_height as f64) / self.os.dpi_factor;
+-                if !is_open {
+-                    self.os.keyboard_closed = keyboard_height;
+-                }
+-                if is_open {
+-                    self.call_event_handler(&Event::VirtualKeyboard(VirtualKeyboardEvent::DidShow {
+-                        height: keyboard_height - self.os.keyboard_closed,
+-                        time: self.os.timers.time_now()
+-                    }))
+-                }
+-                else {
+-                    self.text_ime_was_dismissed();
+-                    self.call_event_handler(&Event::VirtualKeyboard(VirtualKeyboardEvent::DidHide {
+-                        time: self.os.timers.time_now()
+-                    }))
+-                }
++                self.keyboard_moved(keyboard_height as f64 / self.os.dpi_factor, is_open);
+             }
+             FromJavaMessage::HttpResponse {request_id, metadata_id, status_code, headers, body} => {
+                 let out = vec![
+@@ -521,11 +471,12 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+                 self.call_event_handler(&Event::Background);
+             }
+             FromJavaMessage::Destroy => {
++                // Android recreates the activity for settings the manifest cannot list, such as the
++                // colors of a new wallpaper. The app keeps running and gets the next activity.
+                 if !self.os.ignore_destroy{
+                     self.call_event_handler(&Event::Shutdown);
+-                    self.os.quit = true;
+                 }
+-                
++
+                 self.os.ignore_destroy = false;
+             }
+             FromJavaMessage::WindowFocusChanged { has_focus } => {
+@@ -586,18 +537,29 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+                 });
+                 self.call_event_handler(&e);
+             }
+-            // IME unified text state notification (Java→Rust)
+-            // Java's InputConnection is now the source of truth for IME operations
++            // Java holds the text of the open field and reports every edit to it as a whole.
+             FromJavaMessage::ImeTextStateChanged {
++                session,
++                edits,
+                 full_text,
+                 selection_start,
+                 selection_end,
+                 composing_start,
+                 composing_end,
+             } => {
++                let editor = &mut self.os.editor;
++                if !editor.open || session != editor.session || edits <= editor.edits {
++                    return;
++                }
++                editor.edits = edits;
++                editor.text.clone_from(&full_text);
+                 // Convert UTF-16 indices from Java to character offsets
+-                let sel_start = CharOffset::from_utf16_index(&full_text, selection_start as usize);
+-                let sel_end = CharOffset::from_utf16_index(&full_text, selection_end as usize);
++                let sel_start = CharOffset::from_utf16_index(&full_text, selection_start.max(0) as usize);
++                let sel_end = if selection_start == selection_end {
++                    sel_start
++                } else {
++                    CharOffset::from_utf16_index(&full_text, selection_end.max(0) as usize)
++                };
+ 
+                 // Convert composing region from Java's -1 convention to Option<Range>
+                 let composition = if composing_start >= 0 && composing_end >= 0 {
+@@ -629,12 +591,66 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+                 let e = Event::ImeAction(ImeActionEvent { action });
+                 self.call_event_handler(&e);
+             }
+-            FromJavaMessage::Init(_) => {
++            FromJavaMessage::Init(params) => {
++                let dpi_factor = params.density;
++                self.os_type = OsType::Android(params);
++                if self.os.dpi_factor != dpi_factor {
++                    self.os.dpi_factor = dpi_factor;
++                    self.set_display_size(self.os.display_size);
++                }
+             }
+         }
+     }
+ 
++    /// Lays the window out for a surface of `size` pixels.
++    fn set_display_size(&mut self, size: Vec2d) {
++        self.os.display_size = size;
++        let window_id = CxWindowPool::id_zero();
++        let window = &mut self.windows[window_id];
++        let old_geom = window.window_geom.clone();
++        let dpi_factor = window.dpi_override.unwrap_or(self.os.dpi_factor);
++        let size = size / dpi_factor;
++        window.window_geom = WindowGeom {
++            dpi_factor,
++            can_fullscreen: false,
++            xr_is_presenting: false,
++            is_fullscreen: true,
++            is_topmost: true,
++            position: dvec2(0.0, 0.0),
++            inner_size: size,
++            outer_size: size,
++        };
++        let new_geom = window.window_geom.clone();
++        self.call_event_handler(&Event::WindowGeomChange(WindowGeomChangeEvent {
++            window_id,
++            new_geom,
++            old_geom
++        }));
++        if let Some(main_pass_id) = self.windows[window_id].main_pass_id {
++            self.redraw_pass_and_child_passes(main_pass_id);
++        }
++        self.redraw_all();
++    }
++
++    /// The keyboard covers `height` of the surface, on every frame while it slides.
++    fn keyboard_moved(&mut self, height: f64, open: bool) {
++        let was_open = std::mem::replace(&mut self.os.keyboard_open, open);
++        let time = self.os.timers.time_now();
++        if open {
++            self.call_event_handler(&Event::VirtualKeyboard(VirtualKeyboardEvent::DidShow { height, time }));
++        } else if was_open {
++            // Android already put it away, so there is nothing left to hide.
++            self.keyboard.set_text_ime_dismissed();
++            self.call_event_handler(&Event::VirtualKeyboard(VirtualKeyboardEvent::DidHide { time }));
++        }
++    }
++
+     pub(crate) fn handle_drawing(&mut self) {
++        // In the background there is no surface. Drawing on would waste power, and shaders
++        // compiled without one would stay broken.
++        if self.os.display.as_ref().is_none_or(|display| display.surface.is_null()) {
++            return;
++        }
+         if self.any_passes_dirty() || self.need_redrawing() || !self.new_next_frames.is_empty() || self.demo_time_repaint {
+             if !self.new_next_frames.is_empty() {
+                 self.call_next_frame_event(self.os.timers.time_now());
+@@ -713,12 +729,13 @@ pub fn android_entry<F>(activity: *const std::ffi::c_void, startup: F) where F:
+         let already_running = android_jni::from_java_messages_already_set();
+         
+         if already_running{
+-            android_jni::jni_update_activity(activity_handle);
+-            // maybe send activity update?
+-            android_jni::send_from_java_message(FromJavaMessage::SwitchedActivity(
+-                activity_handle, activity_thread_id
+-            ));
+-            
++            let previous = android_jni::jni_update_activity(activity_handle);
++            android_jni::send_from_java_message(FromJavaMessage::SwitchedActivity {
++                activity: activity_handle,
++                previous,
++                thread_id: activity_thread_id,
++            });
++
+             return
+         }
+         
+@@ -732,7 +749,8 @@ pub fn android_entry<F>(activity: *const std::ffi::c_void, startup: F) where F:
+         android_jni::jni_set_from_java_tx(from_java_tx);
+                         
+         // lets start a thread
+-        std::thread::spawn(move || {
++        let render = std::thread::Builder::new().name("makepad".to_owned());
++        render.spawn(move || {
+                         
+             // SAFETY: This attaches the current thread to the JVM. It's safe as long as we're in the correct thread.
+             unsafe {attach_jni_env()};
+@@ -834,7 +852,7 @@ pub fn android_entry<F>(activity: *const std::ffi::c_void, startup: F) where F:
+                 (display.libegl.eglDestroyContext.unwrap())(display.egl_display, display.egl_context);
+                 (display.libegl.eglTerminate.unwrap())(display.egl_display);
+             }
+-        });
++        }).expect("Cant start the render thread");
+     }
+ 
+ 
+@@ -991,7 +1009,9 @@ pub fn draw_pass_to_fullscreen(
+                     }));
+                     unsafe {
+                         if let Some(display) = &mut self.os.display { 
+-                            (display.libegl.eglSwapBuffers.unwrap())(display.egl_display, display.surface);
++                            if (display.libegl.eglSwapBuffers.unwrap())(display.egl_display, display.surface) == 0 {
++                                crate::error!("eglSwapBuffers failed: {:#x}", (display.libegl.eglGetError.unwrap())());
++                            }
+                         }
+                     }
+                 }
+@@ -1008,7 +1028,46 @@ pub fn draw_pass_to_fullscreen(
+ 
+     }
+ 
++    /// Carries what the text fields asked for in one event over to Java.
++    fn update_editor(&mut self, asked: EditorOps) {
++        let editor = &mut self.os.editor;
++        // A field that lost the focus is closed even when another one opens in its place.
++        if asked.hide {
++            editor.open = false;
++        }
++        if let Some(config) = asked.show {
++            editor.config = config;
++        }
++        if let Some((text, selection)) = asked.sync {
++            let start = selection.start.to_utf16_index(&text) as i32;
++            let end = if selection.start == selection.end {
++                start
++            } else {
++                selection.end.to_utf16_index(&text) as i32
++            };
++            if editor.open && editor.text == text {
++                unsafe { android_jni::to_java_select_in_editor(editor.session, editor.edits, start, end) };
++            } else {
++                // Another field or another text. A new session keeps edits of the last one out.
++                editor.session += 1;
++                editor.edits = 0;
++                editor.open = true;
++                editor.text = text;
++                unsafe { android_jni::to_java_open_editor(editor.session, &editor.text, start, end, &editor.config) };
++            }
++        }
++        if asked.show.is_some() && editor.open {
++            unsafe { android_jni::to_java_show_keyboard() };
++        } else if asked.hide && !editor.open {
++            unsafe { android_jni::to_java_close_editor() };
++        }
++    }
++
+     fn handle_platform_ops(&mut self) -> EventFlow {
++        if self.platform_ops.is_empty() {
++            return EventFlow::Poll;
++        }
++        let mut editor = EditorOps::default();
+         while let Some(op) = self.platform_ops.pop() {
+             match op {
+                 CxOsOp::CreateWindow(window_id) => {
+@@ -1042,31 +1101,15 @@ fn handle_platform_ops(&mut self) -> EventFlow {
+                 CxOsOp::StopTimer(timer_id) => {
+                     self.os.timers.timers.remove(&timer_id);
+                 },
+-                CxOsOp::ShowTextIME(_area, _pos, config) => {
+-                    //self.os.keyboard_trigger_position = area.get_clipped_rect(self).pos;
+-                    unsafe {
+-                        android_jni::to_java_configure_keyboard(&config);
+-                        android_jni::to_java_show_keyboard(true);
++                // The list runs backwards, so the first of each kind is the last word on it.
++                CxOsOp::ShowTextIME(area, _, config) => {
++                    if editor.show.is_none() && self.has_key_focus(area) {
++                        editor.show = Some(config);
+                     }
+                 },
+-                CxOsOp::HideTextIME => {
+-                    //self.os.keyboard_visible = false;
+-                    unsafe {android_jni::to_java_show_keyboard(false);}
+-                },
++                CxOsOp::HideTextIME => editor.hide = true,
+                 CxOsOp::SyncImeState { text, selection, composition: _ } => {
+-                    // ECHO PREVENTION: Sync Rust's authoritative text state to Java.
+-                    // This is called from text_input.rs update_ime_context() when:
+-                    //   1. Widget text/selection changed programmatically (not from IME)
+-                    //   2. State comparison shows actual change from last sent state
+-                    //
+-                    // The Java side (updateImeTextState) will check wasRecentlySentToRust()
+-                    // to avoid applying stale echoes. Only genuine programmatic changes
+-                    // (like clearing text via a button) will actually update Java's buffer.
+-
+-                    // Convert CharOffset to UTF-16 indices for Java
+-                    let sel_start_utf16 = selection.start.to_utf16_index(&text) as i32;
+-                    let sel_end_utf16 = selection.end.to_utf16_index(&text) as i32;
+-                    unsafe {android_jni::to_java_update_ime_text_state(&text, sel_start_utf16, sel_end_utf16);}
++                    editor.sync.get_or_insert((text, selection));
+                 },
+                 CxOsOp::CopyToClipboard(content) => {
+                     unsafe {android_jni::to_java_copy_to_clipboard(content);}
+@@ -1165,6 +1208,7 @@ fn handle_platform_ops(&mut self) -> EventFlow {
+                 }
+             }
+         }
++        self.update_editor(editor);
+         EventFlow::Poll
+     }
+ }
+@@ -1290,7 +1334,8 @@ fn default() -> Self {
+             frame_time: 0,
+             display_size: dvec2(100., 100.),
+             dpi_factor: 1.5,
+-            keyboard_closed: 0.0,
++            keyboard_open: false,
++            editor: OpenEditor::default(),
+             media: CxAndroidMedia::default(),
+             display: None,
+             quit: false,
+@@ -1307,6 +1352,26 @@ fn default() -> Self {
+     }
+ }
+ 
++/// The text field the keyboard edits. Java holds its text while it is open; this is what Rust last
++/// heard of it, to tell a moved caret from another text.
++#[derive(Default)]
++struct OpenEditor {
++    open: bool,
++    session: i64,
++    /// Edits received in this session.
++    edits: i64,
++    text: String,
++    config: TextInputConfig,
++}
++
++/// What text fields asked for while one event was handled.
++#[derive(Default)]
++struct EditorOps {
++    show: Option<TextInputConfig>,
++    hide: bool,
++    sync: Option<(String, std::ops::Range<CharOffset>)>,
++}
++
+ pub struct CxAndroidDisplay {
+     pub libegl: LibEgl,
+     pub libgl: LibGl,
+@@ -1323,7 +1388,8 @@ pub struct CxOs {
+     pub first_after_resize: bool,
+     pub display_size: Vec2d,
+     pub dpi_factor: f64,
+-    pub keyboard_closed: f64,
++    keyboard_open: bool,
++    editor: OpenEditor,
+     pub frame_time: i64,
+     pub quit: bool,
+     pub fullscreen: bool,
+@@ -1347,43 +1413,47 @@ impl CxOs{
+ }
+ 
+ impl CxAndroidDisplay {
+-    unsafe fn destroy_surface(&mut self) {
++    /// Stops drawing into the current surface. The window goes last, because EGL still uses it.
++    unsafe fn release_surface(&mut self) {
+         (self.libegl.eglMakeCurrent.unwrap())(
+             self.egl_display,
+             std::ptr::null_mut(),
+             std::ptr::null_mut(),
+             std::ptr::null_mut(),
+         );
+-        (self.libegl.eglDestroySurface.unwrap())(self.egl_display, self.surface);
+-        self.surface = std::ptr::null_mut();
++        if !self.surface.is_null() {
++            (self.libegl.eglDestroySurface.unwrap())(self.egl_display, self.surface);
++            self.surface = std::ptr::null_mut();
++        }
++        if !self.window.is_null() {
++            ndk_sys::ANativeWindow_release(self.window);
++            self.window = std::ptr::null_mut();
++        }
+     }
+ 
++    /// Draws into `window` from now on. A window that Android already took back leaves the app
++    /// without a surface until the next one arrives; it is not a reason to stop.
+     unsafe fn update_surface(&mut self, window: *mut ndk_sys::ANativeWindow) {
+-        if !self.window.is_null() {
+-            ndk_sys::ANativeWindow_release(self.window);
++        self.release_surface();
++        if window.is_null() {
++            return;
+         }
+         self.window = window;
+-        if self.surface.is_null() == false {
+-            self.destroy_surface();
+-        }
+-
+         self.surface = (self.libegl.eglCreateWindowSurface.unwrap())(
+             self.egl_display,
+             self.egl_config,
+             window as _,
+             std::ptr::null_mut(),
+         );
+-        if self.surface.is_null(){
+-            return
+-        }
+-
+-        let res = (self.libegl.eglMakeCurrent.unwrap())(
++        let current = !self.surface.is_null() && (self.libegl.eglMakeCurrent.unwrap())(
+             self.egl_display,
+             self.surface,
+             self.surface,
+             self.egl_context,
+-        );
+-
+-        assert!(res != 0);
++        ) != 0;
++        if !current {
++            crate::error!("No EGL surface: {:#x}", (self.libegl.eglGetError.unwrap())());
++            self.release_surface();
++        }
+     }
+ }
+diff --git a/platform/src/os/linux/android/android_jni.rs b/platform/src/os/linux/android/android_jni.rs
+index ae71870..bb82b84 100644
+--- a/platform/src/os/linux/android/android_jni.rs
++++ b/platform/src/os/linux/android/android_jni.rs
+@@ -4,7 +4,7 @@
+ use crate::module_loader::ModuleLoader;
+ 
+ use {
+-    std::sync::Mutex,
++    std::sync::{atomic::{AtomicBool, Ordering}, Mutex},
+     std::{cell::Cell, ffi::CString, sync::mpsc::{self, Sender}},
+     self::super::{
+         ndk_sys,
+@@ -34,7 +34,13 @@ pub enum TouchPhase{
+ #[derive(Debug)]
+ pub enum FromJavaMessage {
+     Init(AndroidParams),
+-    SwitchedActivity(jni_sys::jobject, u64),
++    /// Android recreated the activity. `previous` is its old global reference, to delete once the
++    /// render thread cannot be using it any more.
++    SwitchedActivity {
++        activity: jni_sys::jobject,
++        previous: jni_sys::jobject,
++        thread_id: u64,
++    },
+     BackPressed,
+     SurfaceChanged {
+         window: *mut ndk_sys::ANativeWindow,
+@@ -44,7 +50,10 @@ pub enum FromJavaMessage {
+     SurfaceCreated {
+         window: *mut ndk_sys::ANativeWindow,
+     },
+-    SurfaceDestroyed,
++    SurfaceDestroyed {
++        /// Dropped once nothing draws into the surface any more.
++        released: mpsc::SyncSender<()>,
++    },
+     RenderLoop,
+     LongClick {
+         abs: Vec2d,
+@@ -131,8 +140,10 @@ pub enum FromJavaMessage {
+     ClipboardPaste {
+         content: String,
+     },
+-    // IME unified text state notification (Java→Rust)
++    // The open text field after an edit, see ImeEditor.java
+     ImeTextStateChanged {
++        session: i64,
++        edits: i64,
+         full_text: String,
+         selection_start: i32,
+         selection_end: i32,
+@@ -154,7 +165,8 @@ pub fn send_from_java_message(message: FromJavaMessage) {
+             tx.send(message).ok();
+         }
+         else{
+-            crate::log!("Receiving message from java whilst already shutdown {:?}", message);
++            // The message may carry what the user typed, so only its arrival is logged.
++            crate::log!("Receiving message from java whilst already shutdown");
+         }
+     }
+ }
+@@ -176,8 +188,20 @@ pub fn from_java_messages_clear(){
+     *MESSAGES_TX.lock().unwrap() = None;
+ }
+ 
+-pub fn jni_update_activity(activity_handle:jni_sys::jobject, ){
+-    unsafe{SET_ACTIVITY_FN(activity_handle)};
++/// Makes `activity` the current one and returns the one before it.
++pub fn jni_update_activity(activity: jni_sys::jobject) -> jni_sys::jobject {
++    let previous = get_activity();
++    unsafe { SET_ACTIVITY_FN(activity) };
++    previous
++}
++
++/// # Safety
++/// No thread may use `reference` afterwards.
++pub unsafe fn delete_global_ref(reference: jni_sys::jobject) {
++    if !reference.is_null() {
++        let env = attach_jni_env();
++        (**env).DeleteGlobalRef.unwrap()(env, reference);
++    }
+ }
+ 
+ pub fn jni_set_activity(activity_handle:jni_sys::jobject){
+@@ -232,6 +256,12 @@ unsafe fn create_native_window(surface: jni_sys::jobject) -> *mut ndk_sys::ANati
+     device_refresh_rate: jni_sys::jfloat,
+     sdk_version: jni_sys::jint,
+ ) {
++    // A recreated activity finds the frame callback of the first one still running. A second
++    // chain would draw every frame twice.
++    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
++        return;
++    }
+     // If the Choreographer is not available (e.g. OHOS), use a manual render loop
+     #[cfg(no_android_choreographer)]
+     {
+@@ -261,10 +291,33 @@ unsafe fn create_native_window(surface: jni_sys::jobject) -> *mut ndk_sys::ANati
+     _data: *mut ndk_sys::AChoreographerFrameCallbackData,
+     _user_data: *mut std::ffi::c_void,
+ ) {
++    // Off the screen no frame is due. The loop then runs for signals only, see `wake_parked`: at
++    // the pace of the display it would keep the processor busy all the while. This frame still
++    // comes, so that it handles a signal that has just missed `PARKED`.
++    if STOPPED.load(Ordering::SeqCst) {
++        PARKED.store(true, Ordering::SeqCst);
++        send_from_java_message(FromJavaMessage::RenderLoop);
++        return;
++    }
+     send_from_java_message(FromJavaMessage::RenderLoop);
+     post_vsync_callback();
+ }
+ 
++/// The activity is off the screen.
++#[cfg(not(no_android_choreographer))]
++static STOPPED: AtomicBool = AtomicBool::new(false);
++/// No frame callback is on its way.
++#[cfg(not(no_android_choreographer))]
++static PARKED: AtomicBool = AtomicBool::new(false);
++
++/// Runs the loop once for a signal while no frame does.
++pub fn wake_parked() {
++    #[cfg(not(no_android_choreographer))]
++    if PARKED.load(Ordering::SeqCst) {
++        send_from_java_message(FromJavaMessage::RenderLoop);
++    }
++}
++
+ #[cfg(not(no_android_choreographer))]
+ pub unsafe fn post_vsync_callback() {
+     if let Some(post_callback) = CHOREOGRAPHER_POST_CALLBACK_FN {
+@@ -345,6 +398,14 @@ fn init_simple_render_loop(device_refresh_rate: f32) {
+     _: *mut jni_sys::JNIEnv,
+     _: jni_sys::jobject,
+ ) {
++    #[cfg(not(no_android_choreographer))]
++    {
++        STOPPED.store(false, Ordering::SeqCst);
++        // On the main thread, like the callbacks: none can park the loop in between.
++        if PARKED.swap(false, Ordering::SeqCst) {
++            post_vsync_callback();
++        }
++    }
+     send_from_java_message(FromJavaMessage::Start);
+ }
+ 
+@@ -369,6 +430,8 @@ fn init_simple_render_loop(device_refresh_rate: f32) {
+     _: *mut jni_sys::JNIEnv,
+     _: jni_sys::jobject,
+ ) {
++    #[cfg(not(no_android_choreographer))]
++    STOPPED.store(true, Ordering::SeqCst);
+     send_from_java_message(FromJavaMessage::Stop);
+ }
+ 
+@@ -406,7 +469,11 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnSurfaceDestroyed(
+     _: *mut jni_sys::JNIEnv,
+     _: jni_sys::jobject,
+ ) {
+-    send_from_java_message(FromJavaMessage::SurfaceDestroyed);
++    // Android takes the surface back when this returns. Wait for the render thread to let go of it;
++    // the time limit only keeps a stuck frame from freezing the phone's interface.
++    let (released, done) = mpsc::sync_channel(1);
++    send_from_java_message(FromJavaMessage::SurfaceDestroyed { released });
++    let _ = done.recv_timeout(std::time::Duration::from_secs(2));
+ }
+ 
+ #[no_mangle]
+@@ -766,7 +833,7 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_onWebSocketError(
+     });
+ }
+ 
+-// IME unified text state notification (Java→Rust)
++// The open text field after an edit, see ImeEditor.java
+ #[no_mangle]
+ pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onImeTextStateChanged(
+     env: *mut jni_sys::JNIEnv,
+@@ -776,10 +843,13 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_onWebSocketError(
+     selection_end: jni_sys::jint,
+     composing_start: jni_sys::jint,
+     composing_end: jni_sys::jint,
++    session: jni_sys::jlong,
++    edits: jni_sys::jlong,
+ ) {
+-    let text = jstring_to_string(env, full_text);
+     send_from_java_message(FromJavaMessage::ImeTextStateChanged {
+-        full_text: text,
++        session,
++        edits,
++        full_text: jstring_to_string(env, full_text),
+         selection_start: selection_start as i32,
+         selection_end: selection_end as i32,
+         composing_start: composing_start as i32,
+@@ -799,11 +869,24 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_onWebSocketError(
+     });
+ }
+ 
++/// Java strings are UTF-16. JNI's own UTF-8 calls use a modified form that Rust cannot read: an
++/// emoji in pasted text ended the app here.
+ unsafe fn jstring_to_string(env: *mut jni_sys::JNIEnv, java_string: jni_sys::jstring) -> String {
+-    let chars = (**env).GetStringUTFChars.unwrap()(env, java_string, std::ptr::null_mut());
+-    let rust_string = std::ffi::CStr::from_ptr(chars).to_str().unwrap().to_string();
+-    (**env).ReleaseStringUTFChars.unwrap()(env, java_string, chars);
+-    rust_string
++    if java_string.is_null() {
++        return String::new();
++    }
++    let length = (**env).GetStringLength.unwrap()(env, java_string);
++    let mut units = vec![0u16; length as usize];
++    if length > 0 {
++        (**env).GetStringRegion.unwrap()(env, java_string, 0, length, units.as_mut_ptr());
++    }
++    String::from_utf16_lossy(&units)
++}
++
++/// A new local reference to `text` as a Java string, for the caller to delete.
++unsafe fn string_to_jstring(env: *mut jni_sys::JNIEnv, text: &str) -> jni_sys::jstring {
++    let units: Vec<u16> = text.encode_utf16().collect();
++    (**env).NewString.unwrap()(env, units.as_ptr(), units.len() as jni_sys::jsize)
+ }
+ 
+ unsafe fn java_string_array_to_vec(env: *mut jni_sys::JNIEnv, object_array: jni_sys::jobject) -> Vec<String> {
+@@ -869,13 +952,8 @@ pub(crate) unsafe fn to_java_load_asset(filepath: &str)->Option<Vec<u8>> {
+     return None;
+ }
+ 
+-pub unsafe fn to_java_show_keyboard(visible: bool) {
+-    let env = attach_jni_env();
+-    ndk_utils::call_void_method!(env, get_activity(), "showKeyboard", "(Z)V", visible as i32);
+-}
+-
+-/// Configure keyboard/IME settings before showing the keyboard
+-pub unsafe fn to_java_configure_keyboard(config: &TextInputConfig) {
++/// Opens a text field for the keyboard. Offsets count UTF-16 units.
++pub unsafe fn to_java_open_editor(session: i64, text: &str, start: i32, end: i32, config: &TextInputConfig) {
+     let env = attach_jni_env();
+ 
+     // Convert Makepad enums to Android integer values
+@@ -912,11 +990,16 @@ pub unsafe fn to_java_configure_keyboard(config: &TextInputConfig) {
+         ReturnKeyType::Done => 5,
+     };
+ 
++    let text = string_to_jstring(env, text);
+     ndk_utils::call_void_method!(
+         env,
+         get_activity(),
+-        "configureKeyboard",
+-        "(IIIIZZ)V",
++        "openEditor",
++        "(JLjava/lang/String;IIIIIIZZ)V",
++        session as jni_sys::jlong,
++        text,
++        start as jni_sys::jint,
++        end as jni_sys::jint,
+         input_mode as jni_sys::jint,
+         autocapitalize as jni_sys::jint,
+         autocorrect as jni_sys::jint,
+@@ -924,13 +1007,40 @@ pub unsafe fn to_java_configure_keyboard(config: &TextInputConfig) {
+         config.is_multiline as jni_sys::jboolean as c_uint,
+         config.is_secure as jni_sys::jboolean as c_uint
+     );
++    (**env).DeleteLocalRef.unwrap()(env, text);
++}
++
++/// Moves the caret of the open field, unless the user typed since snapshot `edits`.
++pub unsafe fn to_java_select_in_editor(session: i64, edits: i64, start: i32, end: i32) {
++    let env = attach_jni_env();
++    ndk_utils::call_void_method!(
++        env,
++        get_activity(),
++        "selectInEditor",
++        "(JJII)V",
++        session as jni_sys::jlong,
++        edits as jni_sys::jlong,
++        start as jni_sys::jint,
++        end as jni_sys::jint
++    );
++}
++
++/// Closes the open field and puts the keyboard away.
++pub unsafe fn to_java_close_editor() {
++    let env = attach_jni_env();
++    ndk_utils::call_void_method!(env, get_activity(), "closeEditor", "()V");
++}
++
++pub unsafe fn to_java_show_keyboard() {
++    let env = attach_jni_env();
++    ndk_utils::call_void_method!(env, get_activity(), "showKeyboard", "()V");
+ }
+ 
+ pub unsafe fn to_java_copy_to_clipboard(content: String) {
+     let env = attach_jni_env();
+-    let content = CString::new(content.clone()).unwrap();
+-    let content = ((**env).NewStringUTF.unwrap())(env, content.as_ptr());
++    let content = string_to_jstring(env, &content);
+     ndk_utils::call_void_method!(env, get_activity(), "copyToClipboard", "(Ljava/lang/String;)V", content);
++    (**env).DeleteLocalRef.unwrap()(env, content);
+ }
+ 
+ pub unsafe fn to_java_paste_from_clipboard() -> String {
+@@ -961,27 +1071,6 @@ pub unsafe fn to_java_dismiss_clipboard_actions() {
+     ndk_utils::call_void_method!(env, get_activity(), "dismissClipboardActions", "()V");
+ }
+ 
+-/// Update IME text state for programmatic changes (Rust→Java)
+-/// Only call this when Rust changes text outside of IME flow (e.g., clear button)
+-/// Normal IME input flows Java→Rust via onImeTextStateChanged
+-pub unsafe fn to_java_update_ime_text_state(full_text: &str, selection_start: i32, selection_end: i32) {
+-    let env = attach_jni_env();
+-    let text_cstr = CString::new(full_text).unwrap();
+-    let text_jstr = ((**env).NewStringUTF.unwrap())(env, text_cstr.as_ptr());
+-
+-    ndk_utils::call_void_method!(
+-        env,
+-        get_activity(),
+-        "updateImeTextState",
+-        "(Ljava/lang/String;II)V",
+-        text_jstr,
+-        selection_start as jni_sys::jint,
+-        selection_end as jni_sys::jint
+-    );
+-
+-    (**env).DeleteLocalRef.unwrap()(env, text_jstr);
+-}
+-
+ pub unsafe fn to_java_http_request(request_id: LiveId, request: HttpRequest) {
+     let env = attach_jni_env();
+     let url = CString::new(request.url.clone()).unwrap();
+diff --git a/platform/src/os/linux/android/ndk_utils.rs b/platform/src/os/linux/android/ndk_utils.rs
+index e9c2358..6f4fba2 100644
+--- a/platform/src/os/linux/android/ndk_utils.rs
++++ b/platform/src/os/linux/android/ndk_utils.rs
+@@ -37,6 +37,8 @@ macro_rules! call_method {
+ 
+         let method = get_method_id($env, class, method.as_ptr() as _, sig.as_ptr() as _);
+         assert!(!method.is_null());
++        // The render thread never returns to Java, which would free its local references.
++        (**$env).DeleteLocalRef.unwrap()($env, class);
+ 
+         call_object_method($env, $obj, method, $($args,)*)
+     }};
+diff --git a/platform/src/os/linux/gl_sys.rs b/platform/src/os/linux/gl_sys.rs
+index 4b3f8b5..e61d6d5 100644
+--- a/platform/src/os/linux/gl_sys.rs
++++ b/platform/src/os/linux/gl_sys.rs
+@@ -162,6 +162,7 @@
+ pub type TglAttachShader = unsafe extern "C" fn(program: GLuint, shader: GLuint) -> () ;
+ pub type TglLinkProgram = unsafe extern "C" fn(program: GLuint) -> () ;
+ pub type TglDeleteShader = unsafe extern "C" fn(shader: GLuint) -> () ;
++pub type TglDeleteProgram = unsafe extern "C" fn(program: GLuint) -> () ;
+ pub type TglUniform1fv = unsafe extern "C" fn(location: GLint, count: GLsizei, value: *const GLfloat) -> () ;
+ pub type TglGenTextures = unsafe extern "C" fn(n: GLsizei, textures: *mut GLuint) -> () ;
+ pub type TglTexParameteri = unsafe extern "C" fn(target: GLenum, pname: GLenum, param: GLint) -> () ;
+@@ -260,6 +261,7 @@ pub struct LibGl{
+     pub glAttachShader: TglAttachShader,
+     pub glLinkProgram: TglLinkProgram,
+     pub glDeleteShader: TglDeleteShader,
++    pub glDeleteProgram: TglDeleteProgram,
+     pub glUniform1fv: TglUniform1fv,
+     pub glGenTextures: TglGenTextures,
+     pub glTexParameteri: TglTexParameteri,
+@@ -380,6 +382,7 @@ pub fn try_load<F>(mut loadfn: F)->Result<LibGl, String>
+             glAttachShader: load!(loadfn, TglAttachShader, "glAttachShader", "glAttachObjectARB")?,
+             glLinkProgram: load!(loadfn, TglLinkProgram, "glLinkProgram", "glLinkProgramARB")?,
+             glDeleteShader: load!(loadfn, TglDeleteShader, "glDeleteShader")?,
++            glDeleteProgram: load!(loadfn, TglDeleteProgram, "glDeleteProgram")?,
+             glUniform1fv: load!(loadfn, TglUniform1fv, "glUniform1fv", "glUniform1fvARB")?,
+             glGenTextures: load!(loadfn, TglGenTextures, "glGenTextures")?,
+             glTexParameteri: load!(loadfn, TglTexParameteri, "glTexParameteri")?,
+diff --git a/platform/src/os/linux/opengl.rs b/platform/src/os/linux/opengl.rs
+index 7b85fb2..8a9431c 100644
+--- a/platform/src/os/linux/opengl.rs
++++ b/platform/src/os/linux/opengl.rs
+@@ -633,8 +633,8 @@ unsafe fn read_cache(gl: &LibGl, vertex: &str, pixel: &str, os_type: &OsType) ->
+                 if let Ok(mut cache_file) = File::open(&filename) {
+                     let mut binary = Vec::new();
+                     let mut format_bytes = [0u8; 4];
+-                    match cache_file.read(&mut format_bytes) {
+-                        Ok(_bytes_read) => {
++                    match cache_file.read_exact(&mut format_bytes) {
++                        Ok(()) => {
+                             let binary_format = u32::from_be_bytes(format_bytes);
+                             match cache_file.read_to_end(&mut binary) {
+                                 Ok(_full_bytes) => {
+@@ -652,7 +652,10 @@ unsafe fn read_cache(gl: &LibGl, vertex: &str, pixel: &str, os_type: &OsType) ->
+                                         let program = (gl.glCreateProgram)();
+                                         (gl.glProgramBinary)(program, binary_format, binary.as_ptr() as *const _, binary.len() as i32);
+                                         if let Some(error) = GlShader::opengl_has_shader_error(gl, false, program as usize, "") {
+-                                            crate::error!("ERROR::SHADER::CACHE::PROGRAM_BINARY_FAILED\n{}", error);
++                                            // Drivers refuse programs of another version of themselves. Compile it again.
++                                            crate::warning!("The driver refused a cached shader: {}", error);
++                                            (gl.glDeleteProgram)(program);
++                                            let _ = remove_file(&filename);
+                                             return None;
+                                         }
+                                         return Some(program);
+@@ -734,17 +737,16 @@ unsafe fn read_cache(gl: &LibGl, vertex: &str, pixel: &str, os_type: &OsType) ->
+                             filename = format!("{}.bin", filename);
+ 
+                             binary.resize(return_size as usize, 0u8);
+-                            match File::create(&filename) {
+-                                Ok(mut cache)  => {
+-                                    let _res1 = cache.write_all(&binary_format.to_be_bytes());
+-                                    let _res2 = cache.write_all(&binary);
+-                                    if _res1.is_err() || _res2.is_err() {
+-                                        crate::error!("Failed to write shader binary to shader cache {filename}");
+-                                    }
+-                                }
+-                                Err(e) => {
+-                                    crate::error!("Failed to write shader cache to {filename}, error: {e}");
+-                                }
++                            // Renamed when complete: an app killed while writing must not leave
++                            // half a program behind.
++                            let part = format!("{filename}.part");
++                            let written = File::create(&part).and_then(|mut cache| {
++                                cache.write_all(&binary_format.to_be_bytes())?;
++                                cache.write_all(&binary)
++                            }).and_then(|()| std::fs::rename(&part, &filename));
++                            if let Err(e) = written {
++                                crate::error!("Failed to write shader cache to {filename}, error: {e}");
++                                let _ = remove_file(&part);
+                             }
+                         }
+                     }
+@@ -824,15 +826,19 @@ pub fn opengl_get_info_log(gl: &LibGl, compile: bool, shader: usize, source: &st
+             } else {
+                 (gl.glGetProgramiv)(shader as u32, gl_sys::INFO_LOG_LENGTH, &mut length);
+             }
+-            let mut log = Vec::with_capacity(length as usize);
+-            if compile {
+-                (gl.glGetShaderInfoLog)(shader as u32, length, ptr::null_mut(), log.as_mut_ptr());
+-            } else {
+-                (gl.glGetProgramInfoLog)(shader as u32, length, ptr::null_mut(), log.as_mut_ptr());
++            // A driver may give no reason at all, and then there is nothing to read: an empty Vec
++            // points nowhere.
++            let mut log = vec![0u8; length.max(0) as usize];
++            let mut written = 0;
++            if !log.is_empty() {
++                if compile {
++                    (gl.glGetShaderInfoLog)(shader as u32, length, &mut written, log.as_mut_ptr() as *mut _);
++                } else {
++                    (gl.glGetProgramInfoLog)(shader as u32, length, &mut written, log.as_mut_ptr() as *mut _);
++                }
+             }
+-            log.set_len(length as usize);
+-            let mut r = "".to_string();
+-            r.push_str(CStr::from_ptr(log.as_ptr()).to_str().unwrap());
++            log.truncate(written.clamp(0, length.max(0)) as usize);
++            let mut r = String::from_utf8_lossy(&log).into_owned();
+             r.push_str("\n");
+             let split = source.split("\n");
+             for (line, chunk) in split.enumerate() {
+@@ -927,7 +933,7 @@ pub fn opengl_get_texture_slots(gl: &LibGl, program: u32, texture_slots: &Vec<Dr
+ 
+     pub fn free_resources(self, gl: &LibGl){
+         unsafe{
+-            (gl.glDeleteShader)(self.program);
++            (gl.glDeleteProgram)(self.program);
+         }
+     }
+ }
+@@ -1077,20 +1083,28 @@ pub fn new(gl:&LibGl, in_vertex: &str, in_pixel: &str, os_type: &OsType) -> Self
+             {nop_depth_clip}
+             \0",
+         );
++        // The second variant draws for the two eyes of a headset. Without one it is never used, and
++        // without GLES 3 there is no placeholder to replace: replacing the empty string put the
++        // depth test between every two characters, 10 MB for a single shader.
++        let stereo = cfg!(use_gles_3) && os_type.has_xr_mode();
++        let stereo_vertex = if stereo {
++            vertex.replace("#define VIEW_ID 0","#define VIEW_ID gl_ViewID_OVR")
++        } else {
++            String::new()
++        };
++        let stereo_pixel = if stereo {
++            pixel
++            .replace("#define VIEW_ID 0","#define VIEW_ID gl_ViewID_OVR")
++            .replace(nop_depth_clip, depth_clip)
++        } else {
++            String::new()
++        };
+         // lets fetch the uniform positions for our uniforms
+         CxOsDrawShader {
+             in_vertex: in_vertex.to_string(),
+             in_pixel: in_pixel.to_string(),
+-            vertex: [
+-                vertex.clone(),
+-                vertex.replace("#define VIEW_ID 0","#define VIEW_ID gl_ViewID_OVR")
+-            ],
+-            pixel: [
+-                pixel.clone(),
+-                pixel
+-                .replace("#define VIEW_ID 0","#define VIEW_ID gl_ViewID_OVR")
+-                .replace(nop_depth_clip, depth_clip),
+-            ],
++            vertex: [vertex, stereo_vertex],
++            pixel: [pixel, stereo_pixel],
+             gl_shader: [None,None],
+             //const_table_uniforms: Default::default(),
+             live_uniforms: Default::default(),
+@@ -1309,6 +1323,32 @@ pub fn update_vec_texture(&mut self, gl: &LibGl, _os_type: &OsType) {
+             const DO_PARTIAL_TEXTURE_UPDATES: bool = false;//cfg!(not(ohos_sim));
+ 
+             match updated {
++                // Arco: only update complete scanlines of an already allocated
++                // grayscale font atlas. Keep the initial upload and all other
++                // texture formats on the upstream path. No staging allocation,
++                // nonzero pixel-store skips or assumptions about row padding.
++                #[cfg(target_os = "android")]
++                TextureUpdated::Partial(rect)
++                    if !needs_realloc && width == 4096 && height == 4096
++                        && rect.size.height > 0 && rect.size.height < height
++                        && rect.origin.y <= height - rect.size.height
++                        && matches!(&self.format, TextureFormat::VecRu8 {
++                            data: Some(bytes), unpack_row_length: None, ..
++                        } if bytes.len() == width * height) =>
++                {
++                    (gl.glPixelStorei)(gl_sys::UNPACK_ALIGNMENT, 1);
++                    (gl.glPixelStorei)(gl_sys::UNPACK_ROW_LENGTH, 0);
++                    (gl.glPixelStorei)(gl_sys::UNPACK_SKIP_PIXELS, 0);
++                    (gl.glPixelStorei)(gl_sys::UNPACK_SKIP_ROWS, 0);
++                    // R8 has exactly one byte per pixel. The guard bounds the
++                    // source slice and the driver reads it during this call.
++                    let first = data.cast::<u8>().add(rect.origin.y * width);
++                    (gl.glTexSubImage2D)(
++                        gl_sys::TEXTURE_2D, 0, 0, rect.origin.y as i32,
++                        width as i32, rect.size.height as i32,
++                        format, data_type, first.cast()
++                    );
++                }
+                 TextureUpdated::Partial(rect) if DO_PARTIAL_TEXTURE_UPDATES => {
+                     if needs_realloc {
+                         (gl.glTexImage2D)(
+diff --git a/platform/src/thread.rs b/platform/src/thread.rs
+index ecd6d6c..c7eb0a8 100644
+--- a/platform/src/thread.rs
++++ b/platform/src/thread.rs
+@@ -26,11 +26,15 @@
+ 
+ impl SignalToUI {
+     pub fn set_ui_signal() {
+-        UI_SIGNAL.store(true, Ordering::SeqCst)
++        UI_SIGNAL.store(true, Ordering::SeqCst);
++        #[cfg(target_os = "android")]
++        crate::os::linux::android::android_jni::wake_parked();
+     }
+     
+     pub fn set_action_signal() {
+-        ACTION_SIGNAL.store(true, Ordering::SeqCst)
++        ACTION_SIGNAL.store(true, Ordering::SeqCst);
++        #[cfg(target_os = "android")]
++        crate::os::linux::android::android_jni::wake_parked();
+     }
+     
+     pub (crate) fn check_and_clear_ui_signal() -> bool {
+diff --git a/tools/cargo_makepad/src/android/compile.rs b/tools/cargo_makepad/src/android/compile.rs
+index 7c300c9..78014fc 100644
+--- a/tools/cargo_makepad/src/android/compile.rs
++++ b/tools/cargo_makepad/src/android/compile.rs
+@@ -256,33 +256,37 @@ fn compile_java(sdk_dir: &Path, build_paths: &BuildPaths, urls:&AndroidSDKUrls)
+ 
+     let r_class_path = build_paths.tmp_dir.join(makepad_package_path).join("R.java");
+     let makepad_java_classes_dir = &cargo_manifest_dir.join("src/android/java/").join(makepad_package_path);
++    let android_jar_path = android_jar_path(sdk_dir, urls);
+ 
++    // Every source in the folder: the app adds its own classes next to Makepad's.
++    let mut sources: Vec<String> = std::fs::read_dir(makepad_java_classes_dir)
++        .map_err(|error| format!("Reading {}: {error}", makepad_java_classes_dir.display()))?
++        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
++        .filter(|path| path.extension().is_some_and(|extension| extension == "java"))
++        .map(|path| path.display().to_string())
++        .collect();
++    sources.sort();
++    let mut args = vec![
++        "--release",
++        "8",
++        "-encoding",
++        "UTF-8",
++        "-classpath",
++        android_jar_path.to_str().unwrap(),
++        "-Xlint:deprecation",
++        "-d",
++        build_paths.out_dir.to_str().unwrap(),
++        r_class_path.to_str().unwrap(),
++        build_paths.java_file.to_str().unwrap(),
++        build_paths.xr_file.to_str().unwrap(),
++    ];
++    args.extend(sources.iter().map(String::as_str));
+     shell_env(
+         &[("JAVA_HOME", (java_home.to_str().unwrap()))],
+         &cwd,
+         java_home.join("bin/javac").to_str().unwrap(),
+-        &[
+-            "--release",
+-            "8",
+-            "-classpath", 
+-            (android_jar_path(sdk_dir, urls).to_str().unwrap()),
+-            "-Xlint:deprecation",
+-            "-d", 
+-            (build_paths.out_dir.to_str().unwrap()),
+-            (r_class_path.to_str().unwrap()),
+-            (makepad_java_classes_dir.join("MakepadNative.java").to_str().unwrap()),
+-            (makepad_java_classes_dir.join("MakepadActivity.java").to_str().unwrap()),
+-            (makepad_java_classes_dir.join("MakepadInputConnection.java").to_str().unwrap()),
+-            (makepad_java_classes_dir.join("MakepadNetwork.java").to_str().unwrap()),
+-            (makepad_java_classes_dir.join("MakepadWebSocket.java").to_str().unwrap()),
+-            (makepad_java_classes_dir.join("MakepadWebSocketReader.java").to_str().unwrap()),
+-            (makepad_java_classes_dir.join("ByteArrayMediaDataSource.java").to_str().unwrap()),
+-            (makepad_java_classes_dir.join("VideoPlayer.java").to_str().unwrap()),
+-            (makepad_java_classes_dir.join("VideoPlayerRunnable.java").to_str().unwrap()),
+-            (build_paths.java_file.to_str().unwrap()),
+-            (build_paths.xr_file.to_str().unwrap()),
+-        ]   
+-    ) ?; 
++        &args,
++    )?;
+ 
+     Ok(())
+ }
+diff --git a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
+index e0a7906..4947263 100644
+--- a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
++++ b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
+@@ -11,8 +11,6 @@ import android.content.Intent;
+ import android.content.pm.ApplicationInfo;
+ import android.content.pm.PackageManager;
+ import android.Manifest;
+-import android.graphics.Color;
+-import android.graphics.Insets;
+ import android.graphics.Rect;
+ import android.media.AudioDeviceInfo;
+ import android.media.AudioManager;
+@@ -37,23 +35,12 @@ import android.view.SurfaceHolder;
+ import android.view.SurfaceView;
+ import android.view.View;
+ import android.view.ViewConfiguration;
+-import android.view.ViewTreeObserver;
+ import android.view.Window;
+-import android.view.WindowInsets;
+ import android.view.WindowInsetsController;
+ import android.view.WindowManager;
+ import android.view.WindowManager.LayoutParams;
+-import android.view.inputmethod.BaseInputConnection;
+ import android.view.inputmethod.EditorInfo;
+-import android.view.inputmethod.ExtractedText;
+-import android.view.inputmethod.ExtractedTextRequest;
+ import android.view.inputmethod.InputConnection;
+-import android.view.inputmethod.InputMethodManager;
+-import android.text.Editable;
+-import android.text.InputType;
+-import android.text.Selection;
+-import android.text.SpannableStringBuilder;
+-import android.widget.LinearLayout;
+ 
+ import android.content.ContentResolver;
+ import android.graphics.Bitmap;
+@@ -85,64 +72,10 @@ class MakepadSurface
+         View.OnTouchListener,
+         View.OnKeyListener,
+         View.OnLongClickListener,
+-        ViewTreeObserver.OnGlobalLayoutListener,
+         SurfaceHolder.Callback
+ {
+-    // IME InputConnection for handling composition text
+-    private MakepadInputConnection mInputConnection;
+-
+-    // Shared Editable buffer for IME - this is the source of truth for Java side
+-    private SpannableStringBuilder mEditable = new SpannableStringBuilder();
+-
+-    // Keyboard configuration constants (must match Rust KeyboardType enum)
+-    static final int INPUT_MODE_TEXT = 0;
+-    static final int INPUT_MODE_ASCII = 1;
+-    static final int INPUT_MODE_URL = 2;
+-    static final int INPUT_MODE_NUMERIC = 3;
+-    static final int INPUT_MODE_TEL = 4;
+-    static final int INPUT_MODE_EMAIL = 5;
+-    static final int INPUT_MODE_DECIMAL = 6;
+-    static final int INPUT_MODE_SEARCH = 7;
+-
+-    // Autocapitalize constants (must match Rust Autocapitalize enum)
+-    static final int AUTOCAP_NONE = 0;
+-    static final int AUTOCAP_WORDS = 1;
+-    static final int AUTOCAP_SENTENCES = 2;
+-    static final int AUTOCAP_ALL = 3;
+-
+-    // Autocorrect constants (must match Rust Autocorrect enum)
+-    static final int AUTOCORRECT_DEFAULT = 0;
+-    static final int AUTOCORRECT_YES = 1;
+-    static final int AUTOCORRECT_NO = 2;
+-
+-    // Return key type constants (must match Rust ReturnKeyType enum)
+-    static final int RETURN_KEY_DEFAULT = 0;
+-    static final int RETURN_KEY_GO = 1;
+-    static final int RETURN_KEY_SEARCH = 2;
+-    static final int RETURN_KEY_SEND = 3;
+-    static final int RETURN_KEY_NEXT = 4;
+-    static final int RETURN_KEY_DONE = 5;
+-
+-    // Keyboard configuration (set by Rust via configureKeyboard)
+-    private int mInputMode = INPUT_MODE_TEXT;
+-    private int mAutocapitalize = AUTOCAP_SENTENCES;
+-    private int mAutocorrect = AUTOCORRECT_DEFAULT;
+-    private int mReturnKeyType = RETURN_KEY_DEFAULT;
+-    private boolean mIsMultiline = true;
+-    private boolean mIsSecure = false;
+-
+-    // Package-private getters for MakepadInputConnection to access shared state
+-    Editable getEditable() {
+-        return mEditable;
+-    }
+-
+-    int getInputMode() {
+-        return mInputMode;
+-    }
+-
+-    boolean isMultiline() {
+-        return mIsMultiline;
+-    }
++    /** The open text field: the keyboard's side of Rust's TextInput. */
++    final ImeEditor editor = new ImeEditor(this);
+ 
+     // The X,Y coordinates and pointer ID of the most recent ACTION_DOWN touch.
+     private float latestDownTouchX = Float.NaN;
+@@ -166,9 +99,7 @@ class MakepadSurface
+         setOnKeyListener(this);
+         setOnLongClickListener(this);
+ 
+-        getViewTreeObserver().addOnGlobalLayoutListener(this);
+ 
+-        Selection.setSelection(mEditable, 0, 0);
+     }
+ 
+     @Override
+@@ -298,319 +229,38 @@ class MakepadSurface
+         return dist > touchSlop;
+     }
+ 
+-    @Override
+-    public void onGlobalLayout() {
+-        WindowInsets insets = this.getRootWindowInsets();
+-        if (insets == null) {
+-            return;
+-        }
+-
+-        Rect r = new Rect();
+-        this.getWindowVisibleDisplayFrame(r);
+-        int screenHeight = this.getRootView().getHeight();
+-        int visibleHeight = r.height();
+-        int keyboardHeight = screenHeight - visibleHeight;
+-
+-        MakepadNative.surfaceOnResizeTextIME(keyboardHeight, insets.isVisible(WindowInsets.Type.ime()));
+-    }
+-
+-    // docs says getCharacters are deprecated
+-    // but somehow on non-latyn input all keyCode and all the relevant fields in the KeyEvent are zeros
+-    // and only getCharacters has some usefull data
+-    @SuppressWarnings("deprecation")
+     @Override
+     public boolean onKey(View v, int keyCode, KeyEvent event) {
++        // An open field takes its text here, in order with what the keyboard commits.
++        if (editor.type(event)) return true;
++
+         if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode != 0) {
+-            int metaState = event.getMetaState();
+-            MakepadNative.surfaceOnKeyDown(keyCode, metaState);
++            MakepadNative.surfaceOnKeyDown(keyCode, event.getMetaState());
+         }
+-
+         if (event.getAction() == KeyEvent.ACTION_UP && keyCode != 0) {
+-            int metaState = event.getMetaState();
+-            MakepadNative.surfaceOnKeyUp(keyCode, metaState);
+-        }
+-
+-        if (event.getAction() == KeyEvent.ACTION_UP || event.getAction() == KeyEvent.ACTION_MULTIPLE) {
++            MakepadNative.surfaceOnKeyUp(keyCode, event.getMetaState());
+             int character = event.getUnicodeChar();
+-            if (character == 0) {
+-                String characters = event.getCharacters();
+-                if (characters != null && characters.length() >= 0) {
+-                    character = characters.charAt(0);
+-                }
+-            }
+-
+-            if (character != 0) {
+-                MakepadNative.surfaceOnCharacter(character);
+-            }
++            if (!editor.isOpen() && character != 0) MakepadNative.surfaceOnCharacter(character);
+         }
+-
+         if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP) || (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+             return super.onKeyUp(keyCode, event);
+         }
+-
+         return true;
+     }
+ 
+-    // There is an Android bug when screen is in landscape,
+-    // the keyboard inset height is reported as 0.
+-    // This code is a workaround which fixes the bug.
+-    // See https://groups.google.com/g/android-developers/c/50XcWooqk7I
+-    // For some reason it only works if placed here and not in the parent layout.
+     @Override
+-    public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+-        int inputType = InputType.TYPE_CLASS_TEXT;
+-
+-        switch (mInputMode) {
+-            case INPUT_MODE_ASCII:
+-                // TYPE_TEXT_VARIATION_VISIBLE_PASSWORD shows ASCII keyboard without masking
+-                // This is the closest Android equivalent to iOS's UIKeyboardTypeASCIICapable
+-                inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+-                break;
+-            case INPUT_MODE_URL:
+-                inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI;
+-                break;
+-            case INPUT_MODE_NUMERIC:
+-                inputType = InputType.TYPE_CLASS_NUMBER;
+-                break;
+-            case INPUT_MODE_TEL:
+-                inputType = InputType.TYPE_CLASS_PHONE;
+-                break;
+-            case INPUT_MODE_EMAIL:
+-                inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS;
+-                break;
+-            case INPUT_MODE_DECIMAL:
+-                inputType = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL | InputType.TYPE_NUMBER_FLAG_SIGNED;
+-                break;
+-            case INPUT_MODE_SEARCH:
+-                inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT;
+-                break;
+-            default: // INPUT_MODE_TEXT
+-                inputType = InputType.TYPE_CLASS_TEXT;
+-                break;
+-        }
+-
+-        if ((inputType & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT) {
+-            // Autocapitalization
+-            switch (mAutocapitalize) {
+-                case AUTOCAP_NONE:
+-                    // No flag needed
+-                    break;
+-                case AUTOCAP_WORDS:
+-                    inputType |= InputType.TYPE_TEXT_FLAG_CAP_WORDS;
+-                    break;
+-                case AUTOCAP_SENTENCES:
+-                    inputType |= InputType.TYPE_TEXT_FLAG_CAP_SENTENCES;
+-                    break;
+-                case AUTOCAP_ALL:
+-                    inputType |= InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS;
+-                    break;
+-            }
+-
+-            // Autocorrect
+-            switch (mAutocorrect) {
+-                case AUTOCORRECT_DEFAULT:
+-                case AUTOCORRECT_YES:
+-                    inputType |= InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
+-                    break;
+-                case AUTOCORRECT_NO:
+-                    inputType |= InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+-                    break;
+-            }
+-
+-            // Multiline - important for SwiftKey vertical cursor control
+-            if (mIsMultiline) {
+-                inputType |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+-            }
+-
+-            // Secure/password
+-            if (mIsSecure) {
+-                // Clear variation bits and set password variation
+-                inputType = (inputType & ~InputType.TYPE_MASK_VARIATION) | InputType.TYPE_TEXT_VARIATION_PASSWORD;
+-            }
+-        }
+-
+-        outAttrs.inputType = inputType;
+-
+-        int imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+-
+-        // Return key type
+-        switch (mReturnKeyType) {
+-            case RETURN_KEY_GO:
+-                imeOptions |= EditorInfo.IME_ACTION_GO;
+-                break;
+-            case RETURN_KEY_SEARCH:
+-                imeOptions |= EditorInfo.IME_ACTION_SEARCH;
+-                break;
+-            case RETURN_KEY_SEND:
+-                imeOptions |= EditorInfo.IME_ACTION_SEND;
+-                break;
+-            case RETURN_KEY_NEXT:
+-                imeOptions |= EditorInfo.IME_ACTION_NEXT;
+-                break;
+-            case RETURN_KEY_DONE:
+-                imeOptions |= EditorInfo.IME_ACTION_DONE;
+-                break;
+-            default: // RETURN_KEY_DEFAULT
+-                if (!mIsMultiline) {
+-                    imeOptions |= EditorInfo.IME_ACTION_DONE;
+-                }
+-                break;
+-        }
+-
+-        // Prevent personalized learning for secure/password fields
+-        if (mIsSecure) {
+-            imeOptions |= EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+-        }
+-
+-        // Add IME_FLAG_FORCE_ASCII for ASCII input mode
+-        if (mInputMode == INPUT_MODE_ASCII) {
+-            imeOptions |= EditorInfo.IME_FLAG_FORCE_ASCII;
+-        }
+-
+-        outAttrs.imeOptions = imeOptions;
+-
+-        // Set initial selection from our Editable
+-        int selStart = Selection.getSelectionStart(mEditable);
+-        int selEnd = Selection.getSelectionEnd(mEditable);
+-        outAttrs.initialSelStart = Math.max(0, selStart);
+-        outAttrs.initialSelEnd = Math.max(0, selEnd);
+-
+-        // Create InputConnection with fullEditor=true since we have an Editable
+-        mInputConnection = new MakepadInputConnection(this, true);
+-
+-        return mInputConnection;
+-    }
+-
+-    // Configure keyboard settings - called from Rust before showing keyboard
+-    public void configureKeyboard(int inputMode, int autocapitalize, int autocorrect,
+-                                  int returnKeyType, boolean isMultiline, boolean isSecure) {
+-        boolean changed = (mInputMode != inputMode || mAutocapitalize != autocapitalize ||
+-                          mAutocorrect != autocorrect || mReturnKeyType != returnKeyType ||
+-                          mIsMultiline != isMultiline || mIsSecure != isSecure);
+-
+-        mInputMode = inputMode;
+-        mAutocapitalize = autocapitalize;
+-        mAutocorrect = autocorrect;
+-        mReturnKeyType = returnKeyType;
+-        mIsMultiline = isMultiline;
+-        mIsSecure = isSecure;
+-
+-        // If config changed and keyboard is already showing, restart input to apply new settings
+-        if (changed && mInputConnection != null) {
+-            // Finalize any in-progress composition before restart to avoid stale state
+-            BaseInputConnection.removeComposingSpans(mEditable);
+-            InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+-            if (imm != null) {
+-                imm.restartInput(this);
+-            }
+-        }
++    public boolean onCheckIsTextEditor() {
++        return editor.isOpen();
+     }
+ 
+-    // Called from Rust to update text state (for programmatic changes, not IME input)
+-    public void updateImeTextState(String fullText, int selStart, int selEnd) {
+-        String currentText = mEditable.toString();
+-        boolean textChanged = !currentText.equals(fullText);
+-
+-        // ECHO PREVENTION: Check if this is Rust echoing back text we recently sent.
+-        // This happens because:
+-        //   1. Java sends text to Rust via onImeTextStateChanged
+-        //   2. Rust widget processes it and updates internal state
+-        //   3. Rust may sync state back via SyncImeState -> updateImeTextState
+-        //   4. Without this check, we'd overwrite fresh IME state with stale echo
+-        if (textChanged && mInputConnection != null) {
+-            if (mInputConnection.wasRecentlySentToRust(fullText)) {
+-                return;  // Stale echo - ignore to prevent rollback
+-            }
+-        }
+-
+-        // Clamp selection
+-        int textLen = textChanged ? fullText.length() : currentText.length();
+-        selStart = Math.max(0, Math.min(selStart, textLen));
+-        selEnd = Math.max(selStart, Math.min(selEnd, textLen));
+-
+-        if (textChanged) {
+-            // Text content changed - update Editable and notify IME
+-            BaseInputConnection.removeComposingSpans(mEditable);
+-            mEditable.replace(0, mEditable.length(), fullText);
+-            Selection.setSelection(mEditable, selStart, selEnd);
+-
+-            // ECHO PREVENTION: Clear the sent buffer after applying Rust's authoritative
+-            // state update. This ensures the next text we send to Rust won't be incorrectly
+-            // detected as an echo. Only clear here, NOT in recordSentToRust().
+-            if (mInputConnection != null) {
+-                mInputConnection.clearRecentSentBuffer();
+-            }
+-
+-            // Notify IME of text change without restarting input
+-            // restartInput() destroys composition state and causes IME flicker;
+-            // updateExtractedText() + updateSelection() is the lightweight alternative
+-            if (mInputConnection != null) {
+-                InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+-                if (imm != null) {
+-                    if (mInputConnection.mExtractedTextRequest != null) {
+-                        ExtractedText et = new ExtractedText();
+-                        et.text = fullText;
+-                        et.startOffset = 0;
+-                        et.selectionStart = selStart;
+-                        et.selectionEnd = selEnd;
+-                        imm.updateExtractedText(this, mInputConnection.mExtractedTextToken, et);
+-                    }
+-                    imm.updateSelection(this, selStart, selEnd, -1, -1);
+-                }
+-            }
+-        } else {
+-            // Only selection changed - just update selection, no restart needed
+-            int currentSelStart = Selection.getSelectionStart(mEditable);
+-            int currentSelEnd = Selection.getSelectionEnd(mEditable);
+-            if (currentSelStart != selStart || currentSelEnd != selEnd) {
+-                Selection.setSelection(mEditable, selStart, selEnd);
+-                // Notify IME of selection change without restart
+-                InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+-                if (imm != null) {
+-                    int compStart = BaseInputConnection.getComposingSpanStart(mEditable);
+-                    int compEnd = BaseInputConnection.getComposingSpanEnd(mEditable);
+-                    imm.updateSelection(this, selStart, selEnd, compStart, compEnd);
+-                }
+-            }
+-        }
++    @Override
++    public InputConnection onCreateInputConnection(EditorInfo info) {
++        return editor.connect(info);
+     }
+ 
+     public Surface getNativeSurface() {
+         return getHolder().getSurface();
+     }
+-
+-    // Select all text in the InputConnection's Editable and notify IME
+-    // Used by ActionMode's Select All to sync Java-side selection with Rust
+-    public void selectAllInEditable() {
+-        int len = mEditable.length();
+-        Selection.setSelection(mEditable, 0, len);
+-        // Notify IME of the selection change
+-        if (mInputConnection != null) {
+-            mInputConnection.notifyImeOfSelectionUpdate();
+-        }
+-    }
+-}
+-
+-class ResizingLayout
+-    extends
+-        LinearLayout
+-    implements
+-        View.OnApplyWindowInsetsListener {
+-
+-    public ResizingLayout(Context context){
+-        super(context);
+-        // When viewing in landscape mode with keyboard shown, there are
+-        // gaps on both sides so we fill the negative space with black.
+-        setBackgroundColor(Color.BLACK);
+-        setOnApplyWindowInsetsListener(this);
+-    }
+-
+-    @Override
+-    public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+-        Insets imeInsets = insets.getInsets(WindowInsets.Type.ime());
+-        v.setPadding(0, 0, 0, imeInsets.bottom);
+-        return insets;
+-    }
+ }
+ 
+ public class MakepadActivity
+@@ -637,10 +287,23 @@ public class MakepadActivity
+     private int[] mSelectionBounds = new int[4]; // left, top, right, bottom
+     private int mKeyboardShift = 0; // keyboard shift amount from Rust
+ 
++    private final PhoneServices phone = new PhoneServices(this);
++
+     static {
+         System.loadLibrary("makepad");
+     }
+ 
++    /** Feedback, the screen lock and notifications, for Rust. */
++    public PhoneServices arcoPhone() {
++        return phone;
++    }
++
++    @Override
++    protected void onNewIntent(Intent intent) {
++        super.onNewIntent(intent);
++        phone.open(intent);
++    }
++
+     @Override
+     public void onCreate(Bundle savedInstanceState) {
+         
+@@ -653,12 +316,13 @@ public class MakepadActivity
+         this.requestWindowFeature(Window.FEATURE_NO_TITLE);
+ 
+         view = new MakepadSurface(this);
+-        // Put it inside a parent layout which can resize it using padding
+-        ResizingLayout layout = new ResizingLayout(this);
+-        layout.addView(view);
+-        setContentView(layout);
++        setContentView(view);
++        phone.holdStart(view);
++        new KeyboardInsets(getWindow().getDecorView(), view);
++        ExitReport.install(this);
++        // A recreated activity still has the intent that opened the first one.
++        if (savedInstanceState == null) phone.open(getIntent());
+ 
+-        arcoDarkBars(arcoSystemDark());
+         MakepadNative.activityOnCreate(this);
+ 
+         HandlerThread decoderThreadHandler = new HandlerThread("VideoPlayerThread");
+@@ -668,26 +332,24 @@ public class MakepadActivity
+ 
+ 
+ 
+-        String cache_path = this.getCacheDir().getAbsolutePath();
+-        String data_path = this.getFilesDir().getAbsolutePath();
+-        float density = getResources().getDisplayMetrics().density;
+-        boolean isEmulator = this.isEmulator();
+-        String androidVersion = Build.VERSION.RELEASE;
+-        String buildNumber = Build.DISPLAY;
+-        String kernelVersion = this.getKernelVersion();
+-        int sdkVersion = Build.VERSION.SDK_INT;
+-
+-        MakepadNative.onAndroidParams(cache_path, data_path, density, isEmulator, androidVersion, buildNumber, kernelVersion);
++        reportDevice();
+ 
+         // Set volume keys to control music stream, we might want make this flexible for app devs
+         setVolumeControlStream(AudioManager.STREAM_MUSIC);
+ 
+         float refreshRate = getDeviceRefreshRate();
+-        MakepadNative.initChoreographer(refreshRate, sdkVersion);
++        MakepadNative.initChoreographer(refreshRate, Build.VERSION.SDK_INT);
+         //% MAIN_ACTIVITY_ON_CREATE
+         
+     }
+ 
++    /** What Rust knows about the phone. The density and the language can change while it runs. */
++    private void reportDevice() {
++        MakepadNative.onAndroidParams(getCacheDir().getAbsolutePath(), getFilesDir().getAbsolutePath(),
++                getResources().getDisplayMetrics().density, isEmulator(), Build.VERSION.RELEASE,
++                Build.DISPLAY, getKernelVersion());
++    }
++
+     @Override
+     protected void onStart() {
+         super.onStart();
+@@ -753,22 +415,23 @@ public class MakepadActivity
+     @Override
+     public void onConfigurationChanged(android.content.res.Configuration config) {
+         super.onConfigurationChanged(config);
++        reportDevice();
+         MakepadNative.arcoThemeChanged();
+     }
+ 
+-    public void arcoDarkBars(final boolean dark) {
+-        runOnUiThread(new Runnable() {
+-            @Override
+-            public void run() {
+-                int color = dark ? 0xFF141416 : 0xFFFFFFFF;
+-                getWindow().setStatusBarColor(color);
+-                getWindow().setNavigationBarColor(color);
+-                WindowInsetsController bars = getWindow().getInsetsController();
+-                if (bars != null) {
+-                    int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+-                    bars.setSystemBarsAppearance(dark ? 0 : light, light);
+-                }
++    /** The colors of the system's bars, which continue the page between them. */
++    public void arcoBars(int top, int bottom, boolean lightInk) {
++        runOnUiThread(() -> {
++            Window window = getWindow();
++            window.setStatusBarColor(top);
++            window.setNavigationBarColor(bottom);
++            // Shows for a moment when the app comes back, before its first frame.
++            window.getDecorView().setBackgroundColor(top);
++            WindowInsetsController bars = window.getInsetsController();
++            if (bars != null) {
++                int dark = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
++                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
++                bars.setSystemBarsAppearance(lightInk ? 0 : dark, dark);
+             }
+         });
+     }
+@@ -951,51 +614,29 @@ public class MakepadActivity
+         finish();
+     }
+     
+-    // Configure keyboard settings before showing - called from Rust
+-    public void configureKeyboard(final int keyboardType, final int autocapitalize,
+-                                   final int autocorrect, final int returnKeyType,
+-                                   final boolean isMultiline, final boolean isSecure) {
+-        runOnUiThread(new Runnable() {
+-            @Override
+-            public void run() {
+-                if (view != null) {
+-                    view.configureKeyboard(keyboardType, autocapitalize, autocorrect,
+-                                          returnKeyType, isMultiline, isSecure);
+-                }
+-            }
+-        });
++    // Text input, called by Rust. ImeEditor explains who may change what.
++
++    public void openEditor(long session, String text, int start, int end, int mode, int capitalize,
++                           int correct, int returnKey, boolean multiline, boolean secure) {
++        ImeEditor.Field field = new ImeEditor.Field(mode, capitalize, correct, returnKey, multiline, secure);
++        runOnUiThread(() -> view.editor.open(session, text, start, end, field));
+     }
+ 
+-    public void showKeyboard(final boolean show) {
+-        runOnUiThread(new Runnable() {
+-            @Override
+-            public void run() {
+-                if (view == null) return;
+-                if (show) {
+-                    InputMethodManager imm = (InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE);
+-                    if (imm == null) return;
+-                    if (!view.hasFocus() && !view.requestFocus()) return;
+-                    imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT);
+-                } else {
+-                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+-                    if (imm != null) imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+-                }
+-            }
+-        });
++    public void selectInEditor(long session, long edits, int start, int end) {
++        runOnUiThread(() -> view.editor.select(session, edits, start, end));
+     }
+ 
+-    // Update IME text state for programmatic changes - called from Rust
+-    // Note: This should only be called for programmatic text changes (e.g., clear button),
+-    // NOT during normal IME input (which flows Java→Rust via onImeTextStateChanged)
+-    public void updateImeTextState(final String fullText, final int selStart, final int selEnd) {
+-        runOnUiThread(new Runnable() {
+-            @Override
+-            public void run() {
+-                if (view != null) {
+-                    view.updateImeTextState(fullText, selStart, selEnd);
+-                }
+-            }
+-        });
++    public void closeEditor() {
++        runOnUiThread(() -> view.editor.close());
++    }
++
++    public void showKeyboard() {
++        runOnUiThread(() -> view.editor.show());
++    }
++
++    /** Abnormal ends of the app after a time, for the settings page. */
++    public String arcoExits(long after) {
++        return ExitReport.since(this, after);
+     }
+ 
+     public void copyToClipboard(String content) {
+@@ -1046,7 +687,7 @@ public class MakepadActivity
+                 // Start ActionMode with our callback
+                 // Use TYPE_FLOATING (API 23+) to show near finger, falls back to primary for older versions
+                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+-                    mActionMode = startActionMode(new ActionMode.Callback2() {
++                    mActionMode = view.startActionMode(new ActionMode.Callback2() {
+                         @Override
+                         public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+                             return onCreateActionModeInternal(mode, menu);
+@@ -1169,14 +810,11 @@ public class MakepadActivity
+             return true;
+         } else if (id == android.R.id.paste) {
+             String content = pasteFromClipboard();
+-            MakepadNative.onClipboardPaste(content);
++            if (!view.editor.insert(content)) MakepadNative.onClipboardPaste(content);
+             mode.finish();
+             return true;
+         } else if (id == android.R.id.selectAll) {
+             MakepadNative.onClipboardAction("select_all");
+-            // Sync Java-side selection with Rust so backspace/delete will work
+-            // This updates mEditable's selection and notifies the IME
+-            view.selectAllInEditable();
+             mode.finish();
+             return true;
+         }
+diff --git a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java
+index d38a525..9078c13 100644
+--- a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java
++++ b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadNative.java
+@@ -41,15 +41,9 @@ public class MakepadNative {
+     public native static void onClipboardAction(String action);
+     public native static void onClipboardPaste(String content);
+ 
+-    // IME events - unified text state notification (Java→Rust)
+-    // Called when IME changes text (composition, commit, delete, selection change)
+-    public native static void onImeTextStateChanged(
+-        String fullText,
+-        int selectionStart,
+-        int selectionEnd,
+-        int composingStart,
+-        int composingEnd
+-    );
++    // The open text field after an edit: its whole text, with UTF-16 offsets. See ImeEditor.
++    public native static void onImeTextStateChanged(String text, int selectionStart, int selectionEnd,
++        int composingStart, int composingEnd, long session, long edits);
+ 
+     // IME editor action (for single-line inputs: Done, Go, Search, etc.)
+     // Called when user presses the action button on the soft keyboard
+diff --git a/widgets/src/text_input.rs b/widgets/src/text_input.rs
+index 4d78162..b5c8259 100644
+--- a/widgets/src/text_input.rs
++++ b/widgets/src/text_input.rs
+@@ -822,33 +822,33 @@ fn has_composition(&self) -> bool {
+     /// Only sends state to platform if it differs from what we last sent.
+     fn update_ime_context(&mut self, cx: &mut Cx) {
+         // Don't sync back to platform during active composition since the platform IME is the source of truth during it.
+-        if self.has_composition() {
++        // Comparing first also spares every redraw the copy and the walks over the text.
++        if self.has_composition()
++            || (self.selection.start().index == self.last_sent_ime_sel_start
++                && self.selection.end().index == self.last_sent_ime_sel_end
++                && self.text == self.last_sent_ime_text)
++        {
+             return;
+         }
++        self.sync_ime(cx);
++    }
+ 
++    /// Tells the keyboard the text and the selection as they are now.
++    fn sync_ime(&mut self, cx: &mut Cx) {
+         use crate::makepad_platform::event::keyboard::CharOffset;
+ 
+-        // Convert byte indices to character offsets
+-        let sel_start_chars = self.text[..self.selection.start().index].chars().count();
+-        let sel_end_chars = self.text[..self.selection.end().index].chars().count();
+-
+-        // Only send if state actually changed from what we last sent
+-        // This prevents the sync loop where IME sends state → we echo it back → IME gets confused
+-        if self.text != self.last_sent_ime_text
+-            || self.selection.start().index != self.last_sent_ime_sel_start
+-            || self.selection.end().index != self.last_sent_ime_sel_end
+-        {
+-            self.last_sent_ime_text = self.text.clone();
+-            self.last_sent_ime_sel_start = self.selection.start().index;
+-            self.last_sent_ime_sel_end = self.selection.end().index;
+-
+-            // Sync via unified operation
+-            cx.sync_ime_state(
+-                self.text.clone(),
+-                CharOffset(sel_start_chars)..CharOffset(sel_end_chars),
+-                None // Composition not tracked yet for outgoing sync
+-            );
+-        }
++        let start = self.selection.start().index;
++        let end = self.selection.end().index;
++        let start_chars = self.text[..start].chars().count();
++        let end_chars = start_chars + self.text[start..end].chars().count();
++        self.last_sent_ime_text.clone_from(&self.text);
++        self.last_sent_ime_sel_start = start;
++        self.last_sent_ime_sel_end = end;
++        cx.sync_ime_state(
++            self.text.clone(),
++            CharOffset(start_chars)..CharOffset(end_chars),
++            None // Composition not tracked yet for outgoing sync
++        );
+     }
+ 
+     pub fn reset_blink_timer(&mut self, cx: &mut Cx) {
+@@ -1433,24 +1433,36 @@ fn text(&self) -> String {
+     }
+     
+     fn set_text(&mut self, cx: &mut Cx, text: &str) {
+-        self.text = self.filter_input(text, true);
++        let text = self.filter_input(text, true);
++        let changed = self.text != text;
++        self.text = text;
++        if changed {
++            self.composition_start = 0;
++            self.composition_end = 0;
++        }
++        // An old caret can fall inside a character of the new text.
++        let inside = |cursor: Cursor, text: &str| Cursor {
++            index: text.floor_char_boundary(cursor.index),
++            prefer_next_row: cursor.prefer_next_row,
++        };
+         self.set_selection(
+             cx,
+             Selection {
+-                anchor: Cursor {
+-                    index: self.selection.anchor.index.min(self.text.len()),
+-                    prefer_next_row: self.selection.anchor.prefer_next_row,
+-                },
+-                cursor: Cursor {
+-                    index: self.selection.cursor.index.min(self.text.len()),
+-                    prefer_next_row: self.selection.cursor.prefer_next_row,
+-                }
++                anchor: inside(self.selection.anchor, &self.text),
++                cursor: inside(self.selection.cursor, &self.text),
+             }
+         );
+         self.history.clear();
+         self.laidout_text = None;
+         self.draw_bg.redraw(cx);
+         self.check_text_is_empty(cx);
++        // At once, not on the next draw: an edit the keyboard makes until then would be one to the
++        // old text and bring it back. The caller may still move the caret, which the draw reports.
++        let area = self.draw_bg.area();
++        if changed && !self.is_read_only && !area.is_empty() && cx.has_key_focus(area) {
++            self.sync_ime(cx);
++            self.ime_update_frame = u64::MAX;
++        }
+     }
+     
+     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+@@ -1459,25 +1471,18 @@ fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawSt
+         self.draw_composition_underline.append_to_draw_call(cx);
+         self.layout_text(cx);
+         let text_rect = self.draw_text(cx);
+-        let cursor_rect = self.draw_cursor(cx, text_rect);
++        self.draw_cursor(cx, text_rect);
+         self.draw_selection(cx, text_rect);
+         self.draw_composition_underline(cx, text_rect);
+         self.scroll_to_cursor(cx);
+         self.draw_bg.end(cx);
+-        if cx.has_key_focus(self.draw_bg.area()) {
++        if !self.is_read_only && cx.has_key_focus(self.draw_bg.area()) {
+             // ECHO PREVENTION: Skip if we received IME input this frame.
+             // The frame counter (ime_update_frame) is set when we process TextInput events.
+             // If it matches current redraw_id, the IME just sent us state - don't echo it back.
+             if self.ime_update_frame != cx.redraw_id() {
+                 self.update_ime_context(cx);
+             }
+-
+-            let cursor_bottom_pos = cursor_rect.pos + cursor_rect.size;
+-            cx.show_text_ime_with_config(
+-                self.draw_bg.area(),
+-                dvec2(cursor_bottom_pos.x, cursor_bottom_pos.y - self.scroll_y),
+-                self.get_ime_config(),
+-            );
+         }
+         cx.add_nav_stop(self.draw_bg.area(), NavRole::TextInput, Margin::default());
+         DrawStep::done()
+@@ -1525,7 +1530,8 @@ fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+                 _ => false
+             };
+ 
+-            if should_lose_focus {
++            // The keyboard can move the field away from under the finger that opened it.
++            if should_lose_focus && !cx.fingers.is_area_captured(self.draw_bg.area()) {
+                 // Update focus state in cx
+                 cx.set_key_focus(Area::Empty);
+                 // Handle focus loss locally
+@@ -1541,26 +1547,15 @@ fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+                 self.animator_play(cx, ids!(hover.off));
+             }
+             Hit::KeyFocus(_) => {
+-                use crate::makepad_platform::event::keyboard::CharOffset;
+-
++                if self.is_read_only {
++                    cx.set_key_focus(Area::Empty);
++                    return;
++                }
+                 self.animator_play(cx, ids!(focus.on));
+                 self.reset_blink_timer(cx);
+-
+-                // Immediately sync text state to platform IME when gaining focus
+-                // This ensures the platform gets correct text BEFORE keyboard is shown
+-                // Works for both Android (UTF-16 conversion in platform layer) and iOS
+-                let sel_start_chars = self.text[..self.selection.start().index].chars().count();
+-                let sel_end_chars = self.text[..self.selection.end().index].chars().count();
+-                cx.sync_ime_state(
+-                    self.text.clone(),
+-                    CharOffset(sel_start_chars)..CharOffset(sel_end_chars),
+-                    None
+-                );
+-
+-                // Update cache to match what we just sent
+-                self.last_sent_ime_text = self.text.clone();
+-                self.last_sent_ime_sel_start = self.selection.start().index;
+-                self.last_sent_ime_sel_end = self.selection.end().index;
++                cx.clear_keyboard_text_ime_dismissed();
++                cx.show_text_ime_with_config(self.draw_bg.area(), dvec2(0.0, 0.0), self.get_ime_config());
++                self.sync_ime(cx);
+                 cx.widget_action(uid, &scope.path, TextInputAction::KeyFocus);
+             },
+             Hit::KeyFocusLost(_) => {
+@@ -1648,8 +1643,19 @@ fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+                 tap_count,
+                 device,
+                 ..
+-            }) if device.is_primary_hit() => {
++            }) if device.is_primary_hit() && !self.is_read_only => {
+                 self.reset_blink_timer(cx);
++                if cx.has_key_focus(self.draw_bg.area()) {
++                    // The user may have put the keyboard away without leaving the field.
++                    cx.clear_keyboard_text_ime_dismissed();
++                    cx.show_text_ime_with_config(self.draw_bg.area(), abs, self.get_ime_config());
++                    if matches!(cx.os_type(), OsType::Android(_)) {
++                        // A tap ends the composition there, so the caret can be reported.
++                        self.composition_start = 0;
++                        self.composition_end = 0;
++                    }
++                    self.sync_ime(cx);
++                }
+                 self.set_key_focus(cx);
+                 let rel = abs - self.text_area.rect(cx).pos;
+                 let Ok(cursor) = self.point_in_lpxs_to_cursor(
+@@ -1757,7 +1763,7 @@ fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+                 tap_count,
+                 device,
+                 ..
+-            }) if device.is_primary_hit() => {
++            }) if device.is_primary_hit() && !self.is_read_only => {
+                 // Skip first move after long press to prevent selection changes
+                 if self.ignore_next_move {
+                     self.ignore_next_move = false;
+@@ -1933,7 +1939,7 @@ fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+                     let text_changed = self.text != full_state.text;
+                     if text_changed {
+                         self.history.create_or_extend_edit_group(EditKind::Other, self.selection);
+-                        self.text = full_state.text.clone();
++                        self.text.clone_from(&full_state.text);
+                         self.laidout_text = None;
+                     }
+ 
+@@ -1955,14 +1961,15 @@ fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+                     }
+ 
+                     // Track sent state to prevent sync loops (using byte indices for efficiency)
+-                    self.last_sent_ime_text = self.text.clone();
++                    self.last_sent_ime_text.clone_from(&self.text);
+                     self.last_sent_ime_sel_start = sel_start_byte;
+                     self.last_sent_ime_sel_end = sel_end_byte;
+                     self.ime_update_frame = cx.redraw_id();
+ 
+                     self.draw_bg.redraw(cx);
+-                    cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
+                     if text_changed {
++                        self.check_text_is_empty(cx);
++                        cx.widget_action(uid, &scope.path, TextInputAction::Changed(self.text.clone()));
+                         cx.hide_clipboard_actions();
+                     }
+                     return;

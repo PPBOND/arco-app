@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The widget with the plan limits, in the app's light palette. -->
+<resources>
+  <color name="widget_ground">#FFFFFF</color>
+  <color name="widget_ink">#000000</color>
+  <color name="widget_muted">#7C7C82</color>
+</resources>

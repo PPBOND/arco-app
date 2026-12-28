@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <color name="arco_shortcut">#FFFFFF</color>
+  <string name="shortcut_new">New conversation</string>
+  <string name="shortcut_search">Search</string>
+  <string name="shortcut_usage">Usage</string>
+  <string name="widget_limits">Plan limits</string>
+  <string name="widget_limits_about">How much is used of your agents\' plans, and when they reset.</string>
+  <string name="widget_limits_none">Open Arco and connect a computer to see the limits here.</string>
+  <string name="widget_limits_when">5h · 14:00</string>
+  <string name="widget_limits_when_week">7d · Wed</string>
+</resources>

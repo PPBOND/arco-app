@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One limit: its share in a ring, whose it is, and when it resets. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/limit_row"
+    android:layout_width="match_parent"
+    android:layout_height="50dp"
+    android:gravity="center_vertical"
+    android:orientation="horizontal">
+  <FrameLayout
+      android:layout_width="42dp"
+      android:layout_height="42dp">
+    <ImageView
+        android:id="@+id/limit_ring"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:src="@drawable/limits_ring" />
+    <TextView
+        android:id="@+id/limit_share"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:fontFamily="sans-serif-medium"
+        android:gravity="center"
+        android:maxLines="1"
+        android:text="64%"
+        android:textColor="@color/widget_ink"
+        android:textSize="11sp" />
+  </FrameLayout>
+  <LinearLayout
+      android:layout_width="0dp"
+      android:layout_height="wrap_content"
+      android:layout_marginStart="9dp"
+      android:layout_weight="1"
+      android:orientation="vertical">
+    <TextView
+        android:id="@+id/limit_name"
+        android:layout_width="match_parent"
+        android:layout_height="18dp"
+        android:autoSizeMaxTextSize="13sp"
+        android:autoSizeMinTextSize="10sp"
+        android:autoSizeTextType="uniform"
+        android:fontFamily="sans-serif-medium"
+        android:gravity="center_vertical"
+        android:maxLines="1"
+        android:text="Codex"
+        android:textColor="@color/widget_ink" />
+    <TextView
+        android:id="@+id/limit_when"
+        android:layout_width="match_parent"
+        android:layout_height="16dp"
+        android:autoSizeMaxTextSize="11sp"
+        android:autoSizeMinTextSize="8sp"
+        android:autoSizeTextType="uniform"
+        android:gravity="center_vertical"
+        android:maxLines="1"
+        android:text="@string/widget_limits_when"
+        android:textColor="@color/widget_muted" />
+  </LinearLayout>
+</LinearLayout>

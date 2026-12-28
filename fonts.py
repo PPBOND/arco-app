@@ -8,6 +8,8 @@ The retained characters cover GB2312, Big5 level 1, kana, symbols and the UI.
 
 Usage:
   fonts.py generate <NotoSansSC-VF.ttf>  regenerate both bundled static subsets
+  fonts.py latin <Inter web folder>       draw their Latin letters and digits like Inter's
+  fonts.py mono <GeistMono-Regular.ttf>   regenerate the code font of the app's resources
   fonts.py apk <input.apk> <output.apk>   replace the fonts inside an unsigned APK
   fonts.py dir <makepad-dir>              replace them in an app bundle's makepad/ folder
 
@@ -198,6 +200,113 @@ def generate(source):
         font.save(target / f"ArcoSansSC-{style}.ttf")
 
 
+# What `latin` draws like Inter: letters, digits and their punctuation. Quotation marks, dashes
+# and the ellipsis stay Noto's, because Chinese text shares those code points and sets them wide.
+LATIN = [*range(0x20, 0x7F), *range(0xA0, 0x180), 0x2013, 0x20AC, 0x2122, 0x2212]
+
+
+def kerning(font, names):
+    """Inter's kerning between the glyphs `names`, in font units, by glyph pair."""
+    gpos = font["GPOS"].table
+    lookups = {index for record in gpos.FeatureList.FeatureRecord if record.FeatureTag == "kern"
+               for index in record.Feature.LookupListIndex}
+    pairs = {}
+    for index in sorted(lookups):
+        for table in gpos.LookupList.Lookup[index].SubTable:
+            table = getattr(table, "ExtSubTable", table)
+            if table.LookupType != 2:
+                continue
+            for first, name in enumerate(table.Coverage.glyphs):
+                if name not in names:
+                    continue
+                if table.Format == 1:
+                    for record in table.PairSet[first].PairValueRecord:
+                        if record.SecondGlyph in names:
+                            pairs.setdefault((name, record.SecondGlyph),
+                                             getattr(record.Value1, "XAdvance", 0))
+                    continue
+                row = table.Class1Record[table.ClassDef1.classDefs.get(name, 0)]
+                for second in names:
+                    cell = row.Class2Record[table.ClassDef2.classDefs.get(second, 0)]
+                    pairs.setdefault((name, second), getattr(cell.Value1, "XAdvance", 0))
+    return {pair: value for pair, value in pairs.items() if value}
+
+
+def latin(folder):
+    """Gives both static subsets the Latin of Inter, in the same file: text that mixes Chinese and
+    English is then shaped once, with one font. The Chinese glyphs and the line height stay."""
+    from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+    from fontTools.misc.transform import Transform
+    from fontTools.pens.recordingPen import DecomposingRecordingPen
+    from fontTools.pens.transformPen import TransformPen
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.ttLib import TTFont
+
+    for style in ("Regular", "SemiBold"):
+        target = WORKSPACE / "fonts" / f"ArcoSansSC-{style}.ttf"
+        font = TTFont(target, recalcTimestamp=False)
+        inter = TTFont(Path(folder) / f"Inter-{style}.woff2")
+        scale = font["head"].unitsPerEm / inter["head"].unitsPerEm
+        source, glyphs = inter.getBestCmap(), inter.getGlyphSet()
+        added = {}
+        for code in LATIN:
+            name = source.get(code)
+            if name is None:
+                continue
+            drawn = DecomposingRecordingPen(glyphs)
+            glyphs[name].draw(drawn)
+            pen = TTGlyphPen(None)
+            drawn.replay(TransformPen(pen, Transform(scale, 0, 0, scale, 0, 0)))
+            new = f"inter{code:04X}"
+            glyph = pen.glyph()
+            font["glyf"][new] = glyph
+            glyph.recalcBounds(font["glyf"])
+            font["hmtx"][new] = (round(inter["hmtx"][name][0] * scale), getattr(glyph, "xMin", 0))
+            added.setdefault(name, new)
+            for table in font["cmap"].tables:
+                if table.isUnicode() and (code <= 0xFFFF or table.format == 12):
+                    table.cmap[code] = new
+        # The ellipsis of a line that is cut (see `ELLIPSIS` in third_party/makepad-draw).
+        drawn = DecomposingRecordingPen(glyphs)
+        glyphs[source[0x2026]].draw(drawn)
+        pen = TTGlyphPen(None)
+        drawn.replay(TransformPen(pen, Transform(scale, 0, 0, scale, 0, 0)))
+        font["glyf"]["interE000"] = pen.glyph()
+        font["glyf"]["interE000"].recalcBounds(font["glyf"])
+        font["hmtx"]["interE000"] = (round(inter["hmtx"][source[0x2026]][0] * scale), font["glyf"]["interE000"].xMin)
+        for table in font["cmap"].tables:
+            if table.isUnicode():
+                table.cmap[0xE000] = "interE000"
+        # Pairs of ASCII only: enough for text, and the shaper looks through a short table.
+        ascii_names = {source[code] for code in range(0x21, 0x7F) if code in source}
+        pairs = kerning(inter, ascii_names)
+        rules = "\n".join(f"  pos {added[a]} {added[b]} {round(value * scale)};"
+                          for (a, b), value in sorted(pairs.items()) if round(value * scale))
+        addOpenTypeFeaturesFromString(
+            font, f"languagesystem DFLT dflt;\nlanguagesystem latn dflt;\nlanguagesystem hani dflt;\n"
+                  f"feature kern {{\n{rules}\n}} kern;\n", tables=["GPOS"])
+        for record in font["name"].names:
+            text = record.toUnicode()
+            if record.nameID == 0 and "Inter" not in text:
+                record.string = f"{text} Latin: Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)."
+        # Leave out what the new letters replaced.
+        out = io.BytesIO()
+        font.save(out)
+        target.write_bytes(subset_font(out.getvalue(), set(TTFont(io.BytesIO(out.getvalue())).getBestCmap())))
+        print(f"{target.name}: {len(added)} Latin glyphs, {len(pairs)} kerning pairs", file=sys.stderr)
+
+
+def mono(source):
+    """The code font: Geist Mono's Latin, box drawing and arrows. Other scripts come from the
+    fonts behind it."""
+    codes = set(LATIN) | {code for start, end in ((0x2010, 0x2027), (0x2190, 0x21FF), (0x2200, 0x22FF),
+                                                  (0x2500, 0x259F), (0x25A0, 0x25FF)) for code in range(start, end + 1)}
+    target = WORKSPACE / "app" / "resources" / "fonts" / "GeistMono-Regular.ttf"
+    target.parent.mkdir(exist_ok=True)
+    target.write_bytes(subset_font(Path(source).read_bytes(), codes))
+    print(f"{target.name}: {target.stat().st_size / 1e3:.0f} kB", file=sys.stderr)
+
+
 def subsets():
     """The replacement files: relative path below makepad/ -> bytes."""
     dirs = crate_dirs()
@@ -252,6 +361,10 @@ def rewrite_dir(makepad):
 def main(arguments):
     if len(arguments) == 2 and arguments[0] == "generate":
         generate(arguments[1])
+    elif len(arguments) == 2 and arguments[0] == "latin":
+        latin(arguments[1])
+    elif len(arguments) == 2 and arguments[0] == "mono":
+        mono(arguments[1])
     elif len(arguments) == 3 and arguments[0] == "apk":
         rewrite_apk(arguments[1], arguments[2])
     elif len(arguments) == 2 and arguments[0] == "dir":

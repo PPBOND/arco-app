@@ -158,12 +158,16 @@ impl DrawText {
         let turtle_rect = cx.turtle().inner_rect();
         let max_width_in_lpxs = if !turtle_rect.size.x.is_nan() {
             Some(turtle_rect.size.x as f32)
+        } else if let crate::turtle::Size::Fit { max: Some(crate::turtle::FitBound::Abs(max)), .. } = walk.width {
+            // Arco Mobile: as wide as its text, but no wider than this.
+            Some(max as f32)
         } else {
             None
         };
         let wrap = cx.turtle().layout().flow == Flow::Right { row_align: RowAlign::Top, wrap: true };
 
-        let text = self.layout(cx, 0.0, 0.0, max_width_in_lpxs, wrap, align, text);
+        // Arco Mobile: one line in a fixed width ends in an ellipsis.
+        let text = self.layout_with(cx, 0.0, 0.0, max_width_in_lpxs, wrap, true, align, text);
         self.draw_walk_laidout(cx, walk, &text)
     }
 
@@ -341,6 +345,21 @@ impl DrawText {
         align: Align,
         text: &str,
     ) -> Rc<LaidoutText> {
+        self.layout_with(cx, first_row_indent_in_lpxs, first_row_min_line_spacing_below_in_lpxs,
+            max_width_in_lpxs, wrap, false, align, text)
+    }
+
+    fn layout_with(
+        &self,
+        cx: &mut Cx,
+        first_row_indent_in_lpxs: f32,
+        first_row_min_line_spacing_below_in_lpxs: f32,
+        max_width_in_lpxs: Option<f32>,
+        wrap: bool,
+        ellipsis: bool,
+        align: Align,
+        text: &str,
+    ) -> Rc<LaidoutText> {
         CxDraw::lazy_construct_fonts(cx);
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
         let mut fonts = fonts.borrow_mut();
@@ -357,6 +376,7 @@ impl DrawText {
                 first_row_min_line_spacing_below_in_lpxs,
                 max_width_in_lpxs,
                 wrap,
+                ellipsis,
                 align: align.x as f32,
                 line_spacing_scale: self.text_style.line_spacing as f32,
             },

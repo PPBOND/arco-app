@@ -114,6 +114,10 @@ impl Default for Settings {
     }
 }
 
+/// The ellipsis of a cut row. The fonts of the interface draw it on the baseline at this private
+/// code point (see `fonts.py`): the one at U+2026 is Chinese punctuation, set in the middle.
+const ELLIPSIS: &str = "\u{E000}";
+
 #[derive(Debug)]
 struct LayoutContext {
     font_family: Rc<FontFamily>,
@@ -300,7 +304,8 @@ impl LayoutContext {
             .substr(self.current_row_start..self.current_row_end);
         let width_in_lpxs = self.current_point_in_lpxs.x;
 
-        let glyphs = mem::take(&mut self.glyphs);
+        let mut glyphs = mem::take(&mut self.glyphs);
+        let width_in_lpxs = self.cut_row(&mut glyphs, width_in_lpxs);
         let mut row = LaidoutRow {
             origin_in_lpxs: Point::ZERO,
             text,
@@ -327,6 +332,56 @@ impl LayoutContext {
             self.current_row_end += 1;
         }
         self.rows.push(row);
+    }
+
+    /// Arco Mobile: cuts a row that is not allowed to wrap where its room ends, and ends it in an
+    /// ellipsis. Returns the width of what is left. The row keeps its whole text.
+    fn cut_row(&self, glyphs: &mut Vec<LaidoutGlyph>, width_in_lpxs: f32) -> f32 {
+        let Some(room) = self.options.max_width_in_lpxs else {
+            return width_in_lpxs;
+        };
+        // Half a unit is within the rounding of a layout that fits exactly.
+        if !self.options.ellipsis || self.options.wrap || width_in_lpxs <= room + 0.5 {
+            return width_in_lpxs;
+        }
+        let ellipsis = self.font_family.get_or_shape(ELLIPSIS.into());
+        let font_size_in_lpxs = self.style.font_size_in_lpxs();
+        let ellipsis_in_lpxs: f32 = ellipsis
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.advance_in_ems * font_size_in_lpxs)
+            .sum();
+        while let Some(last) = glyphs.last() {
+            // Glyphs of one cluster draw one character, such as an accent on its letter.
+            let cluster = last.cluster;
+            let end = last.origin_in_lpxs.x + last.advance_in_lpxs();
+            let blank = self.text[self.current_row_start + cluster..]
+                .starts_with(char::is_whitespace);
+            if end + ellipsis_in_lpxs <= room && !blank {
+                break;
+            }
+            while glyphs.last().is_some_and(|glyph| glyph.cluster == cluster) {
+                glyphs.pop();
+            }
+        }
+        let mut x = glyphs
+            .last()
+            .map_or(0.0, |last| last.origin_in_lpxs.x + last.advance_in_lpxs());
+        for glyph in &ellipsis.glyphs {
+            let glyph = LaidoutGlyph {
+                origin_in_lpxs: Point::new(x, 0.0),
+                font: glyph.font.clone(),
+                font_size_in_lpxs,
+                color: self.style.color,
+                id: glyph.id,
+                cluster: self.current_row_len(),
+                advance_in_ems: glyph.advance_in_ems,
+                offset_in_ems: glyph.offset_in_ems,
+            };
+            x += glyph.advance_in_lpxs();
+            glyphs.push(glyph);
+        }
+        x
     }
 
     fn finish(self) -> LaidoutText {
@@ -711,6 +766,8 @@ pub struct LayoutOptions {
     pub first_row_min_line_spacing_below_in_lpxs: f32,
     pub max_width_in_lpxs: Option<f32>,
     pub wrap: bool,
+    /// Arco Mobile: a row that does not wrap ends in an ellipsis where its room ends.
+    pub ellipsis: bool,
     pub align: f32,
     pub line_spacing_scale: f32,
 }
@@ -722,6 +779,7 @@ impl Default for LayoutOptions {
             first_row_min_line_spacing_below_in_lpxs: 0.0,
             max_width_in_lpxs: None,
             wrap: false,
+            ellipsis: false,
             align: 0.0,
             line_spacing_scale: 1.0,
         }
@@ -740,6 +798,8 @@ impl Hash for LayoutOptions {
             .to_bits()
             .hash(hasher);
         self.max_width_in_lpxs.map(f32::to_bits).hash(hasher);
+        self.wrap.hash(hasher);
+        self.ellipsis.hash(hasher);
         self.align.to_bits().hash(hasher);
         self.line_spacing_scale.to_bits().hash(hasher);
     }
@@ -756,6 +816,9 @@ impl PartialEq for LayoutOptions {
             return false;
         }
         if self.max_width_in_lpxs.map(f32::to_bits) != other.max_width_in_lpxs.map(f32::to_bits) {
+            return false;
+        }
+        if self.wrap != other.wrap || self.ellipsis != other.ellipsis {
             return false;
         }
         if self.align != other.align {

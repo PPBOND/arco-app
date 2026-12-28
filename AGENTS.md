@@ -13,6 +13,7 @@ from it at the revision in [`Cargo.toml`](Cargo.toml).
 | Pairing, relay, transport | `core/src/relay.rs`, `pairing.rs`, `net.rs` | Arco's relay design (`docs/design/relay`) and `SECURITY.md` |
 | Conversation state | `core/src/session.rs`, `timeline.rs`, `drafts.rs` | `core/src/session_tests.rs`, `core/tests/real_core.rs` |
 | Screens and style | `app/src/screens`, `app/src/kit`, `app/src/style.rs` | Both languages (`core/src/i18n.rs`), narrow screens, long labels |
+| Android text input and activity | `android/java/`, `android/makepad.patch` | `android/keyboard-test/check.sh` on an emulator; simulations are not enough |
 | Android | `android/`, `mod android` in `app/src/platform.rs` and `app/src/secrets.rs` | [Android guide](android/README.md) |
 | iOS | `ios/`, `mod ios` in `app/src/platform.rs`, `mod apple` in `app/src/secrets.rs` | [iOS guide](ios/README.md) |
 

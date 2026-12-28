@@ -2,55 +2,66 @@
 
 Arco Mobile uses the shared Rust app and the Makepad activity. The package is `dev.arco.mobile`,
 the minimum Android version is 11 (API 30) and the target is API 33. The pinned Makepad activity
-uses API 30 window insets for the keyboard. The manifest asks for Internet access and for the
-camera, which only scans the relay invitation or pairing QR code and is optional hardware, disables debugging and
-backups and uses Arco's launcher icons. The camera permission is requested when the scan screen
-opens. Arco's Rust transport separately checks and confirms private LAN HTTP connections.
+uses API 30 window insets for the keyboard. The manifest asks for Internet access, for the
+camera, which only scans the relay invitation or pairing QR code and is optional hardware, for
+notifications and the foreground service behind them, and for biometrics behind the app lock. It
+disables debugging and backups and uses Arco's launcher icons. Other apps can share text and
+pictures with Arco, and read the files the user shares from it. The camera and notification
+permissions are requested when the scan screen opens and when notifications are turned on. Arco's
+Rust transport separately checks and confirms private LAN HTTP connections.
 
 The APK carries `arm64-v8a` only, like Moly's. The pinned Makepad does not compile for
 `x86_64-linux-android`: `platform/src/os/linux/openxr_sys.rs` assumes `c_char` is `u8`.
 
-## Android input and font patches
+## What is changed in Makepad
 
-Apply `android/ime.patch` after `android/cargo-makepad.patch` in the isolated Makepad
-checkout with LF line endings. It changes the activity, InputConnection, JNI bridge and
-TextInput together. Build the packager from this checkout. Vendor the patched platform
-and widgets crates into the app build **before** producing their Cargo checksums.
-The APK must contain matching Java and native input signatures. A packager alone
-cannot update the Rust crates resolved by the app.
+`android/prepare.py` turns a checkout of the pinned revision into the one the package is built from,
+and updates the vendored crates the app compiles. The Java and the Rust half only fit together, so
+always build both from the same run.
 
-An editor epoch changes on focus or explicit replacement of focused text. An edit
-revision orders Android snapshots within that epoch. A delayed selection or text
-echo may only apply to the same revision and outside an active batch. Android
-selection offsets use UTF-16. A locked draft releases its editor. Reopening
-creates a separate buffer before the IME can publish new edits.
+| Source | Purpose |
+| --- | --- |
+| `cargo-makepad.patch` | The packager's settings, listed below, and the activity's image picker, bars and refresh rate |
+| `makepad.patch` | The platform and widget crates: surface, activity, shaders, glyph uploads and `TextInput`, and the activity's calls into them |
+| `java/…/ImeEditor.java` | The text field the keyboard edits |
+| `java/…/KeyboardInsets.java` | How much of the surface the keyboard covers, on every frame |
+| `java/…/ExitReport.java` | Why the app last ended by itself |
+| `java/…/PhoneServices.java` | Haptics, the screen lock and notifications, for Rust, and the splash until the first frame |
+| `java/…/TextPage.java` | A page with one text, to choose a part of it with Android's handles |
+| `java/…/LimitsWidget.java` | The plan limits on the home screen, as the app read them last |
+| `java/…/WatchService.java` | Keeps the process and its connection while something goes on in the background |
+| `java/…/EntryActivity.java` | Passes shares of other apps and launcher shortcuts on to the running activity |
+| `java/…/Exchange.java` | Takes shared text and pictures, shares and saves files |
+| `java/…/ExchangeFiles.java` | The files other apps may read once the user shared them |
 
-Run the callback-order regression checks with Python 3 and JDK 17 after applying
-both patches. These checks use the patched Java methods with in-memory stand-ins
-for the Android services and JNI, so device checks are still necessary.
+### Text input
 
-```sh
-python3 android/test_ime.py "$WORK/makepad"
-```
+While a field is open, `ImeEditor` holds its text, and nothing else does. Keyboards and key events
+change it there, in order, and each finished edit reaches Rust as one snapshot. Rust has two calls:
+`openEditor` starts a session with a text, `selectInEditor` moves the caret. A session number keeps
+edits of an earlier field out, an edit number drops a caret move the user has already typed past.
+Offsets between the two count UTF-16 units. A few things only a real Android shows:
 
-For device verification, switch between chat, search and a new conversation. Compose
-Chinese with suggestions while replies stream, select and replace an emoji, insert
-a multiline paste, hide the keyboard with Back and tap again. Confirm that text,
-caret and selection survive scrolling and that a new draft never inherits the old
-field's composition. Switch directly from Find to the composer and check that
-one tap opens it. After Back, cancel a press on Stop and verify the keyboard
-stays hidden. Delay a send reply and test both acceptance and refusal. While
-the receipt is unresolved, the editor must be inactive. Once it unlocks,
-typing must start from exactly the visible text. Use synthetic samples and never log the editable buffer.
+- Android may ask for another `InputConnection` and drop it, when it binds a keyboard. The connection
+  the keyboard uses is then not the newest one. Every connection of a session stays valid until
+  Android closes it.
+- Chinese keyboards send digits as key events. These have to change the same text as commits do;
+  handled in Rust they overtake each other, and characters are lost or doubled.
+- One request shows the keyboard. A second one while it slides in makes some keyboards flicker.
 
-### Font atlas uploads
+The manifest sets `adjustNothing`. The page makes room for the keyboard itself (`KeyboardSpace` in
+`app/src/kit`), because resizing the surface would rebuild it on every tap into a field.
 
-For Android builds, apply `android/atlas-upload.patch` inside the isolated
-`makepad-platform` source at the pinned Makepad revision, with LF line endings,
-before generating the Cargo vendor manifest. Verify that Cargo resolves this
-source for the APK build. The 4096 × 4096 R8 atlas uses a full initial upload
-and contiguous scanline updates thereafter. Other textures and platforms keep
-the upstream upload path. The distribution includes Makepad's licenses.
+### Surface, activity and shaders
+
+- The app outlives its activity. The manifest lists every configuration change, but Android still
+  recreates the activity for some, such as the colors of a new wallpaper. The render thread then keeps
+  running and gets the next activity and its surface.
+- `surfaceDestroyed` waits until the render thread let go of the surface. Without one nothing is drawn.
+- A driver may refuse a cached shader program, without giving a reason. It is compiled again. Release
+  builds abort on a panic, so nothing on these paths may unwrap what a driver or Java returns.
+- Makepad prepares every shader for a headset too. On a phone that took 540 MB, see `opengl.rs`.
+- The 4096 × 4096 glyph atlas uploads only the rows that changed.
 
 ## Build
 
@@ -64,11 +75,10 @@ checkout and the SDK. Cargo's download cache may be shared.
 export RUSTUP_HOME="$WORK/rustup"
 rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android
 
-# 2. cargo-makepad from the pinned Makepad revision with Arco's patch
+# 2. The pinned Makepad revision with Arco's changes, and cargo-makepad from it
 git clone --no-checkout https://github.com/wyeworks/makepad "$WORK/makepad"
 git -C "$WORK/makepad" checkout --detach 1aa19396cc42763865deecbe8b5de2b5ddabc67a
-git -C "$WORK/makepad" apply --unidiff-zero "$PWD/android/cargo-makepad.patch"
-git -C "$WORK/makepad" apply "$PWD/android/ime.patch"
+python3 android/prepare.py "$WORK/makepad" "$WORK/vendor"   # the vendor directory of `cargo vendor`
 cargo +1.100.1 build --release --manifest-path "$WORK/makepad/tools/cargo_makepad/Cargo.toml" \
   --target-dir "$WORK/packager"
 PACKAGER="$WORK/packager/release/cargo-makepad"
@@ -89,6 +99,14 @@ export CARGO_BUILD_BUILD_DIR="$PWD/target"
   --app-label=arco_mobile --abi=aarch64 build -p arco-mobile --release --locked
 ```
 
+The app has to resolve `makepad-platform` and `makepad-widgets` from that vendor directory (a
+`[source]` replacement in `.cargo/config.toml`). Cargo takes vendored crates for immutable: remove
+their build output after `prepare.py` changed them, or the package keeps the old ones.
+
+To read crash reports later, build with `CARGO_PROFILE_RELEASE_STRIP=none` and
+`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`, keep that `libmakepad.so` and package a copy that
+`llvm-strip --strip-all` made. `llvm-symbolizer` turns the addresses of a report into source lines.
+
 On Windows the host toolchain is `1.100.1-x86_64-pc-windows-gnu` with LLVM-MinGW on `PATH`, and
 `MAKEPAD_ANDROID_RUST_TOOLCHAIN` names it in full. Put `System32` first on `PATH` there, so
 cargo-makepad's `tar` is the Windows one that reads zip files.
@@ -100,7 +118,7 @@ Why each setting matters:
 | `MAKEPAD=stable` | cargo-makepad otherwise sets `MAKEPAD=lines`, which needs nightly Rust for `proc_macro_span`. The token only adds line information for live design. |
 | `CARGO_BUILD_BUILD_DIR` | cargo-makepad finds Makepad's fonts and icons through `<crate>.path` files that build scripts write next to `OUT_DIR`. A Cargo configuration with a separate `build.build-dir` moves them, and the APK then ships without fonts. |
 | `MAKEPAD_ANDROID_UNSIGNED_MANIFEST` | Uses this manifest and leaves the APK unsigned. |
-| `MAKEPAD_ANDROID_RES` | Overlays Arco's launcher icons on Makepad's resources. |
+| `MAKEPAD_ANDROID_RES` | Overlays Arco's launcher icons and shortcuts, start theme, notification icon and widget on Makepad's resources. |
 
 `cargo-makepad.patch` changes the pinned tool as follows. It applies the settings above, compiles
 the activity as Java 8 bytecode for the SDK 33 D8, converts every class javac writes for the
@@ -110,8 +128,8 @@ before the app sees the key. Back closes a sheet or goes back a screen; with not
 moves its task to the back through the activity, like Android does for launcher activities. The
 activity gains `arcoPickImage`: the system picker (`ACTION_GET_CONTENT`, no storage permission)
 returns one image, which is decoded at most 1568 px long, turned upright by its EXIF orientation
-and handed to Rust as JPEG through `MakepadNative.arcoImagePicked`. The manifest uses a light
-theme that keeps the status bar, and the activity paints the status and navigation bars in the
+and handed to Rust as JPEG through `MakepadNative.arcoImagePicked`. The manifest's theme shows
+the night sky until the first frame, and the activity paints the status and navigation bars in the
 active page color with matching icon contrast. Changes to Android night mode reach Rust through
 `arcoThemeChanged` without restarting the activity. The drawing surface asks
 for the fastest refresh rate the display offers at its resolution (`Surface.setFrameRate`), as
@@ -151,8 +169,8 @@ font states. Then check:
   weight and Noto Color Emoji under 1 MB.
 - `aapt dump badging test.apk`: `dev.arco.mobile`, version `0.1.1`, `sdkVersion:'30'`,
   `targetSdkVersion:'33'`, `native-code: 'arm64-v8a'`, the launcher icon,
-  `android.permission.INTERNET` and `android.permission.CAMERA` as the only permissions, and the
-  camera as an optional feature.
+  `INTERNET`, `CAMERA`, `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE` and `USE_BIOMETRIC` as the only
+  permissions, and the camera as an optional feature.
 - `aapt dump xmltree test.apk AndroidManifest.xml`: `allowBackup` and `debuggable` are false.
 - The minimum API: every strong import of `libmakepad.so` must exist in the NDK stubs under
   `sysroot/usr/lib/aarch64-linux-android/30/` for its needed libraries (`llvm-readelf
@@ -164,6 +182,12 @@ Installing is a separate, authorized step. Use an isolated arm64 emulator image 
 x86_64 images with ARM translation also run it) or a test device. Specify its serial in each
 `adb -s <serial>` command. Install the test APK, launch `dev.arco.mobile/.MakepadApp`, check that
 the launcher stays open and review the log for Java exceptions and native crashes.
+
+`android/keyboard-test/check.sh` checks text input and the activity's life there: random typing next
+to a plain Android editor, keyboards that are switched or killed, configuration changes, a recreated
+activity and pasted emoji. It uses a scriptable keyboard that makes the calls real ones make. Run it
+on the oldest and the newest Android the app supports after every change to `makepad.patch` or
+`java/`: simulated services have passed where phones failed.
 
 Pair through a test relay by scanning the computer's `ARCO1.` invitation, compare the code
 groups on both screens, deny once and allow once, then reconnect after killing the app. Pair with

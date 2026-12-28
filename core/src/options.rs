@@ -48,7 +48,76 @@ pub fn chosen(option: &ConfigOption) -> Option<&ConfigChoice> {
 
 /// The name of the current value, or the raw value when the agent lists no such choice.
 pub fn current_name(option: &ConfigOption) -> &str {
-    chosen(option).map_or(option.current_value.as_str(), |choice| choice.name.as_str())
+    value_name(option, &option.current_value)
+}
+
+/// The name of one value, or the raw value when the agent lists no such choice.
+pub fn value_name<'a>(option: &'a ConfigOption, value: &'a str) -> &'a str {
+    option
+        .choices
+        .iter()
+        .find(|choice| choice.value == value)
+        .map_or(value, |choice| choice.name.as_str())
+}
+
+
+/// The user can choose between models.
+pub fn has_models(options: &[ConfigOption]) -> bool {
+    options
+        .iter()
+        .any(|option| option.category == ConfigCategory::Model && !option.choices.is_empty())
+}
+
+/// The choice that stands for the model of a conversation. Pi's history names a model without its
+/// provider, which its options put in front: "claude/opus" is "magpie/claude/opus". When two
+/// providers have that model, either can be meant.
+fn choice_of_model<'a>(option: &'a ConfigOption, model: &str) -> Option<&'a str> {
+    let values = || option.choices.iter().map(|choice| choice.value.as_str());
+    let behind_provider = |value: &&str| {
+        value
+            .strip_suffix(model)
+            .is_some_and(|provider| provider.ends_with('/'))
+    };
+    values().find(|value| *value == model).or_else(|| {
+        let mut found = values().filter(behind_provider);
+        found.next().filter(|_| found.next().is_none())
+    })
+}
+
+/// What an agent offers to a conversation that does not run, next to the options `own` that are
+/// known of it. `answer` has the values of a new conversation. None of them counts as set here:
+/// only `model`, which the conversation last used, is shown as chosen.
+pub fn offered(
+    own: Vec<ConfigOption>,
+    answer: Vec<ConfigOption>,
+    model: Option<&str>,
+) -> Vec<ConfigOption> {
+    let used = answer
+        .iter()
+        .find(|option| option.category == ConfigCategory::Model)
+        .and_then(|option| Some((option, choice_of_model(option, model?)?)));
+    let same_model = used.is_some_and(|(option, value)| option.current_value == value);
+    let model = used.map(|(_, value)| value.to_owned()).or(model.map(str::to_owned));
+    let only_models = !own.is_empty();
+    let mut options = own;
+    options.retain(|option| option.category != ConfigCategory::Model);
+    for mut option in answer {
+        let fits = match option.category {
+            ConfigCategory::Model => true,
+            ConfigCategory::Mode => !only_models,
+            // Thinking levels and the like belong to the model they were reported for.
+            _ => !only_models && same_model,
+        };
+        if !fits || option.choices.is_empty() {
+            continue;
+        }
+        option.current_value = match option.category {
+            ConfigCategory::Model => model.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        options.push(option);
+    }
+    options
 }
 
 /// The current value relaxes the agent's safeguards.
@@ -185,6 +254,31 @@ mod tests {
             current_value: current.into(),
             choices: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_stored_model_is_found_behind_its_provider() {
+        let offer = |values: &[&str], current: &str| {
+            let mut model = option("model", "Model", ConfigCategory::Model, current);
+            model.choices = values.iter().map(|value| choice(value, value)).collect();
+            let mut level = option("level", "Level", ConfigCategory::ThoughtLevel, "high");
+            level.choices = vec![choice("low", "Low"), choice("high", "High")];
+            vec![model, level]
+        };
+        let shown = |answer: &Vec<ConfigOption>, model| -> Vec<String> {
+            let options = offered(Vec::new(), answer.clone(), model).into_iter();
+            options.map(|option| option.current_value).collect()
+        };
+        // Its thinking levels come along, with none of them marked. Those of another model do not.
+        let one = offer(&["m/claude/opus", "m/claude/sonnet"], "m/claude/opus");
+        assert_eq!(shown(&one, Some("claude/opus")), ["m/claude/opus", ""]);
+        assert_eq!(shown(&one, Some("claude/sonnet")), ["m/claude/sonnet"]);
+        assert_eq!(shown(&one, Some("pus")), ["pus"]);
+        assert_eq!(shown(&one, None), [""]);
+        // Two providers have it.
+        let two = offer(&["m/claude/opus", "n/claude/opus"], "m/claude/opus");
+        assert_eq!(shown(&two, Some("claude/opus")), ["claude/opus"]);
+        assert_eq!(shown(&two, Some("n/claude/opus")), ["n/claude/opus"]);
     }
 
     #[test]

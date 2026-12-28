@@ -7,6 +7,9 @@
 //! heartbeat took to be answered, and decodes replies with the [`ReplyKind`] the session
 //! registered. A [`Route`] reaches the host directly with a session from pairing, or
 //! through an Arco relay with this phone's key and binary RPC packets.
+//!
+//! Answers on one link arrive in the order the host sent them, so a picture holds up everything
+//! after it. Where the host offers it, such reads go over a second link, see [`content`].
 
 use std::{
     collections::HashMap,
@@ -21,7 +24,7 @@ use std::{
 
 use arco_proto::{
     PROTOCOL_VERSION, ThreadEvent,
-    rpc::{AppInfo, AuthSession, ErrorCode, HelloParams, ServerEvent},
+    rpc::{AppInfo, AuthSession, ErrorCode, HelloParams, ServerEvent, reads_content},
 };
 use arco_relay_client::{Target, Untrusted, packet};
 use futures_util::{SinkExt, StreamExt};
@@ -112,9 +115,24 @@ pub fn tls_with_roots(roots: RootCertStore) -> ClientConfig {
         .with_no_client_auth()
 }
 
-enum Stream {
+enum Link {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+}
+
+struct Stream {
+    link: Link,
+    /// When the host last sent anything, a part of a large frame included.
+    heard: Instant,
+}
+
+impl Stream {
+    fn new(link: Link) -> Self {
+        Self {
+            link,
+            heard: Instant::now(),
+        }
+    }
 }
 
 impl AsyncRead for Stream {
@@ -123,10 +141,16 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let read = match &mut this.link {
+            Link::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Link::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        };
+        if buf.filled().len() > before {
+            this.heard = Instant::now();
         }
+        read
     }
 }
 
@@ -136,23 +160,23 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        match &mut self.get_mut().link {
+            Link::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Link::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        match &mut self.get_mut().link {
+            Link::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Link::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        match &mut self.get_mut().link {
+            Link::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Link::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -168,7 +192,7 @@ async fn open(endpoint: &Endpoint) -> io::Result<Stream> {
         };
         tcp.set_nodelay(true)?;
         if !endpoint.origin.is_secure() {
-            return Ok(Stream::Plain(tcp));
+            return Ok(Stream::new(Link::Plain(tcp)));
         }
         let host = endpoint.origin.host().trim_matches(['[', ']']).to_owned();
         let name = ServerName::try_from(host)
@@ -176,7 +200,7 @@ async fn open(endpoint: &Endpoint) -> io::Result<Stream> {
         let tls = TlsConnector::from(endpoint.tls.clone())
             .connect(name, tcp)
             .await?;
-        Ok(Stream::Tls(Box::new(tls)))
+        Ok(Stream::new(Link::Tls(Box::new(tls))))
     };
     timeout(CONNECT_TIMEOUT, connect)
         .await
@@ -657,6 +681,9 @@ fn client_hello(
             .filter(|model| matches!(platform, "android" | "ios") && !model.trim().is_empty()),
         protocol_version: PROTOCOL_VERSION,
         session,
+        // Text takes a fraction of its size through a relay.
+        deflate: Some(true),
+        content_only: None,
     }
 }
 
@@ -803,6 +830,14 @@ impl Wire {
         }
     }
 
+    /// When the host last sent anything, a part of a large answer included.
+    fn heard_at(&self) -> Instant {
+        match self {
+            Self::Direct(socket) => socket.get_ref().heard,
+            Self::Relay(connection) => connection.heard_at(),
+        }
+    }
+
     /// Closes politely where the link supports it. A relay link just drops.
     async fn close(&mut self, frame: Option<CloseFrame>) {
         if let Self::Direct(socket) = self {
@@ -823,13 +858,14 @@ async fn serve(
 ) -> Outcome {
     let handshake = handshake(route, hello);
     tokio::pin!(handshake);
-    let wire = loop {
+    let (wire, offers_content) = loop {
         tokio::select! {
             result = &mut handshake => match result {
                 Ok((wire, info, device_id, round_trip)) => {
+                    let offers_content = info.content_connections;
                     sink.send(NetEvent::Ready { info, device_id }).await;
                     sink.send(NetEvent::Latency { round_trip }).await;
-                    break wire;
+                    break (wire, offers_content);
                 }
                 Err(HandshakeError::Rejected) => {
                     let Route::Direct { endpoint, session } = route else {
@@ -854,11 +890,34 @@ async fn serve(
             },
         }
     };
-    pump(wire, commands, sink).await
+    let content = offers_content.then(content::Reads::new);
+    let open = async || content::open(route, hello).await;
+    exchange(wire, content, open, commands, sink).await
 }
 
-async fn fail_requests(pending: &mut HashMap<u64, ReplyKind>, sink: &impl EventSink) {
-    let mut ids: Vec<u64> = pending.drain().map(|(id, _)| id).collect();
+/// Runs an open link until it closes or the app stops it, with a second one for `content` that
+/// `open` opens. Then every request without an answer fails.
+async fn exchange(
+    wire: Wire,
+    content: Option<(content::Link, content::Reads)>,
+    open: impl AsyncFn() -> Result<Wire, HandshakeError>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    sink: &impl EventSink,
+) -> Outcome {
+    let mut pending = HashMap::new();
+    let outcome = match content {
+        None => pump(wire, commands, &mut pending, None, sink).await,
+        Some((mut link, mut reads)) => {
+            let outcome = tokio::select! {
+                outcome = pump(wire, commands, &mut pending, Some(&mut link), sink) => outcome,
+                never = reads.serve(open, sink) => match never {},
+            };
+            pending.extend(link.unserved());
+            pending.extend(reads.unanswered());
+            outcome
+        }
+    };
+    let mut ids: Vec<u64> = pending.into_keys().collect();
     ids.sort_unstable();
     for id in ids {
         sink.send(NetEvent::Reply {
@@ -867,15 +926,17 @@ async fn fail_requests(pending: &mut HashMap<u64, ReplyKind>, sink: &impl EventS
         })
         .await;
     }
+    outcome
 }
 
-/// Forwards requests and frames on an open link until it closes or the app stops it.
+/// Forwards requests and frames on an open link. Requests without an answer stay in `pending`.
 async fn pump(
     mut wire: Wire,
     commands: &mut mpsc::UnboundedReceiver<Command>,
+    pending: &mut HashMap<u64, ReplyKind>,
+    mut content: Option<&mut content::Link>,
     sink: &impl EventSink,
 ) -> Outcome {
-    let mut pending: HashMap<u64, ReplyKind> = HashMap::new();
     let mut next_internal = INTERNAL_ID_BASE + 1;
     let mut ping: Option<u64> = None;
     let mut ping_sent = Instant::now();
@@ -885,14 +946,18 @@ async fn pump(
             command = commands.recv() => match command {
                 None | Some(Command::Shutdown) => {
                     wire.close(None).await;
-                    fail_requests(&mut pending, sink).await;
                     return Outcome::Shutdown;
                 }
-                Some(Command::Request(Outgoing { id, kind, method,params })) => {
-                    pending.insert(id, kind);
-                    if let Err(error) = wire.send(id,&method,&params).await {
-                        fail_requests(&mut pending, sink).await;
-                        return lost(&error, true);
+                Some(Command::Request(request)) => {
+                    let request = match &content {
+                        Some(content) if reads_content(&request.method) => content.take(request),
+                        _ => Some(request),
+                    };
+                    if let Some(Outgoing { id, kind, method, params }) = request {
+                        pending.insert(id, kind);
+                        if let Err(error) = wire.send(id, &method, &params).await {
+                            return lost(&error, true);
+                        }
                     }
                 }
                 Some(Command::Reconnect) => {
@@ -901,6 +966,13 @@ async fn pump(
                     }
                 }
             },
+            // The second link could not serve this read, so it goes over this one after all.
+            Some(Outgoing { id, kind, method, params }) = content::returned(&mut content) => {
+                pending.insert(id, kind);
+                if let Err(error) = wire.send(id, &method, &params).await {
+                    return lost(&error, true);
+                }
+            }
             message = wire.recv() => match message {
                 Ok((frame,bytes)) => {
                     let event = match frame {
@@ -935,19 +1007,23 @@ async fn pump(
                         }
                     }
                 }
-                Err(reason) => {
-                    fail_requests(&mut pending, sink).await;
-                    return lost(&reason, true);
-                }
+                Err(reason) => return lost(&reason, true),
             },
             _ = sleep_until(deadline) => {
+                // The answer to a ping waits behind a large one that is still arriving. Only a
+                // silent link is lost.
+                if ping.is_some() && wire.heard_at() > ping_sent {
+                    deadline = wire.heard_at() + HEARTBEAT_TIMEOUT;
+                    if deadline > Instant::now() {
+                        continue;
+                    }
+                }
                 if ping.is_some() {
                     wire.close(Some(CloseFrame {
                         code: CloseCode::from(HEARTBEAT_TIMEOUT_CLOSE_CODE),
                         reason: "heartbeat timed out".into(),
                     }))
                     .await;
-                    fail_requests(&mut pending, sink).await;
                     return lost(tr!("主机没有响应。", "The host stopped answering."), true);
                 }
                 let id = next_internal;
@@ -956,13 +1032,15 @@ async fn pump(
                 ping_sent = Instant::now();
                 deadline = ping_sent + HEARTBEAT_TIMEOUT;
                 if let Err(error) = wire.send(id,"app.ping",&serde_json::json!({})).await {
-                    fail_requests(&mut pending, sink).await;
                     return lost(&error, true);
                 }
             }
         }
     }
 }
+
+#[path = "net/content.rs"]
+mod content;
 
 fn forbidden() -> &'static str {
     tr!(
@@ -1338,7 +1416,7 @@ mod tests {
 
     /// Both ends of an encrypted relay circuit, as the relay would bridge them: the phone's end
     /// as a [`Wire`] and the host's end to answer on. No TLS bypass and no network.
-    async fn relay_circuit() -> (Wire, arco_relay_client::Connection) {
+    pub(super) async fn relay_circuit() -> (Wire, arco_relay_client::Connection) {
         let (host_key, public) = generate_keypair().unwrap();
         let target = Target {
             origin: "https://relay.example.org".into(),
@@ -1370,7 +1448,16 @@ mod tests {
         )
     }
 
-    async fn next_request(host: &mut arco_relay_client::Connection) -> Value {
+    /// Runs a link whose host offers no second one.
+    async fn alone(
+        wire: Wire,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+        sink: &impl EventSink,
+    ) -> Outcome {
+        exchange(wire, None, async || unreachable!(), commands, sink).await
+    }
+
+    pub(super) async fn next_request(host: &mut arco_relay_client::Connection) -> Value {
         let bytes = timeout(Duration::from_secs(5), host.recv_bytes())
             .await
             .unwrap()
@@ -1378,7 +1465,7 @@ mod tests {
         serde_json::to_value(packet::parse_request(&bytes).unwrap()).unwrap()
     }
 
-    async fn answer(host: &mut arco_relay_client::Connection, id: u64, result: Value) {
+    pub(super) async fn answer(host: &mut arco_relay_client::Connection, id: u64, result: Value) {
         let mut data = Vec::new();
         packet::write(&mut data, &result).unwrap();
         packet::finish(&mut data, packet::Kind::Reply, id).unwrap();
@@ -1505,7 +1592,7 @@ mod tests {
             // The circuit drops before request 8 is answered.
             drop(host);
         };
-        let (outcome, ()) = tokio::join!(pump(wire, &mut receiver, &sink), host_side);
+        let (outcome, ()) = tokio::join!(alone(wire, &mut receiver, &sink), host_side);
         assert!(matches!(
             outcome,
             Outcome::Lost {
@@ -1548,7 +1635,7 @@ mod tests {
             answer(&mut host, ping["id"].as_u64().unwrap(), json!({})).await;
             drop(host);
         };
-        let (outcome, ()) = tokio::join!(pump(wire, &mut receiver, &sink), host_side);
+        let (outcome, ()) = tokio::join!(alone(wire, &mut receiver, &sink), host_side);
         assert!(matches!(
             outcome,
             Outcome::Lost {

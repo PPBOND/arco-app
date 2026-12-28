@@ -27,6 +27,7 @@ fn info() -> AppInfo {
         home_dir: "C:/Users/me".into(),
         data_dir: "C:/Users/me/.arco".into(),
         remote_client: true,
+        content_connections: false,
     }
 }
 
@@ -52,13 +53,15 @@ fn summary(id: &str, cwd: &str, status: ThreadStatus) -> ThreadSummary {
         pinned: false,
         internal: false,
         unseen_failure_id: None,
+        can_accept_direct_input: None,
     }
 }
 
-fn snapshot(id: &str, items: Vec<Item>, seq: u64, has_more: bool) -> ThreadOpenResult {
+pub(super) fn snapshot(id: &str, items: Vec<Item>, seq: u64, has_more: bool) -> ThreadOpenResult {
     ThreadOpenResult {
         thread: summary(id, "/work", ThreadStatus::Idle),
         items,
+        pending_requests: Vec::new(),
         has_more,
         seq,
         options: vec![model_option("native", false)],
@@ -95,6 +98,7 @@ fn agent(id: &str, auth: AuthState) -> AgentInfo {
         kind: AgentKind::Acp,
         installed: true,
         path: None,
+        folder: None,
         version: None,
         auth: AgentAuth {
             state: auth,
@@ -102,6 +106,9 @@ fn agent(id: &str, auth: AuthState) -> AgentInfo {
             account: None,
             provider: None,
             endpoint: None,
+            can_sign_out: false,
+            email: None,
+            services: Vec::new(),
         },
         capabilities: AgentCapabilities::default(),
         error: None,
@@ -143,7 +150,7 @@ fn permission(id: &str, ordinal: u64) -> Item {
 }
 
 /// Parsed requests: (id, method, params).
-fn sent(session: &mut Session) -> Vec<(u64, String, Value)> {
+pub(super) fn sent(session: &mut Session) -> Vec<(u64, String, Value)> {
     session
         .take_outbox()
         .into_iter()
@@ -151,7 +158,7 @@ fn sent(session: &mut Session) -> Vec<(u64, String, Value)> {
         .collect()
 }
 
-fn find(requests: &[(u64, String, Value)], method: &str) -> (u64, Value) {
+pub(super) fn find(requests: &[(u64, String, Value)], method: &str) -> (u64, Value) {
     let (id, _, params) = requests
         .iter()
         .find(|(_, name, _)| name == method)
@@ -159,18 +166,18 @@ fn find(requests: &[(u64, String, Value)], method: &str) -> (u64, Value) {
     (*id, params.clone())
 }
 
-fn reply(session: &mut Session, id: u64, result: Result<Reply, Failure>) {
+pub(super) fn reply(session: &mut Session, id: u64, result: Result<Reply, Failure>) {
     session.on_net(NetEvent::Reply { id, result });
 }
 
-fn rpc_error(code: ErrorCode) -> Failure {
+pub(super) fn rpc_error(code: ErrorCode) -> Failure {
     Failure::Rpc {
         code,
         message: format!("{code:?}"),
     }
 }
 
-fn event(session: &mut Session, thread_id: &str, seq: u64, event: ThreadEvent) {
+pub(super) fn event(session: &mut Session, thread_id: &str, seq: u64, event: ThreadEvent) {
     session.on_net(NetEvent::Event(Box::new(ServerEvent::Thread {
         thread_id: thread_id.into(),
         seq,
@@ -178,7 +185,7 @@ fn event(session: &mut Session, thread_id: &str, seq: u64, event: ThreadEvent) {
     })));
 }
 
-fn ready() -> Session {
+pub(super) fn ready() -> Session {
     let mut session = Session::new("device-1");
     session.on_net(NetEvent::Ready {
         info: info(),
@@ -188,7 +195,7 @@ fn ready() -> Session {
 }
 
 /// A connected session showing `thread_id` with `items` at `seq`.
-fn viewing(thread_id: &str, items: Vec<Item>, seq: u64) -> Session {
+pub(super) fn viewing(thread_id: &str, items: Vec<Item>, seq: u64) -> Session {
     let mut session = ready();
     sent(&mut session);
     session.open_thread(thread_id);
@@ -240,49 +247,6 @@ fn ready_reports_presence_and_loads_lists() {
     session.more_threads();
     let (_, params) = find(&sent(&mut session), "threads.list");
     assert_eq!(params["cursor"], "next");
-}
-
-#[test]
-fn chat_pictures_are_bounded_and_do_not_replace_a_file_preview() {
-    let mut session = viewing("fake:a", Vec::new(), 1);
-    let paths = vec![
-        "build/share/chart.webp".into(),
-        "b.jpg".into(),
-        "c.png".into(),
-    ];
-    session.load_chat_pictures("fake:a", "/wrong", &paths);
-    session.load_chat_pictures("fake:a", "/work", &["../outside.png".into()]);
-    assert!(sent(&mut session).is_empty());
-    session.load_chat_pictures("fake:a", "/work", &paths);
-    let requests = sent(&mut session);
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].1, "workspace.readFile");
-    assert_eq!(requests[0].2["path"], paths[0]);
-    assert!(!session.wants_chat_pictures(&paths));
-    let file = WorkspaceFileResult {
-        path: paths[0].clone(),
-        resolved_path: paths[0].clone(),
-        size_bytes: 3,
-        review: None,
-        content: arco_proto::rpc::FilePreviewContent::Image {
-            mime_type: "image/webp".into(),
-            base64: "AAAA".into(),
-        },
-    };
-    reply(
-        &mut session,
-        requests[0].0,
-        Ok(Reply::File(Box::new(file.clone()))),
-    );
-    assert!(
-        matches!(session.thread.as_ref().unwrap().picture(&paths[0]), Some(ChatPicture::Ready { data, .. }) if &**data == "AAAA")
-    );
-    assert!(session.files.preview.is_none());
-    session.load_chat_pictures("fake:a", "/work", &paths);
-    assert_eq!(sent(&mut session).len(), 1);
-    session.open_thread("fake:b");
-    reply(&mut session, requests[1].0, Ok(Reply::File(Box::new(file))));
-    assert!(session.thread.as_ref().unwrap().pictures.is_empty());
 }
 
 #[test]
@@ -578,6 +542,7 @@ fn approvals_only_answer_pending_requests_with_their_own_options() {
 #[test]
 fn questions_need_every_answer_from_the_offered_choices() {
     let question = |id: &str, multi: bool, free: bool| Question {
+        optional: id == "note",
         id: id.into(),
         header: None,
         text: "Pick".into(),
@@ -608,6 +573,7 @@ fn questions_need_every_answer_from_the_offered_choices() {
                 questions: vec![
                     question("single", false, false),
                     question("multi", true, true),
+                    question("note", false, true),
                 ],
             },
             resolution: None,
@@ -663,9 +629,41 @@ fn questions_need_every_answer_from_the_offered_choices() {
     let (_, params) = find(&sent(&mut session), "threads.respond");
     assert_eq!(params["resolution"]["type"], "answered");
     assert_eq!(
-        params["resolution"]["answers"]["multi"],
-        serde_json::json!(["Red", "Blue", "teal"])
+        params["resolution"]["answers"],
+        serde_json::json!({"single": ["Blue"], "multi": ["Red", "Blue", "teal"]})
     );
+}
+
+#[test]
+fn a_request_behind_the_first_page_is_loaded_with_its_page() {
+    let mut session = ready();
+    sent(&mut session);
+    session.open_thread("fake:a");
+    let (id, _) = find(&sent(&mut session), "threads.open");
+    let mut opened = snapshot("fake:a", vec![message("m90", 90, "new")], 7, true);
+    opened.pending_requests = vec![permission("req", 20)];
+    reply(&mut session, id, Ok(Reply::ThreadOpen(Box::new(opened))));
+    // It has no card until its page is here, and the pages follow the items alone.
+    let shown = |session: &Session| {
+        let timeline = session.thread.as_ref().unwrap().timeline.as_ref().unwrap();
+        timeline.pending_request("req").is_some()
+    };
+    assert!(!shown(&session));
+    let (id, params) = find(&sent(&mut session), "threads.items");
+    assert_eq!(params["before"], 90);
+    let page = |items, has_more| {
+        Ok(Reply::ThreadItems(arco_proto::rpc::ThreadItemsResult {
+            items,
+            has_more,
+        }))
+    };
+    reply(&mut session, id, page(vec![message("m50", 50, "older")], true));
+    let (id, params) = find(&sent(&mut session), "threads.items");
+    assert_eq!(params["before"], 50);
+    let older = vec![message("m10", 10, "oldest"), permission("req", 20)];
+    reply(&mut session, id, page(older, true));
+    assert!(shown(&session));
+    assert!(sent(&mut session).is_empty());
 }
 
 #[test]
@@ -725,6 +723,7 @@ fn a_new_conversation_starts_once_and_opens() {
                 agent("signed-out", AuthState::Required),
                 agent("fake", AuthState::Ok),
             ],
+            sign_ins: Vec::new(),
         })),
     );
     session.begin_new_thread("/work");
@@ -942,7 +941,7 @@ fn workspace_previews_ignore_answers_for_an_earlier_project() {
     session.browse("/work", "");
     let requests = sent(&mut session);
     let (first_list, params) = find(&requests, "workspace.listFiles");
-    assert_eq!(params, serde_json::json!({"cwd": "/work", "path": ""}));
+    assert_eq!(params, serde_json::json!({"cwd": "/work", "path": "", "edge": null}));
     find(&requests, "workspace.gitStatus");
     session.preview_diff("src/main.rs");
     let (diff, params) = find(&sent(&mut session), "workspace.gitDiff");
@@ -1043,6 +1042,7 @@ fn form_ready(cwd: &str) -> Session {
         agents,
         Ok(Reply::Agents(AgentsResult {
             agents: vec![agent("fake", AuthState::Ok)],
+            sign_ins: Vec::new(),
         })),
     );
     session.begin_new_thread(cwd);
@@ -2338,6 +2338,308 @@ fn model_selection_revalidates_dependent_settings() {
     assert_eq!(params["options"], serde_json::json!({"model":"chosen"}));
 }
 
+/// The answer of an agent that reports its options per session, for a model without one.
+fn needs_session() -> Reply {
+    Reply::AgentOptions(AgentOptionsResult {
+        options: Vec::new(),
+        commands: Vec::new(),
+        needs_session: true,
+    })
+}
+
+fn with_options(options: Vec<ConfigOption>) -> Reply {
+    Reply::AgentOptions(AgentOptionsResult {
+        options,
+        commands: Vec::new(),
+        needs_session: false,
+    })
+}
+
+/// An option of the new-conversation form with the values of [`model_option`].
+fn other_option(id: &str, category: ConfigCategory, current: &str) -> ConfigOption {
+    ConfigOption {
+        id: id.into(),
+        category,
+        ..model_option(current, false)
+    }
+}
+
+/// The form of an agent with a model, a thinking level and an access mode, all at "native".
+fn form_with_options() -> Session {
+    let mut session = form_ready("/work");
+    session.new_thread.options = Some(AgentOptionsResult {
+        options: vec![
+            model_option("native", false),
+            other_option("effort", ConfigCategory::ThoughtLevel, "native"),
+            other_option("mode", ConfigCategory::Mode, "native"),
+        ],
+        commands: Vec::new(),
+        needs_session: false,
+    });
+    session
+}
+
+fn form_value(session: &Session, id: &str) -> Option<String> {
+    let options = session.new_thread.options.as_ref()?;
+    let option = options.options.iter().find(|option| option.id == id)?;
+    Some(option.current_value.clone())
+}
+
+/// What the form's conversation starts with.
+fn start_options(session: &mut Session) -> Value {
+    session.set_draft_text(&new_thread_key("/work"), "start");
+    session.start_thread().unwrap();
+    find(&sent(session), "threads.start").1["options"].clone()
+}
+
+#[test]
+fn a_model_the_host_has_no_options_for_is_loaded_from_the_agent() {
+    let mut session = form_with_options();
+    session.set_new_option("model", "chosen", false).unwrap();
+    let (stored, params) = find(&sent(&mut session), "agents.options");
+    assert_eq!(params["selected"], serde_json::json!({"model": "chosen"}));
+    assert_eq!(params["prepare"], Value::Null);
+
+    reply(&mut session, stored, Ok(needs_session()));
+    let (loaded, params) = find(&sent(&mut session), "agents.options");
+    assert_eq!(params["selected"], serde_json::json!({"model": "chosen"}));
+    assert_eq!(params["prepare"], true);
+    // The form keeps the list it had, and nothing starts with the wrong model meanwhile.
+    assert!(session.new_thread.loading);
+    assert_eq!(form_value(&session, "model").as_deref(), Some("native"));
+    assert_eq!(session.start_thread(), Err(Refusal::Busy));
+
+    let options = vec![
+        model_option("chosen", false),
+        other_option("effort", ConfigCategory::ThoughtLevel, "native"),
+    ];
+    reply(&mut session, loaded, Ok(with_options(options)));
+    assert!(!session.new_thread.loading);
+    assert_eq!(session.new_thread.model_change, None);
+    assert_eq!(form_value(&session, "model").as_deref(), Some("chosen"));
+    assert!(session.take_notices().is_empty());
+    assert_eq!(
+        start_options(&mut session),
+        serde_json::json!({"model": "chosen"})
+    );
+}
+
+#[test]
+fn a_model_the_agent_does_not_take_leaves_the_form_as_it_was() {
+    let refused = || with_options(vec![model_option("native", false)]);
+    for (last, notice) in [
+        (Ok(refused()), "没有换用"),
+        (Ok(needs_session()), "没有换用"),
+        (Err(rpc_error(ErrorCode::AgentUnavailable)), "模型没有切换"),
+    ] {
+        let mut session = form_with_options();
+        session.set_new_option("mode", "chosen", false).unwrap();
+        session.set_new_option("model", "chosen", false).unwrap();
+        let (stored, _) = find(&sent(&mut session), "agents.options");
+        // Even a stored answer with another model is not the agent's word.
+        reply(&mut session, stored, Ok(refused()));
+        let (loaded, params) = find(&sent(&mut session), "agents.options");
+        assert_eq!(params["prepare"], true);
+        reply(&mut session, loaded, last);
+
+        assert!(sent(&mut session).is_empty());
+        assert!(!session.new_thread.loading);
+        assert_eq!(session.new_thread.model_change, None);
+        assert_eq!(form_value(&session, "model").as_deref(), Some("native"));
+        assert_eq!(form_value(&session, "effort").as_deref(), Some("native"));
+        let notices = session.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].text.contains(notice), "{}", notices[0].text);
+        assert_eq!(
+            start_options(&mut session),
+            serde_json::json!({"mode": "chosen"})
+        );
+    }
+}
+
+#[test]
+fn only_a_model_asks_the_agent_again() {
+    let mut session = form_with_options();
+    session.set_new_option("effort", "chosen", false).unwrap();
+    session.set_new_option("mode", "chosen", false).unwrap();
+    // The value in use needs no answer either.
+    session.set_new_option("model", "native", false).unwrap();
+    assert!(sent(&mut session).is_empty());
+    assert_eq!(form_value(&session, "effort").as_deref(), Some("chosen"));
+    assert_eq!(form_value(&session, "mode").as_deref(), Some("chosen"));
+
+    // The mode stays with a new model that offers it. The level belonged to the old one.
+    session.set_new_option("model", "chosen", false).unwrap();
+    let (id, _) = find(&sent(&mut session), "agents.options");
+    let options = vec![
+        model_option("chosen", false),
+        other_option("effort", ConfigCategory::ThoughtLevel, "native"),
+        other_option("mode", ConfigCategory::Mode, "native"),
+    ];
+    reply(&mut session, id, Ok(with_options(options)));
+    assert_eq!(form_value(&session, "effort").as_deref(), Some("native"));
+    assert_eq!(form_value(&session, "mode").as_deref(), Some("chosen"));
+    assert_eq!(
+        start_options(&mut session),
+        serde_json::json!({"mode": "chosen", "model": "chosen"})
+    );
+}
+
+/// An open conversation that last used `model`. The host listed no options with it.
+fn viewing_without_options(kind: AgentKind, model: Option<&str>) -> Session {
+    let mut session = viewing("fake:a", Vec::new(), 0);
+    let mut info = agent("fake", AuthState::Ok);
+    info.kind = kind;
+    session.agents = vec![info];
+    let thread = session.thread.as_mut().unwrap();
+    thread.options.clear();
+    thread.summary.as_mut().unwrap().model = model.map(str::to_owned);
+    sent(&mut session);
+    session
+}
+
+fn thread_value(session: &Session, id: &str) -> Option<String> {
+    let options = &session.thread.as_ref()?.options;
+    let option = options.iter().find(|option| option.id == id)?;
+    Some(option.current_value.clone())
+}
+
+#[test]
+fn opening_the_models_of_a_stored_conversation_asks_the_host() {
+    let mut session = viewing_without_options(AgentKind::Codex, Some("chosen"));
+    session.list_models(false);
+    let (id, params) = find(&sent(&mut session), "agents.options");
+    assert_eq!(params["agentId"], "fake");
+    assert_eq!(params["selected"], serde_json::json!({"model": "chosen"}));
+    assert_eq!(params["prepare"], Value::Null);
+    assert!(session.thread.as_ref().unwrap().options_loading);
+    // Opening the list again waits for the same answer.
+    session.list_models(false);
+    assert!(sent(&mut session).is_empty());
+
+    let options = vec![
+        model_option("chosen", false),
+        other_option("effort", ConfigCategory::ThoughtLevel, "native"),
+        other_option("mode", ConfigCategory::Mode, "native"),
+    ];
+    reply(&mut session, id, Ok(with_options(options)));
+    assert!(!session.thread.as_ref().unwrap().options_loading);
+    // Only the model is known of this conversation, not the settings of a new one.
+    assert_eq!(thread_value(&session, "model").as_deref(), Some("chosen"));
+    assert_eq!(thread_value(&session, "effort").as_deref(), Some(""));
+    assert_eq!(thread_value(&session, "mode").as_deref(), Some(""));
+
+    session.set_option("model", "native", false).unwrap();
+    let (change, params) = find(&sent(&mut session), "threads.setOption");
+    assert_eq!(params["value"], "native");
+    let confirmed = OptionsResult {
+        options: vec![model_option("native", false)],
+    };
+    reply(&mut session, change, Ok(Reply::Options(confirmed)));
+    assert_eq!(thread_value(&session, "model").as_deref(), Some("native"));
+    session.list_models(false);
+    assert!(sent(&mut session).is_empty());
+}
+
+#[test]
+fn an_agent_behind_acp_is_asked_without_the_model_and_may_start_a_session() {
+    // Pi's history leaves out the provider that its options name.
+    let mut session = viewing_without_options(AgentKind::Acp, Some("chosen"));
+    session.list_models(false);
+    let (stored, params) = find(&sent(&mut session), "agents.options");
+    assert_eq!(params["selected"], Value::Null);
+    reply(&mut session, stored, Ok(needs_session()));
+    let (loaded, params) = find(&sent(&mut session), "agents.options");
+    assert_eq!(params["prepare"], true);
+    let mut models = model_option("m/native", false);
+    for choice in &mut models.choices {
+        choice.value = format!("m/{}", choice.value);
+    }
+    let effort = other_option("effort", ConfigCategory::ThoughtLevel, "native");
+    reply(&mut session, loaded, Ok(with_options(vec![models, effort])));
+    // The levels are those of another model.
+    assert_eq!(thread_value(&session, "model").as_deref(), Some("m/chosen"));
+    assert_eq!(thread_value(&session, "effort"), None);
+    // The conversation has not confirmed the marked model, so choosing it is sent as well.
+    session.set_option("model", "m/chosen", false).unwrap();
+    let (change, _) = find(&sent(&mut session), "threads.setOption");
+    let confirmed = OptionsResult {
+        options: vec![model_option("chosen", false)],
+    };
+    reply(&mut session, change, Ok(Reply::Options(confirmed)));
+    session.set_option("model", "chosen", false).unwrap();
+    assert!(sent(&mut session).is_empty());
+}
+
+#[test]
+fn a_missing_model_list_leaves_the_conversation_as_it_was() {
+    // Pi without a model service has no options. An agent asked itself is not asked twice.
+    let mut session = viewing_without_options(AgentKind::Acp, None);
+    session.list_models(false);
+    let (id, _) = find(&sent(&mut session), "agents.options");
+    // The host can have stored that from before it was connected to one.
+    reply(&mut session, id, Ok(with_options(Vec::new())));
+    let (id, params) = find(&sent(&mut session), "agents.options");
+    assert_eq!(params["prepare"], true);
+    reply(&mut session, id, Ok(with_options(Vec::new())));
+    assert!(session.thread.as_ref().unwrap().options.is_empty());
+    assert!(sent(&mut session).is_empty());
+    session.list_models(false);
+    let (id, _) = find(&sent(&mut session), "agents.options");
+    let failure = Err(rpc_error(ErrorCode::AgentUnavailable));
+    reply(&mut session, id, failure);
+    let notice = &session.take_notices()[0].text;
+    assert!(notice.contains("没能加载模型"), "{notice}");
+
+    // The form for a new conversation asks again as well.
+    let mut form = form_ready("/work");
+    assert_eq!(form_value(&form, "model"), None);
+    form.list_models(true);
+    let (id, params) = find(&sent(&mut form), "agents.options");
+    assert_eq!(params["prepare"], true);
+    reply(&mut form, id, Ok(with_options(vec![model_option("native", false)])));
+    assert_eq!(form_value(&form, "model").as_deref(), Some("native"));
+
+    // What the conversation reports itself wins over the list.
+    let mut session = viewing_without_options(AgentKind::Codex, Some("chosen"));
+    session.list_models(false);
+    let (id, _) = find(&sent(&mut session), "agents.options");
+    let confirmed = vec![model_option("bypass", false)];
+    event(
+        &mut session,
+        "fake:a",
+        1,
+        ThreadEvent::Options { options: confirmed },
+    );
+    let stored = with_options(vec![model_option("chosen", false)]);
+    reply(&mut session, id, Ok(stored));
+    assert_eq!(thread_value(&session, "model").as_deref(), Some("bypass"));
+
+    // A conversation that can only be read is not asked about.
+    let mut session = viewing_without_options(AgentKind::Codex, None);
+    let summary = session.thread.as_mut().unwrap().summary.as_mut().unwrap();
+    summary.resumable = false;
+    session.list_models(false);
+    assert!(sent(&mut session).is_empty());
+}
+
+#[test]
+fn opening_the_models_of_the_form_loads_what_needs_a_session() {
+    let mut session = form_with_options();
+    session.list_models(true);
+    assert!(sent(&mut session).is_empty());
+    session.new_thread.options = Some(AgentOptionsResult {
+        options: Vec::new(),
+        commands: Vec::new(),
+        needs_session: true,
+    });
+    session.list_models(true);
+    let (_, params) = find(&sent(&mut session), "agents.options");
+    assert_eq!(params["prepare"], true);
+    session.list_models(true);
+    assert!(sent(&mut session).is_empty());
+}
+
 #[test]
 fn relay_action_body_must_match_the_visible_request() {
     let mut s = relay_viewing(&[("req", "old", false)]);
@@ -2452,6 +2754,7 @@ fn refreshing_the_agents_asks_once_and_replaces_them_with_the_answer() {
         list,
         Ok(Reply::Agents(AgentsResult {
             agents: vec![agent("fake", AuthState::Required)],
+            sign_ins: Vec::new(),
         })),
     );
     assert!(!session.loading_agents());
@@ -2483,6 +2786,7 @@ fn refreshing_the_agents_asks_once_and_replaces_them_with_the_answer() {
         refresh,
         Ok(Reply::Agents(AgentsResult {
             agents: vec![fresh.clone()],
+            sign_ins: Vec::new(),
         })),
     );
     assert!(!session.refreshing_agents());
@@ -2685,6 +2989,7 @@ fn a_late_refresh_answer_keeps_the_newer_limits_of_an_event() {
         list,
         Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
             agents: vec![at("a", 50)],
+            sign_ins: Vec::new(),
         })),
     );
     session.refresh_agents().unwrap();
@@ -2697,6 +3002,7 @@ fn a_late_refresh_answer_keeps_the_newer_limits_of_an_event() {
         refresh,
         Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
             agents: vec![at("a", 100), at("b", 100)],
+            sign_ins: Vec::new(),
         })),
     );
     let updated = |session: &Session, id: &str| {
@@ -2717,6 +3023,7 @@ fn a_late_refresh_answer_keeps_the_newer_limits_of_an_event() {
         refresh,
         Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
             agents: vec![at("a", 300)],
+            sign_ins: Vec::new(),
         })),
     );
     assert_eq!(session.agents.len(), 1);
@@ -2735,6 +3042,7 @@ fn a_late_agents_answer_keeps_what_events_settled_and_nothing_more() {
         list,
         Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
             agents: vec![with("a", AuthState::Required), with("b", AuthState::Required)],
+            sign_ins: Vec::new(),
         })),
     );
     let ids = |session: &Session| -> Vec<String> {
@@ -2758,6 +3066,7 @@ fn a_late_agents_answer_keeps_what_events_settled_and_nothing_more() {
         refresh,
         Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
             agents: vec![with("a", AuthState::Ok), with("b", AuthState::Ok)],
+            sign_ins: Vec::new(),
         })),
     );
     assert_eq!(ids(&session), ["a", "c"]);
@@ -2772,6 +3081,7 @@ fn a_late_agents_answer_keeps_what_events_settled_and_nothing_more() {
         refresh,
         Ok(Reply::Agents(arco_proto::rpc::AgentsResult {
             agents: vec![with("a", AuthState::Ok), with("c", AuthState::Required)],
+            sign_ins: Vec::new(),
         })),
     );
     assert_eq!(auth(&session, "a"), Some(AuthState::Ok));

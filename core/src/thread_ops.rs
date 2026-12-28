@@ -9,7 +9,8 @@
 //! opened again never shows what an earlier opening asked for. A queued message taken back and a
 //! message edited from go back into the conversation's draft, ahead of what the user typed
 //! meanwhile, so their text is never lost; until they are back, and until a file rewind settled,
-//! the draft cannot be sent. Opening the conversation again keeps waiting for them.
+//! the draft cannot be sent. Opening the conversation again keeps waiting for them. Images that a
+//! page left out are read before the edit leaves, since the host drops them with the message.
 //!
 //! This is a child module of [`crate::session`], so it reads the session's own state directly.
 
@@ -18,10 +19,10 @@ use std::collections::HashSet;
 use arco_proto::{
     AgentCapabilities, ContentBlock, Item, ItemKind, MentionTarget, ThreadStatus, ThreadSummary,
     rpc::{
-        AgentMentionsParams, ErrorCode, FsFindParams, RewindFilesResult,
-        ThreadAcknowledgeFailureParams, ThreadFindMatch, ThreadFindParams, ThreadForkParams,
-        ThreadIdParams, ThreadQueueCancelParams, ThreadRewindFilesParams, ThreadRollbackParams,
-        ThreadSideQuestionParams, ThreadsListParams,
+        AgentMentionsParams, ErrorCode, FsFindParams, RewindFilesResult, SideChatId,
+        SideChatOptions, SideChatParams, ThreadAcknowledgeFailureParams, ThreadFindMatch,
+        ThreadFindParams, ThreadForkParams, ThreadIdParams, ThreadImageParams,
+        ThreadQueueCancelParams, ThreadRewindFilesParams, ThreadRollbackParams, ThreadsListParams,
     },
 };
 
@@ -61,6 +62,8 @@ pub struct ThreadOps {
     pub(super) returned: HashSet<String>,
     /// An edit from an earlier message is on its way.
     pub rolling_back: bool,
+    /// The images that edit still reads. Nothing has changed on the host yet.
+    fetching: Option<Fetching>,
     /// A fork is on its way.
     pub forking: bool,
     /// The real file rewind on its way, kept apart from its dialog: closing the dialog does not
@@ -95,6 +98,16 @@ impl ThreadOps {
         self.serial += 1;
         self.serial
     }
+}
+
+/// An edit whose message has images that the page left out.
+#[derive(Debug, Clone)]
+struct Fetching {
+    edit: EditFrom,
+    serial: u64,
+    waiting: usize,
+    /// Those that arrived, with their places in the message.
+    images: Vec<(usize, ContentBlock)>,
 }
 
 /// What one item of the conversation offers besides copying.
@@ -139,8 +152,8 @@ impl Find {
     }
 }
 
-/// Side questions (`threads.sideQuestion`): answered from the conversation's context, never
-/// added to it, and asked without interrupting a running turn.
+/// Side questions (`threads.sideChat`): answered from the conversation's context, never added to
+/// it, and asked without interrupting a running turn. Each may refer to the ones before it.
 #[derive(Debug, Clone, Default)]
 pub struct Side {
     /// The side question panel is open.
@@ -150,6 +163,18 @@ pub struct Side {
     /// The question being typed. It belongs to this conversation on this host, and it leaves the
     /// field only once the question is on its way.
     pub input: String,
+    /// The side chat on the computer that remembers the questions so far, by the ID this phone
+    /// gave it. It ends with the connection; the next question then starts another.
+    chat: Option<u64>,
+}
+
+impl Side {
+    /// The agent still answers the last question. It takes one at a time.
+    pub fn is_answering(&self) -> bool {
+        self.entries
+            .last()
+            .is_some_and(|entry| entry.answer.is_none())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +182,8 @@ pub struct SideEntry {
     pub question: String,
     /// `None` while the agent answers; the answer, or why there is none.
     pub answer: Option<Result<String, String>>,
+    /// It started a side chat, which knows nothing of the entries before it.
+    pub starts: bool,
     serial: u64,
 }
 
@@ -249,6 +276,12 @@ struct Jump {
 pub(super) enum OpsPending {
     Fork {
         opened: u64,
+    },
+    /// The image at `place` in the message an edit starts from.
+    EditImage {
+        opened: u64,
+        serial: u64,
+        place: usize,
     },
     /// The message comes back as the draft's [`Returning`] with `token`.
     Edit {
@@ -406,6 +439,14 @@ fn inline_images(content: &[ContentBlock]) -> usize {
         .count()
 }
 
+/// The places of the images that the page left out.
+fn left_out_images(content: &[ContentBlock]) -> Vec<usize> {
+    let left_out = |block: &ContentBlock| matches!(block, ContentBlock::Image { data: Some(data), .. } if data.is_empty());
+    (0..content.len())
+        .filter(|place| left_out(&content[*place]))
+        .collect()
+}
+
 /// `content` as a message on its way back into a draft, under a new token: its text, its
 /// files, its inline pictures under IDs for their files, and how many pictures the host only
 /// links to.
@@ -426,7 +467,7 @@ fn returning(content: &[ContentBlock]) -> Returning {
                 mime_type,
                 data: Some(data),
                 ..
-            } => images.push(DraftImage {
+            } if !data.is_empty() => images.push(DraftImage {
                 mime_type: mime_type.clone(),
                 id: random::hex(16),
                 data: data.as_str().into(),
@@ -835,6 +876,103 @@ impl Session {
         if thread.id != edit.thread_id {
             return Err(Refusal::Gone);
         }
+        let left_out = match &item.kind {
+            ItemKind::UserMessage { content } => left_out_images(content),
+            _ => Vec::new(),
+        };
+        if left_out.is_empty() {
+            return self.roll_back(edit, Vec::new());
+        }
+        let (thread_id, ordinal, opened) = (thread.id.clone(), item.ordinal, thread.ops.opened);
+        let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
+        let serial = thread.ops.next_serial();
+        thread.ops.rolling_back = true;
+        thread.ops.fetching = Some(Fetching {
+            edit: edit.clone(),
+            serial,
+            waiting: left_out.len(),
+            images: Vec::new(),
+        });
+        for place in left_out {
+            let params = ThreadImageParams {
+                thread_id: thread_id.clone(),
+                ordinal,
+                index: place as u32,
+                edge: None,
+            };
+            let pending = Pending::Ops(OpsPending::EditImage {
+                opened,
+                serial,
+                place,
+            });
+            self.request("threads.readImage", &params, ReplyKind::Image, pending);
+        }
+        self.touch();
+        Ok(())
+    }
+
+    /// Goes on with the edit once every image is here. Without one of them the conversation stays
+    /// as it is.
+    fn on_edit_image(
+        &mut self,
+        opened: u64,
+        serial: u64,
+        place: usize,
+        result: Result<Reply, Failure>,
+    ) {
+        let Some(ops) = self.ops_for(opened) else {
+            return;
+        };
+        let Some(fetching) = ops
+            .fetching
+            .as_mut()
+            .filter(|fetching| fetching.serial == serial)
+        else {
+            return;
+        };
+        let read = match result {
+            Ok(Reply::Image(content)) => super::pictures::image(*content),
+            _ => None,
+        };
+        let Some((mime_type, data, _)) = read else {
+            ops.fetching = None;
+            ops.rolling_back = false;
+            self.notify(
+                NoticeKind::Error,
+                tr!(
+                    "没能读取这条消息的图片，会话没有改动。请重试。",
+                    "The images of this message could not be read, so nothing was changed. Try again."
+                ),
+            );
+            return;
+        };
+        fetching.images.push((
+            place,
+            ContentBlock::Image {
+                mime_type,
+                data: Some(data),
+                uri: None,
+            },
+        ));
+        fetching.waiting -= 1;
+        if fetching.waiting > 0 {
+            return;
+        }
+        ops.rolling_back = false;
+        if let Some(Fetching { edit, images, .. }) = ops.fetching.take()
+            && let Err(refusal) = self.roll_back(&edit, images)
+        {
+            self.notify(NoticeKind::Error, refusal.to_string());
+        }
+    }
+
+    /// Sends an edit. `images` take their places in the message, whose page left them out.
+    fn roll_back(
+        &mut self,
+        edit: &EditFrom,
+        images: Vec<(usize, ContentBlock)>,
+    ) -> Result<(), Refusal> {
+        let (thread, item) = self.edit_start(&edit.item_id)?;
         let (ItemKind::UserMessage { content }, Some(turn_id)) = (&item.kind, &item.turn_id) else {
             return Err(Refusal::Unsupported);
         };
@@ -842,8 +980,19 @@ impl Session {
             thread_id: thread.id.clone(),
             before_turn_id: turn_id.clone(),
             last_seen_user_message_id: edit.last_seen.clone(),
+            force: None,
         };
-        let back = returning(content);
+        let left_out = left_out_images(content);
+        if left_out.len() != images.len()
+            || images.iter().any(|(place, _)| !left_out.contains(place))
+        {
+            return Err(Refusal::Gone);
+        }
+        let mut content = content.clone();
+        for (place, image) in images {
+            content[place] = image;
+        }
+        let back = returning(&content);
         let thread_id = thread.id.clone();
         let opened = thread.ops.opened;
         let token = self.take_back(&thread_id, back);
@@ -1280,50 +1429,92 @@ impl Session {
         if !self.can_ask_side() {
             return Err(Refusal::Unsupported);
         }
+        // The IDs rise on one connection, whichever conversation they are for.
+        let next = self.side_chats + 1;
         let thread = self.thread.as_mut().ok_or(Refusal::NoThread)?;
+        if thread.ops.side.is_answering() {
+            return Err(Refusal::Busy);
+        }
         let serial = thread.ops.next_serial();
-        thread.ops.side.entries.push(SideEntry {
+        let side = &mut thread.ops.side;
+        let starts = side.chat.is_none();
+        let chat_id = *side.chat.get_or_insert(next);
+        side.entries.push(SideEntry {
             question: question.to_owned(),
             answer: None,
+            starts,
             serial,
         });
-        thread.ops.side.input.clear();
-        let params = ThreadSideQuestionParams {
-            thread_id: thread.id.clone(),
+        side.input.clear();
+        let params = SideChatParams {
+            id: SideChatId {
+                thread_id: thread.id.clone(),
+                chat_id,
+            },
             question: question.to_owned(),
+            follow: true,
+            require_existing: !starts,
+            inference: SideChatOptions::default(),
         };
         let opened = thread.ops.opened;
+        self.side_chats = self.side_chats.max(chat_id);
         let pending = Pending::Ops(OpsPending::Side { opened, serial });
-        self.request(
-            "threads.sideQuestion",
-            &params,
-            ReplyKind::SideAnswer,
-            pending,
-        );
+        self.request("threads.sideChat", &params, ReplyKind::SideAnswer, pending);
         self.touch();
         Ok(())
     }
 
-    /// Forgets the side questions on screen. Answers still on their way are dropped.
+    /// Forgets the side questions, here and on the computer. Answers still on their way are
+    /// dropped.
     pub fn clear_side(&mut self) {
+        let Some(thread) = self.thread.as_mut() else {
+            return;
+        };
+        thread.ops.side.entries.clear();
+        let chat = thread.ops.side.chat.take();
+        let thread_id = thread.id.clone();
+        self.touch();
+        if let Some(chat_id) = chat
+            && self.ready().is_ok()
+        {
+            let params = SideChatId { thread_id, chat_id };
+            self.request(
+                "threads.closeSideChat",
+                &params,
+                ReplyKind::Empty,
+                Pending::Close,
+            );
+        }
+    }
+
+    /// The connection is gone, and with it what the computer remembered of the side questions.
+    pub(super) fn end_side_chat(&mut self) {
         if let Some(thread) = self.thread.as_mut() {
-            thread.ops.side.entries.clear();
-            self.touch();
+            thread.ops.side.chat = None;
         }
     }
 
     fn on_side_answer(&mut self, opened: u64, serial: u64, result: Result<Reply, Failure>) {
-        let Some(entry) = self.ops_for(opened).and_then(|ops| {
-            ops.side
-                .entries
-                .iter_mut()
-                .find(|entry| entry.serial == serial)
-        }) else {
+        let Some(side) = self.ops_for(opened).map(|ops| &mut ops.side) else {
             return;
         };
+        let Some(entry) = side.entries.iter_mut().find(|entry| entry.serial == serial) else {
+            return;
+        };
+        // The computer cannot go on with it, or cannot say whether the question got there.
+        let refused = result.as_ref().err().map(Failure::code);
+        let lost = refused == Some(Some(ErrorCode::HistoryChanged));
+        if lost || matches!(refused, Some(None | Some(ErrorCode::DeliveryUnknown))) {
+            side.chat = None;
+        }
         entry.answer = Some(match result {
             Ok(Reply::SideAnswer(result)) => Ok(result.answer),
             Ok(_) => Err(tr!("回答无法识别", "unexpected answer").to_owned()),
+            Err(_) if lost => Err(tr!(
+                "接不上前面的问答了，再问一次会重新开始。",
+                "it cannot go on from the earlier ones. Asking again starts over."
+            )
+            .to_owned()),
             Err(failure) => Err(failure.to_string()),
         });
     }
@@ -1971,6 +2162,11 @@ impl Session {
     pub(super) fn on_ops_reply(&mut self, pending: OpsPending, result: Result<Reply, Failure>) {
         match pending {
             OpsPending::Fork { opened } => self.on_forked(opened, result),
+            OpsPending::EditImage {
+                opened,
+                serial,
+                place,
+            } => self.on_edit_image(opened, serial, place, result),
             OpsPending::Edit {
                 thread_id,
                 opened,

@@ -89,8 +89,8 @@ dependencies = [
 
 [[package]]
 name = "arco-proto"
-version = "1.1.9"
-source = "git+https://github.com/PPBOND/arco.git?rev=6ee872a5d510bbfa28164c77229ca8034b8f4389#6ee872a5d510bbfa28164c77229ca8034b8f4389"
+version = "1.1.13"
+source = "git+https://github.com/PPBOND/arco.git?rev=2d0671aa31382613d1a1a300f26bfb51de1ecaed#2d0671aa31382613d1a1a300f26bfb51de1ecaed"
 dependencies = [
  "serde",
  "serde_json",
@@ -99,14 +99,15 @@ dependencies = [
 
 [[package]]
 name = "arco-relay-channel"
-version = "1.1.9"
-source = "git+https://github.com/PPBOND/arco.git?rev=6ee872a5d510bbfa28164c77229ca8034b8f4389#6ee872a5d510bbfa28164c77229ca8034b8f4389"
+version = "1.1.13"
+source = "git+https://github.com/PPBOND/arco.git?rev=2d0671aa31382613d1a1a300f26bfb51de1ecaed#2d0671aa31382613d1a1a300f26bfb51de1ecaed"
 dependencies = [
  "anyhow",
  "arco-proto",
  "arco-relay-wire",
  "base64 0.22.1",
  "getrandom 0.4.4",
+ "miniz_oxide 0.9.1",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -116,8 +117,8 @@ dependencies = [
 
 [[package]]
 name = "arco-relay-client"
-version = "1.1.9"
-source = "git+https://github.com/PPBOND/arco.git?rev=6ee872a5d510bbfa28164c77229ca8034b8f4389#6ee872a5d510bbfa28164c77229ca8034b8f4389"
+version = "1.1.13"
+source = "git+https://github.com/PPBOND/arco.git?rev=2d0671aa31382613d1a1a300f26bfb51de1ecaed#2d0671aa31382613d1a1a300f26bfb51de1ecaed"
 dependencies = [
  "anyhow",
  "arco-relay-channel",

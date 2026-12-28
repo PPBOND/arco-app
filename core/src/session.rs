@@ -21,8 +21,9 @@ use std::{
 };
 
 use arco_proto::{
-    AgentInfo, AuthState, ConfigOption, ContentBlock, ItemKind, Project, QueuedMessage,
-    RequestBody, RequestResolution, SlashCommand, ThreadEvent, ThreadSummary, ThreadUsage,
+    AgentInfo, AgentKind, AuthState, ConfigCategory, ConfigOption, ContentBlock, ItemKind, Project,
+    QueuedMessage, RequestBody, RequestResolution, SlashCommand, ThreadEvent, ThreadSummary,
+    ThreadUsage,
     rpc::{
         AgentOptionsParams, AgentOptionsResult, AppInfo, Empty, ErrorCode, FsEntry, GitDiffParams,
         GitDiffResult, GitStatusResult, PresenceParams, RelayActions, RelayInterruptParams,
@@ -37,7 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     net::{NetEvent, TextDeltas},
-    random,
+    options, random,
     rpc::{Failure, Reply, ReplyKind},
     timeline::{Applied, Timeline},
     tr, trf,
@@ -353,6 +354,10 @@ pub struct OpenThread {
     /// `None` until the first snapshot arrives.
     pub timeline: Option<Timeline>,
     pub options: Vec<ConfigOption>,
+    /// The agent is being asked which models it offers.
+    pub options_loading: bool,
+    /// `options` say what the agent offers. The conversation has confirmed none of the values.
+    options_offered: bool,
     pub commands: Vec<SlashCommand>,
     pub usage: ThreadUsage,
     pub queue: Vec<QueuedMessage>,
@@ -380,40 +385,19 @@ pub struct OpenThread {
     generation: u64,
     /// Forks, history edits, side questions, find and the other operations of [`thread_ops`].
     pub ops: ThreadOps,
-    /// Only the project pictures currently in view, separate from the file browser.
-    pictures: HashMap<String, ChatPicture>,
+    /// The pictures read on request, separate from the file browser.
+    pictures: Pictures,
 }
-
-#[derive(Debug, Clone)]
-pub enum ChatPicture {
-    Loading,
-    Ready { id: u64, data: Arc<str> },
-    Missing,
-    TooLarge,
-}
-
-pub const CHAT_PICTURES: usize = 4;
 
 impl OpenThread {
-    pub fn picture(&self, path: &str) -> Option<&ChatPicture> {
-        self.pictures.get(path)
-    }
-
-    fn picture_slots(&self) -> usize {
-        2usize.saturating_sub(
-            self.pictures
-                .values()
-                .filter(|v| matches!(v, ChatPicture::Loading))
-                .count(),
-        )
-    }
-
     fn new(id: String, generation: u64) -> Self {
         Self {
             id,
             summary: None,
             timeline: None,
             options: Vec::new(),
+            options_loading: false,
+            options_offered: false,
             commands: Vec::new(),
             usage: ThreadUsage::default(),
             queue: Vec::new(),
@@ -432,8 +416,12 @@ impl OpenThread {
             relay: None,
             generation,
             ops: ThreadOps::new(generation),
-            pictures: HashMap::new(),
+            pictures: Pictures::default(),
         }
+    }
+
+    fn cwd(&self) -> Option<&str> {
+        self.summary.as_ref()?.cwd.as_deref()
     }
 
     /// The agent is working or waiting on the user, so Stop applies.
@@ -479,8 +467,12 @@ impl OpenThread {
     }
 
     fn apply_snapshot(&mut self, snapshot: ThreadOpenResult) {
-        self.pictures.clear();
-        let timeline = Timeline::from_snapshot(snapshot.items, snapshot.seq, snapshot.has_more);
+        let mut timeline = Timeline::from_snapshot(snapshot.items, snapshot.seq, snapshot.has_more);
+        timeline.await_requests(snapshot.pending_requests);
+        if self.cwd() != snapshot.thread.cwd.as_deref() {
+            self.pictures.forget_files();
+        }
+        self.pictures.on_snapshot(self.timeline.as_ref(), &timeline);
         self.responding.retain(|request_id| {
             timeline
                 .pending_requests()
@@ -489,6 +481,7 @@ impl OpenThread {
         self.summary = Some(snapshot.thread);
         self.timeline = Some(timeline);
         self.options = snapshot.options;
+        self.options_offered = false;
         self.commands = snapshot.commands;
         self.usage = snapshot.usage;
         self.set_queue(snapshot.queue);
@@ -676,7 +669,9 @@ pub struct NewThread {
     pub loading: bool,
     /// Options the user changed from the agent's defaults. Only these are sent.
     pub selected: BTreeMap<String, String>,
-    confirmed: BTreeMap<String, String>,
+    /// The model the agent is loading: its option and the new value. It joins `selected` once
+    /// the host answers with that model in use.
+    pub model_change: Option<(String, String)>,
     generation: u64,
 }
 
@@ -762,6 +757,13 @@ enum Pending {
     },
     AgentOptions {
         generation: u64,
+        /// The agent itself was asked, not what the host has stored.
+        prepared: bool,
+    },
+    /// The same for the open conversation. Reopening it does not outdate the answer.
+    ThreadOptions {
+        thread_id: String,
+        prepared: bool,
     },
     Files {
         generation: u64,
@@ -778,10 +780,11 @@ enum Pending {
         cwd: String,
         generation: u64,
     },
-    ChatPicture {
-        generation: u64,
-        cwd: String,
-        path: String,
+    /// A picture of the conversation: its small copy, or the `whole` one for the viewer.
+    Picture {
+        thread_id: String,
+        key: PictureKey,
+        whole: bool,
     },
     Preview {
         generation: u64,
@@ -791,6 +794,12 @@ enum Pending {
     Revoke,
     /// Search, conversation and project changes, folders, Git history, see `session_work.rs`.
     Work(work::WorkPending),
+    /// The workflow runs and templates, see `session_workflows.rs`.
+    Flow(flows::FlowPending),
+    /// The tokens used on the computer, see `session_usage.rs`.
+    Usage(tokens::UsagePending),
+    /// A piece of a file, see `session_download.rs`.
+    Download(download::DownloadPending),
     /// An operation of [`thread_ops`].
     Ops(thread_ops::OpsPending),
 }
@@ -799,6 +808,8 @@ enum Pending {
 pub struct Session {
     device_id: String,
     next_id: u64,
+    /// The last ID given to a side chat, see [`thread_ops::Side`].
+    side_chats: u64,
     outbox: Vec<Outgoing>,
     home_generation: u64,
     projects_failed: bool,
@@ -834,6 +845,13 @@ pub struct Session {
     pub files: Files,
     /// Search, archived conversations, folders, Git history and this phone's pairing.
     pub workbench: crate::workbench::Workbench,
+    pub workflows: crate::workflows::Workflows,
+    /// The tokens used on the computer, see `session_usage.rs`.
+    pub usage: crate::usage::Usage,
+    /// The file on its way to the phone, see `session_download.rs`.
+    pub download: Option<Download>,
+    download_generation: u64,
+    downloaded: Option<Result<std::path::PathBuf, String>>,
     drafts: HashMap<String, Draft>,
     /// The saved drafts could not be read when the host connected: until the app imports
     /// them, nothing goes into a draft or leaves from one (see [`Refusal::DraftsUnread`]).
@@ -854,6 +872,7 @@ impl Session {
         Self {
             device_id: device_id.to_owned(),
             next_id: 1,
+            side_chats: 0,
             outbox: Vec::new(),
             home_generation: 0,
             projects_failed: false,
@@ -876,6 +895,11 @@ impl Session {
             changes: Changes::default(),
             files: Files::default(),
             workbench: Default::default(),
+            workflows: Default::default(),
+            usage: Default::default(),
+            download: None,
+            download_generation: 0,
+            downloaded: None,
             drafts: HashMap::new(),
             drafts_held: false,
             drafts_revision: 0,
@@ -1128,6 +1152,7 @@ impl Session {
         for id in ids {
             self.on_reply(id, Err(Failure::Disconnected));
         }
+        self.end_side_chat();
     }
 
     fn on_ready(&mut self, info: AppInfo) {
@@ -1141,6 +1166,8 @@ impl Session {
             self.reopen_thread();
         }
         self.retry_git();
+        self.retry_workflows();
+        self.retry_usage();
         self.ask_new_thread_git();
         if self.changes.generation > 0 {
             self.ask_changes();
@@ -1480,8 +1507,8 @@ impl Session {
                 {
                     thread.action_revision += 1;
                 }
-                if thread.summary.as_ref().and_then(|s| s.cwd.as_ref()) != summary.cwd.as_ref() {
-                    thread.pictures.clear();
+                if thread.cwd() != summary.cwd.as_deref() {
+                    thread.pictures.forget_files();
                 }
                 thread.summary = Some(summary.clone());
                 if !thread.is_active() {
@@ -1555,6 +1582,7 @@ impl Session {
             thread_id: thread_id.clone(),
             limit: Some(OPEN_PAGE),
             defer_terminal_output: Some(true),
+            defer_images: Some(true),
         };
         let kind = if self.on_relay() {
             ReplyKind::RelayOpen
@@ -1660,6 +1688,7 @@ impl Session {
             before,
             limit: Some(OLDER_PAGE),
             defer_terminal_output: Some(true),
+            defer_images: Some(true),
             snapshot_seq: Some(snapshot_seq),
         };
         let pending = Pending::Older {
@@ -1702,6 +1731,14 @@ impl Session {
         let Some(timeline) = thread.timeline.as_mut() else {
             return;
         };
+        let repainted = match &event {
+            Some(ThreadEvent::ItemAdded { item } | ThreadEvent::ItemUpdated { item })
+                if thread.pictures.has_item(&item.id) && timeline.item(&item.id) != Some(item) =>
+            {
+                Some(item.id.clone())
+            }
+            _ => None,
+        };
         let applied = match &event {
             Some(event) => timeline.apply(seq, event),
             None => timeline.skip(seq),
@@ -1715,6 +1752,9 @@ impl Session {
                 return;
             }
             Applied::Changed => {}
+        }
+        if let Some(item_id) = repainted {
+            thread.pictures.forget_item(&item_id);
         }
         if matches!(event, Some(ThreadEvent::TextDelta { .. })) {
             self.revision += 1;
@@ -1744,6 +1784,7 @@ impl Session {
                 self.merge_summaries(vec![summary]);
             }
             Some(ThreadEvent::Options { options }) => {
+                thread.options_offered = false;
                 if thread.options == options {
                     return;
                 }
@@ -1888,6 +1929,10 @@ impl Session {
             ServerEvent::ProjectsUpdated { projects } => {
                 self.projects = projects;
                 self.ask_unread_changes();
+                self.touch();
+            }
+            ServerEvent::WorkflowUpdated { run } => {
+                self.workflows.upsert(run);
                 self.touch();
             }
             _ => {}
@@ -2156,39 +2201,18 @@ impl Session {
                     self.on_set_option(&thread_id, &option_id, result)
                 }
             }
-            Pending::AgentOptions { generation } => {
-                if self.new_thread.generation != generation {
-                    return;
-                }
-                self.new_thread.loading = false;
-                if !matches!(result, Ok(Reply::AgentOptions(_))) {
-                    self.new_thread.selected = self.new_thread.confirmed.clone();
-                }
-                match result {
-                    Ok(Reply::AgentOptions(options)) => {
-                        let form = &mut self.new_thread;
-                        form.selected.retain(|id, value| {
-                            options.options.iter().any(|o| {
-                                o.id == *id
-                                    && o.current_value == *value
-                                    && o.choices.iter().any(|c| c.value == *value)
-                            })
-                        });
-                        form.confirmed = form.selected.clone();
-                        form.options = Some(options);
-                    }
-                    Err(failure) => {
-                        self.notify(
-                            NoticeKind::Error,
-                            trf!(
-                                "没能加载选项：{failure}",
-                                "Could not load options: {failure}"
-                            ),
-                        );
-                    }
-                    Ok(_) => {}
+            Pending::AgentOptions {
+                generation,
+                prepared,
+            } => {
+                if self.new_thread.generation == generation {
+                    self.on_agent_options(prepared, result);
                 }
             }
+            Pending::ThreadOptions {
+                thread_id,
+                prepared,
+            } => self.on_thread_options(&thread_id, prepared, result),
             Pending::Files { generation } => {
                 if self.files.generation != generation {
                     return;
@@ -2239,39 +2263,11 @@ impl Session {
                     Ok(_) => {}
                 }
             }
-            Pending::ChatPicture {
-                generation,
-                cwd,
-                path,
-            } => {
-                use arco_proto::rpc::FilePreviewContent;
-                let Some(thread) = self.thread.as_mut().filter(|t| {
-                    t.generation == generation
-                        && t.summary.as_ref().and_then(|s| s.cwd.as_ref()) == Some(&cwd)
-                }) else {
-                    return;
-                };
-                let picture = match result {
-                    Ok(Reply::File(file)) if file.size_bytes > 4 * 1024 * 1024 => {
-                        ChatPicture::TooLarge
-                    }
-                    Ok(Reply::File(file)) => match file.content {
-                        FilePreviewContent::Image { mime_type, base64 }
-                            if IMAGE_TYPES.contains(&mime_type.as_str())
-                                && !base64.is_empty()
-                                && base64.len() <= 5_592_408 =>
-                        {
-                            ChatPicture::Ready {
-                                id,
-                                data: base64.into(),
-                            }
-                        }
-                        _ => ChatPicture::Missing,
-                    },
-                    _ => ChatPicture::Missing,
-                };
-                thread.pictures.insert(path, picture);
-            }
+            Pending::Picture {
+                thread_id,
+                key,
+                whole,
+            } => self.on_picture(id, &thread_id, &key, whole, result),
             Pending::Preview { generation, path } => {
                 let Some(preview) =
                     self.files.preview.as_mut().filter(|preview| {
@@ -2302,6 +2298,9 @@ impl Session {
             },
             Pending::Close | Pending::Presence => {}
             Pending::Work(pending) => self.on_work(pending, result),
+            Pending::Flow(pending) => self.on_workflow_reply(pending, result),
+            Pending::Usage(pending) => self.on_usage_reply(pending, result),
+            Pending::Download(pending) => self.on_piece(pending, result),
             Pending::Ops(pending) => self.on_ops_reply(pending, result),
         }
         self.touch();
@@ -2384,6 +2383,16 @@ impl Session {
             }
             Ok(_) => thread.loading = false,
         }
+        self.load_older_request();
+        self.read_viewed();
+    }
+
+    /// Goes back to a request that the agent waits on, so that its card can be answered.
+    fn load_older_request(&mut self) {
+        let timeline = self.thread.as_ref().and_then(|t| t.timeline.as_ref());
+        if timeline.is_some_and(Timeline::has_older_request) {
+            self.load_older();
+        }
     }
 
     fn on_older(
@@ -2407,6 +2416,7 @@ impl Session {
         match result {
             Ok(Reply::ThreadItems(page)) => {
                 thread.prepended += timeline.prepend(page.items, page.has_more);
+                self.load_older_request();
             }
             Err(failure) if failure.code() == Some(ErrorCode::HistoryChanged) => {
                 self.reopen_thread();
@@ -3129,6 +3139,96 @@ impl Session {
         Ok(())
     }
 
+    /// The user opened the list of models, of the open conversation or of the form for a new
+    /// one. When no model is known yet the agent is asked, which may start a session for it.
+    pub fn list_models(&mut self, new_thread: bool) {
+        if self.ready().is_err() {
+            return;
+        }
+        if new_thread {
+            let form = &self.new_thread;
+            let missing = form
+                .options
+                .as_ref()
+                .is_some_and(|answer| !options::has_models(&answer.options));
+            if missing && !form.loading {
+                self.prepare_new_options();
+            }
+        } else if self.thread.as_ref().is_some_and(|thread| {
+            thread.writable() && !thread.options_loading && !options::has_models(&thread.options)
+        }) {
+            // A host lists nothing with a conversation that does not run and that it has no
+            // stored options for.
+            self.ask_thread_options(false);
+        }
+    }
+
+    fn ask_thread_options(&mut self, prepare: bool) {
+        let Some(thread) = self.thread.as_mut() else {
+            return;
+        };
+        let Some(summary) = thread.summary.as_ref() else {
+            return;
+        };
+        // Behind ACP, and with Pi, the history can name a model in another way than the options.
+        let same_names = self
+            .agents
+            .iter()
+            .any(|agent| agent.id == summary.agent_id && agent.kind != AgentKind::Acp);
+        let model = summary.model.clone().filter(|_| same_names);
+        let params = AgentOptionsParams {
+            agent_id: summary.agent_id.clone(),
+            cwd: summary.cwd.clone(),
+            selected: model.map(|model| BTreeMap::from([("model".to_owned(), model)])),
+            prepare: prepare.then_some(true),
+        };
+        let pending = Pending::ThreadOptions {
+            thread_id: thread.id.clone(),
+            prepared: prepare,
+        };
+        thread.options_loading = true;
+        self.request("agents.options", &params, ReplyKind::AgentOptions, pending);
+        self.touch();
+    }
+
+    fn on_thread_options(
+        &mut self,
+        thread_id: &str,
+        prepared: bool,
+        result: Result<Reply, Failure>,
+    ) {
+        let Some(thread) = self.thread.as_mut().filter(|thread| thread.id == thread_id) else {
+            return;
+        };
+        thread.options_loading = false;
+        // What the conversation reports itself counts more, and may have arrived meanwhile.
+        if options::has_models(&thread.options) || thread.option_change.is_some() {
+            return;
+        }
+        match result {
+            Ok(Reply::AgentOptions(answer)) => {
+                if !prepared && !options::has_models(&answer.options) {
+                    // Nothing stored, or stored from before the agent had a model service.
+                    self.ask_thread_options(true);
+                    return;
+                }
+                let own = std::mem::take(&mut thread.options);
+                let model = thread.summary.as_ref().and_then(|s| s.model.as_deref());
+                thread.options = options::offered(own, answer.options, model);
+                thread.options_offered = true;
+                thread.options_revision += 1;
+            }
+            Err(failure) => self.notify(
+                NoticeKind::Error,
+                trf!(
+                    "没能加载模型：{failure}",
+                    "Could not load the models: {failure}"
+                ),
+            ),
+            Ok(_) => {}
+        }
+    }
+
     /// Changes a thread option such as the model. Keep the confirmed value until the host replies.
     pub fn set_option(
         &mut self,
@@ -3155,7 +3255,7 @@ impl Session {
         if choice.danger && !confirmed {
             return Err(Refusal::NeedsConfirmation);
         }
-        if option.current_value == value {
+        if option.current_value == value && !thread.options_offered {
             return Ok(());
         }
 
@@ -3196,6 +3296,7 @@ impl Session {
                     return;
                 }
                 thread.options = result.options;
+                thread.options_offered = false;
                 thread.options_revision += 1;
                 let kept = thread
                     .options
@@ -3360,7 +3461,7 @@ impl Session {
         form.agent_id = Some(agent_id.to_owned());
         form.options = None;
         form.selected.clear();
-        form.confirmed.clear();
+        form.model_change = None;
         form.generation = generation;
         self.load_new_options(false);
     }
@@ -3381,23 +3482,101 @@ impl Session {
         let params = AgentOptionsParams {
             agent_id,
             cwd: form.cwd.clone(),
-            selected: (!form.selected.is_empty()).then(|| form.selected.clone()),
+            // Only the model decides what the other options offer.
+            selected: form
+                .model_change
+                .clone()
+                .map(|model| BTreeMap::from([model])),
             prepare: prepare.then_some(true),
         };
         self.touch();
         if self.ready().is_err() {
             self.new_thread.loading = false;
+            self.new_thread.model_change = None;
             return;
         }
         self.request(
             "agents.options",
             &params,
             ReplyKind::AgentOptions,
-            Pending::AgentOptions { generation },
+            Pending::AgentOptions {
+                generation,
+                prepared: prepare,
+            },
         );
     }
 
-    /// Changes one option of the new conversation. Dependent options reload for the choice.
+    /// Shows the options the form asked for. A new model counts once the answer has it in use;
+    /// until then, and when it is refused, the form keeps the options it had.
+    fn on_agent_options(&mut self, prepared: bool, result: Result<Reply, Failure>) {
+        self.new_thread.loading = false;
+        let change = self.new_thread.model_change.take();
+        let mut answer = match result {
+            Ok(Reply::AgentOptions(answer)) => answer,
+            Err(failure) => {
+                let text = if change.is_some() {
+                    trf!(
+                        "模型没有切换：{failure}",
+                        "The model was not changed: {failure}"
+                    )
+                } else {
+                    trf!(
+                        "没能加载选项：{failure}",
+                        "Could not load options: {failure}"
+                    )
+                };
+                self.notify(NoticeKind::Error, text);
+                return;
+            }
+            Ok(_) => return,
+        };
+        if let Some((option_id, value)) = change {
+            let in_use = !answer.needs_session
+                && answer
+                    .options
+                    .iter()
+                    .any(|option| option.id == option_id && option.current_value == value);
+            if !in_use && !prepared {
+                // The host answers from what it has stored. An agent that reports its options
+                // per session has nothing stored for a model nobody used here, so it is asked.
+                self.new_thread.model_change = Some((option_id, value));
+                self.load_new_options(true);
+                return;
+            }
+            if !in_use {
+                self.notify(
+                    NoticeKind::Info,
+                    tr!(
+                        "智能体没有换用这个模型，仍使用原来的模型。",
+                        "The agent did not switch to this model and keeps the previous one."
+                    ),
+                );
+                return;
+            }
+            // A thinking level belongs to the model it was chosen for.
+            self.new_thread.selected.retain(|id, _| {
+                answer.options.iter().any(|option| {
+                    option.id == *id && option.category != ConfigCategory::ThoughtLevel
+                })
+            });
+            self.new_thread.selected.insert(option_id, value);
+        }
+        self.new_thread.selected.retain(|id, value| {
+            let offered = answer.options.iter_mut().find(|option| {
+                option.id == *id && option.choices.iter().any(|choice| choice.value == *value)
+            });
+            if let Some(option) = offered {
+                option.current_value.clone_from(value);
+                true
+            } else {
+                false
+            }
+        });
+        self.new_thread.options = Some(answer);
+    }
+
+    /// Changes one option of the new conversation. A model loads the options that depend on it;
+    /// every other choice applies at once.
     pub fn set_new_option(
         &mut self,
         option_id: &str,
@@ -3411,8 +3590,13 @@ impl Session {
         let option = self
             .new_thread
             .options
-            .as_ref()
-            .and_then(|options| options.options.iter().find(|option| option.id == option_id))
+            .as_mut()
+            .and_then(|options| {
+                options
+                    .options
+                    .iter_mut()
+                    .find(|option| option.id == option_id)
+            })
             .ok_or(Refusal::UnknownOption)?;
         let choice = option
             .choices
@@ -3422,19 +3606,19 @@ impl Session {
         if choice.danger && !confirmed {
             return Err(Refusal::NeedsConfirmation);
         }
-        if option.category == arco_proto::ConfigCategory::Model {
-            self.new_thread.selected.retain(|id, _| {
-                self.new_thread.options.as_ref().is_some_and(|opts| {
-                    opts.options.iter().any(|o| {
-                        &o.id == id && o.category != arco_proto::ConfigCategory::ThoughtLevel
-                    })
-                })
-            });
+        if option.current_value == value {
+            return Ok(());
         }
-        self.new_thread
-            .selected
-            .insert(option_id.to_owned(), value.to_owned());
-        self.load_new_options(false);
+        if option.category == ConfigCategory::Model {
+            self.new_thread.model_change = Some((option_id.to_owned(), value.to_owned()));
+            self.load_new_options(false);
+        } else {
+            option.current_value = value.to_owned();
+            self.new_thread
+                .selected
+                .insert(option_id.to_owned(), value.to_owned());
+            self.touch();
+        }
         Ok(())
     }
 
@@ -3452,10 +3636,10 @@ impl Session {
         let (Some(cwd), Some(agent_id)) = (form.cwd.clone(), form.agent_id.clone()) else {
             return Err(Refusal::NoAgent);
         };
-        if form.loading && !form.selected.is_empty() {
+        if form.model_change.is_some() {
             return Err(Refusal::Busy);
         }
-        let options = form.confirmed.clone();
+        let options = form.selected.clone();
         let key = new_thread_key(&cwd);
         if let Some(draft) = self.drafts.get(&key) {
             self.check_images(draft, &agent_id)?;
@@ -3509,6 +3693,7 @@ impl Session {
         let params = WorkspaceFileParams {
             cwd: cwd.to_owned(),
             path: dir.to_owned(),
+            edge: None,
         };
         self.request(
             "workspace.listFiles",
@@ -3545,63 +3730,6 @@ impl Session {
             ReplyKind::GitStatus,
             Pending::GitStatus { generation },
         );
-    }
-
-    /// Keep at most two file reads in flight. Offscreen replies free their slot on the next draw.
-    pub fn wants_chat_pictures(&self, paths: &[String]) -> bool {
-        self.thread.as_ref().is_some_and(|t| {
-            !t.loading
-                && self.ready().is_ok()
-                && t.picture_slots() > 0
-                && paths
-                    .iter()
-                    .take(CHAT_PICTURES)
-                    .any(|p| !t.pictures.contains_key(p) && crate::media::relative_image(p))
-        })
-    }
-
-    pub fn load_chat_pictures(&mut self, thread_id: &str, cwd: &str, paths: &[String]) {
-        if !self.wants_chat_pictures(paths) {
-            return;
-        }
-        let Some(thread) = self.thread.as_mut().filter(|t| {
-            t.id == thread_id && t.summary.as_ref().and_then(|s| s.cwd.as_deref()) == Some(cwd)
-        }) else {
-            return;
-        };
-        let generation = thread.generation;
-        let visible = &paths[..paths.len().min(CHAT_PICTURES)];
-        thread
-            .pictures
-            .retain(|p, v| visible.contains(p) || matches!(v, ChatPicture::Loading));
-        let mut slots = thread.picture_slots();
-        let mut requests = Vec::new();
-        for path in visible {
-            if slots > 0
-                && !thread.pictures.contains_key(path)
-                && crate::media::relative_image(path)
-            {
-                thread.pictures.insert(path.clone(), ChatPicture::Loading);
-                requests.push(path.clone());
-                slots -= 1;
-            }
-        }
-        for path in requests {
-            let params = WorkspaceFileParams {
-                cwd: cwd.to_owned(),
-                path: path.clone(),
-            };
-            self.request(
-                "workspace.readFile",
-                &params,
-                ReplyKind::File,
-                Pending::ChatPicture {
-                    generation,
-                    cwd: cwd.to_owned(),
-                    path,
-                },
-            );
-        }
     }
 
     /// Shows a read-only preview of a file in the browsed project.
@@ -3643,9 +3771,11 @@ impl Session {
             };
             self.request("workspace.gitDiff", &params, ReplyKind::GitDiff, pending);
         } else {
+            let picture = crate::media::image_mime(path).is_some();
             let params = WorkspaceFileParams {
                 cwd,
                 path: path.to_owned(),
+                edge: picture.then_some(crate::media::FULL_SIDE),
             };
             self.request("workspace.readFile", &params, ReplyKind::File, pending);
         }
@@ -3677,9 +3807,25 @@ impl Session {
 
 #[path = "session_work.rs"]
 mod work;
+
+#[path = "session_usage.rs"]
+mod tokens;
+
+#[path = "session_download.rs"]
+mod download;
+pub use download::{Download, exchange_folder, file_name};
+
+#[path = "session_workflows.rs"]
+mod flows;
+pub use flows::StepAction;
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+#[path = "pictures.rs"]
+mod pictures;
+use pictures::Pictures;
+pub use pictures::{ChatPicture, PictureKey};
 
 #[path = "thread_ops.rs"]
 mod thread_ops;
@@ -3802,7 +3948,12 @@ fn validate_resolution(body: &RequestBody, resolution: &RequestResolution) -> Re
                 return Err(Refusal::UnknownOption);
             }
             for question in questions {
-                let values = answers.get(&question.id).ok_or(Refusal::Incomplete)?;
+                let Some(values) = answers.get(&question.id) else {
+                    if question.optional {
+                        continue;
+                    }
+                    return Err(Refusal::Incomplete);
+                };
                 let choices = values
                     .iter()
                     .filter(|value| {

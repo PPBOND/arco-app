@@ -23,6 +23,7 @@ fn info() -> AppInfo {
         home_dir: "C:/Users/me".into(),
         data_dir: "C:/Users/me/.arco".into(),
         remote_client: true,
+        content_connections: false,
     }
 }
 
@@ -84,6 +85,7 @@ fn summary(id: &str, cwd: &str) -> ThreadSummary {
         pinned: false,
         internal: false,
         unseen_failure_id: None,
+        can_accept_direct_input: None,
     }
 }
 
@@ -93,132 +95,6 @@ fn project(path: &str, hidden: bool) -> Project {
         "hidden": hidden, "threadCount": 1, "lastActivityAt": 1
     }))
     .unwrap()
-}
-
-fn workflow(id: &str, path: &str) -> Value {
-    json!({
-        "id": id,
-        "cwd": path,
-        "status": "running",
-        "template": {
-            "name": "Review",
-            "steps": [
-                {"id": "review", "title": "  "},
-                {"id": "approve", "title": "Approve changes"}
-            ]
-        },
-        "steps": [
-            {"stepId": "approve", "status": "pending", "threadId": null},
-            {"stepId": "review", "status": "done", "threadId": "session-1"}
-        ],
-        "ignoredField": 7
-    })
-}
-
-fn workflows_reply(runs: Vec<Value>, next: Option<&str>) -> Result<Reply, Failure> {
-    let raw = serde_json::value::to_raw_value(&json!({"runs": runs, "nextBefore": next})).unwrap();
-    crate::rpc::decode(ReplyKind::Work(WorkKind::Workflows), Some(&raw))
-}
-
-#[test]
-fn workflow_progress_uses_only_explicit_project_pages() {
-    let mut session = ready();
-    session.projects = vec![project("/mine", false), project("/other", false)];
-    assert!(sent(&mut session).is_empty());
-
-    session.show_workflows("/mine");
-    let (first, params) = only(&mut session, "workflows.list");
-    assert_eq!(params["projectPath"], "/mine");
-    assert_eq!(params["limit"], WORKFLOW_PAGE);
-    assert!(params["beforeId"].is_null());
-    reply(
-        &mut session,
-        first,
-        workflows_reply(
-            vec![workflow("new", "/mine"), workflow("foreign", "/other")],
-            Some("new"),
-        ),
-    );
-    let shown = &session.workbench.workflows;
-    assert_eq!(shown.runs.len(), 1);
-    assert_eq!(shown.runs[0].steps.len(), 2);
-    assert_eq!(shown.runs[0].steps[0].title, "review");
-    assert_eq!(shown.runs[0].steps[0].thread_id.as_deref(), Some("session-1"));
-    assert_eq!(shown.runs[0].steps[1].thread_id, None);
-    assert!(sent(&mut session).is_empty());
-
-    session.more_workflows();
-    let (older, params) = only(&mut session, "workflows.list");
-    assert_eq!(params["beforeId"], "new");
-    reply(
-        &mut session,
-        older,
-        workflows_reply(vec![workflow("new", "/mine"), workflow("old", "/mine")], None),
-    );
-    let ids: Vec<_> = session.workbench.workflows.runs.iter().map(|run| run.id.as_str()).collect();
-    assert_eq!(ids, ["new", "old"]);
-    assert!(session.workbench.workflows.next_before.is_none());
-
-    session.refresh_workflows();
-    let (refresh, _) = only(&mut session, "workflows.list");
-    session.show_workflows("/other");
-    let (other, params) = only(&mut session, "workflows.list");
-    assert_eq!(params["projectPath"], "/other");
-    reply(&mut session, refresh, workflows_reply(vec![workflow("late", "/mine")], None));
-    assert_eq!(session.workbench.workflows.request, Some(other));
-    assert!(session.workbench.workflows.runs.is_empty());
-    reply(&mut session, other, workflows_reply(vec![workflow("other", "/other")], None));
-    assert_eq!(session.workbench.workflows.runs[0].id, "other");
-
-    session.refresh_workflows();
-    session.close_workflows();
-    assert!(sent(&mut session).is_empty(), "the closed sheet's queued request was dropped");
-    assert!(session.workbench.workflows.project.is_none());
-}
-
-#[test]
-fn workflow_progress_reports_unsupported_and_unanswered_requests_in_the_view() {
-    let mut session = ready();
-    session.projects.push(project("/mine", false));
-    session.show_workflows("/mine");
-    let (legacy, _) = only(&mut session, "workflows.list");
-    reply(
-        &mut session,
-        legacy,
-        Err(Failure::Rpc {
-            code: ErrorCode::NotFound,
-            message: "Unknown RPC method: workflows.list".into(),
-        }),
-    );
-    assert_eq!(
-        session.workbench.workflows.error.as_deref(),
-        Some(tr!(
-            "这台主机暂不支持查看工作流进度。",
-            "This host does not support workflow progress."
-        )),
-    );
-    assert!(session.take_notices().is_empty());
-
-    session.refresh_workflows();
-    let (slow, _) = only(&mut session, "workflows.list");
-    session.workflows_timed_out(slow);
-    assert!(session.workbench.workflows.error.is_some());
-    assert!(session.workbench.workflows.request.is_none());
-    assert!(session.take_notices().is_empty());
-    reply(&mut session, slow, workflows_reply(vec![workflow("late", "/mine")], None));
-    assert!(session.workbench.workflows.runs.is_empty());
-
-    session.refresh_workflows();
-    let (offline, _) = only(&mut session, "workflows.list");
-    session.on_net(NetEvent::Offline {
-        reason: "gone".into(),
-        retry_in: std::time::Duration::from_secs(1),
-    });
-    assert!(session.workbench.workflows.request.is_none());
-    let error = Refusal::Offline.to_string();
-    assert_eq!(session.workbench.workflows.error.as_deref(), Some(error.as_str()));
-    assert!(!session.pending.contains_key(&offline));
-    assert!(sent(&mut session).is_empty());
 }
 
 fn hit(id: &str, cwd: &str) -> SearchHit {
@@ -925,7 +801,7 @@ fn project_changes_update_the_project_and_hide_its_conversations() {
 
     session.archive_project_threads("/w").unwrap();
     let (id, params) = only(&mut session, "projects.archiveThreads");
-    assert_eq!(params, json!({"path": "/w"}));
+    assert_eq!(params, json!({"path": "/w", "create": null}));
     reply(&mut session, id, work(WorkReply::ArchivedProject(2)));
     let notices = session.take_notices();
     assert!(notices.iter().any(|n| n.text == "已归档 2 个会话。"));
@@ -1108,7 +984,7 @@ fn the_folder_picker_lists_folders_and_the_worktrees_of_its_opening() {
     let requests = sent(&mut session);
     let methods: Vec<_> = requests.iter().map(|(_, m, _)| m.as_str()).collect();
     assert_eq!(methods, ["fs.list", "workspace.worktrees"]);
-    assert_eq!(requests[0].2, json!({"path": "/w"}));
+    assert_eq!(requests[0].2, json!({"path": "/w", "folders": null}));
     assert_eq!(requests[1].2, json!({"cwd": "/w"}));
     let (first, worktrees) = (requests[0].0, requests[1].0);
     session.browse_folders("/w/src");
@@ -1187,7 +1063,7 @@ fn a_worktree_outside_the_projects_is_refused_before_it_replaces_the_form() {
     // Opening a worktree lists it first, and the host refuses one outside its projects.
     session.browse_folders("/feature");
     let (id, params) = only(&mut session, "fs.list");
-    assert_eq!(params, json!({"path": "/feature"}));
+    assert_eq!(params, json!({"path": "/feature", "folders": null}));
     reply(
         &mut session,
         id,
@@ -1272,4 +1148,143 @@ fn the_device_view_shows_this_phone_only() {
     let device = session.workbench.device.device.as_ref().unwrap();
     assert_eq!(device.name, "Phone");
     assert!(!session.workbench.device.loading);
+}
+
+#[test]
+fn a_folder_beside_the_last_project_can_become_one() {
+    let mut session = ready();
+    let mut late = project("C:\\code\\arco", false);
+    late.last_activity_at = Some(9);
+    session.projects = vec![project("/old", false), late];
+    session.open_folders_to_add();
+    // Only the folders are asked for, and no worktrees of a repository.
+    let (id, params) = only(&mut session, "fs.list");
+    assert_eq!(params, json!({"path": "C:\\code", "folders": true}));
+    reply(
+        &mut session,
+        id,
+        work(WorkReply::Folders(listing("C:\\code"))),
+    );
+
+    assert_eq!(
+        session.add_project("C:\\code", Some("  ")),
+        Err(Refusal::Empty)
+    );
+    session.add_project("C:\\code", Some(" new ")).unwrap();
+    assert_eq!(session.add_project("C:\\code", None), Err(Refusal::Busy));
+    let (id, params) = only(&mut session, "projects.add");
+    assert_eq!(params, json!({"path": "C:\\code", "create": "new"}));
+    let added = Box::new(project("C:\\code\\new", false));
+    reply(&mut session, id, work(WorkReply::Project(added)));
+    assert_eq!(session.projects.len(), 3);
+    assert_eq!(
+        session.take_added_project().as_deref(),
+        Some("C:\\code\\new")
+    );
+    assert_eq!(session.take_added_project(), None);
+    assert!(session.take_notices()[0].text.contains("已添加项目"));
+    // The lists are read again for conversations that were there before.
+    assert!(
+        sent(&mut session)
+            .iter()
+            .any(|(_, method, _)| method == "threads.list")
+    );
+
+    // A refused folder says why and can be tried again.
+    session.add_project("C:\\", None).unwrap();
+    let (id, _) = only(&mut session, "projects.add");
+    reply(
+        &mut session,
+        id,
+        Err(super::super::tests::rpc_error(ErrorCode::Unauthorized)),
+    );
+    assert_eq!(session.take_notices()[0].kind, NoticeKind::Error);
+    assert!(session.add_project("C:\\code", None).is_ok());
+}
+
+#[test]
+fn the_picker_for_a_project_starts_at_a_root_or_at_home() {
+    let starts = |projects: Vec<Project>| {
+        let mut session = ready();
+        session.projects = projects;
+        session.open_folders_to_add();
+        only(&mut session, "fs.list").1["path"].clone()
+    };
+    assert_eq!(starts(vec![project("D:/work", false)]), "D:/");
+    assert_eq!(starts(vec![project("/work", false)]), "/");
+    assert_eq!(starts(vec![project("/home/me/work/", false)]), "/home/me");
+    assert_eq!(starts(Vec::new()), Value::Null);
+}
+
+#[test]
+fn a_change_to_many_conversations_goes_out_a_few_at_a_time_and_reports_once() {
+    let mut session = ready();
+    session.take_notices();
+    sent(&mut session);
+    let ids: Vec<String> = (0..9).map(|index| format!("codex:{index}")).collect();
+    session.change_threads(ids, BulkChange::Archive).unwrap();
+    assert_eq!(
+        session.change_threads(vec!["x".into()], BulkChange::Delete),
+        Err(Refusal::Busy)
+    );
+    let first = sent(&mut session);
+    assert_eq!(first.len(), 6);
+    assert_eq!(first[0].2["archived"], true);
+    // Every answer makes room for the next one.
+    reply(&mut session, first[0].0, Ok(Reply::Empty));
+    let next = sent(&mut session);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].2["threadId"], "codex:6");
+    for (id, ..) in first[1..].iter().chain(&next) {
+        reply(&mut session, *id, Ok(Reply::Empty));
+    }
+    assert!(session.take_notices().is_empty(), "nothing before the end");
+    let last = sent(&mut session);
+    assert_eq!(last.len(), 2);
+    reply(&mut session, last[0].0, Ok(Reply::Empty));
+    let busy = super::super::tests::rpc_error(ErrorCode::Busy);
+    reply(&mut session, last[1].0, Err(busy));
+    let notices = session.take_notices();
+    assert_eq!(notices.len(), 2);
+    assert!(notices[0].text.starts_with("已归档 8 个会话"));
+    assert_eq!(notices[1].kind, NoticeKind::Error);
+    assert!(notices[1].text.starts_with("1 个会话没有完成"));
+    assert!(session.workbench.changing.is_empty());
+
+    // A conversation changed by itself still says so by itself.
+    session.archive_thread("codex:1", true).unwrap();
+    let (id, _) = only(&mut session, "threads.update");
+    session
+        .change_threads(vec!["codex:2".into()], BulkChange::Delete)
+        .unwrap();
+    reply(
+        &mut session,
+        id,
+        Err(super::super::tests::rpc_error(ErrorCode::Busy)),
+    );
+    assert!(session.take_notices()[0].text.starts_with("没能归档"));
+}
+
+#[test]
+fn a_lost_connection_ends_a_change_to_many_conversations() {
+    let mut session = ready();
+    let ids: Vec<String> = (0..20).map(|index| format!("codex:{index}")).collect();
+    session.change_threads(ids, BulkChange::Pin(true)).unwrap();
+    session.take_notices();
+    session.on_net(NetEvent::Offline {
+        reason: "gone".into(),
+        retry_in: std::time::Duration::from_secs(1),
+    });
+    let mut notices = session.take_notices();
+    for (id, ..) in sent(&mut session) {
+        reply(&mut session, id, Err(Failure::NotSent));
+    }
+    notices.extend(session.take_notices());
+    let told: Vec<_> = notices
+        .iter()
+        .filter(|n| n.text.contains("没有完成"))
+        .collect();
+    assert_eq!(told.len(), 1, "{notices:?}");
+    assert!(told[0].text.starts_with("20 个会话"));
+    assert!(session.workbench.bulk.is_none());
 }

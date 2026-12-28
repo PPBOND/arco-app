@@ -10,8 +10,8 @@ use arco_proto::rpc::{
 
 use super::*;
 use crate::workbench::{
-    ARCHIVED_PAGE, BLAME_LINES, LOG_PAGE, SCOPED_SEARCH_LIMIT, SEARCH_LIMIT, WORKFLOW_PAGE,
-    WorkKind, WorkReply, Workflows,
+    ARCHIVED_PAGE, BLAME_LINES, Bulk, BulkChange, LOG_PAGE, SCOPED_SEARCH_LIMIT, SEARCH_LIMIT,
+    WorkKind, WorkReply,
 };
 
 /// What a reply of this module answers.
@@ -31,10 +31,7 @@ pub(super) enum WorkPending {
         path: String,
         change: Change,
     },
-    Workflows {
-        id: u64,
-        before: Option<String>,
-    },
+    AddProject,
     Folders {
         generation: u64,
     },
@@ -297,6 +294,7 @@ impl Session {
             thread_id: thread_id.to_owned(),
             deleted: true,
             purge: None,
+            force: None,
         };
         let pending = WorkPending::Thread {
             thread_id: thread_id.to_owned(),
@@ -333,11 +331,115 @@ impl Session {
         Ok(())
     }
 
+    /// Makes the same change to several conversations, a few at a time, and says once at the end how
+    /// it went.
+    pub fn change_threads(
+        &mut self,
+        thread_ids: Vec<String>,
+        change: BulkChange,
+    ) -> Result<(), Refusal> {
+        self.ready()?;
+        if self.workbench.bulk.is_some() {
+            return Err(Refusal::Busy);
+        }
+        self.workbench.bulk = Some(Bulk {
+            change,
+            waiting: thread_ids.into(),
+            running: HashSet::new(),
+            done: 0,
+            failed: 0,
+            reason: None,
+        });
+        self.advance_bulk();
+        Ok(())
+    }
+
+    fn advance_bulk(&mut self) {
+        const AT_ONCE: usize = 6;
+        while let Some(bulk) = self.workbench.bulk.as_mut() {
+            if bulk.running.len() >= AT_ONCE {
+                return;
+            }
+            let Some(id) = bulk.waiting.pop_front() else {
+                break;
+            };
+            bulk.running.insert(id.clone());
+            let asked = match bulk.change {
+                BulkChange::Archive => self.archive_thread(&id, true),
+                BulkChange::Pin(pinned) => self.pin_thread(&id, pinned),
+                BulkChange::Delete => self.delete_thread(&id),
+            };
+            if let Err(refusal) = asked {
+                self.bulk_answered(&id, Some(refusal.to_string()));
+            }
+        }
+        let over = |bulk: &mut Bulk| bulk.running.is_empty();
+        let Some(bulk) = self.workbench.bulk.take_if(over) else {
+            return;
+        };
+        let done = bulk.done;
+        if done > 0 {
+            let text = match bulk.change {
+                BulkChange::Archive => trf!(
+                    "已归档 {done} 个会话，可在“已归档会话”里恢复。",
+                    "Archived {done}. Restore them from Archived conversations."
+                ),
+                BulkChange::Pin(true) => trf!("已置顶 {done} 个会话。", "Pinned {done}."),
+                BulkChange::Pin(false) => trf!("已取消置顶 {done} 个会话。", "Unpinned {done}."),
+                BulkChange::Delete => trf!("已删除 {done} 个会话。", "Deleted {done}."),
+            };
+            self.notify(NoticeKind::Info, text);
+        }
+        if let Some(reason) = bulk.reason {
+            let text = trf!(
+                "{} 个会话没有完成：{reason}",
+                "{} did not work: {reason}",
+                bulk.failed
+            );
+            self.notify(NoticeKind::Error, text);
+        }
+    }
+
+    /// Notes the answer for a conversation of the bulk change, with why it failed if it did. False
+    /// for a conversation changed by itself.
+    fn bulk_answered(&mut self, thread_id: &str, failure: Option<String>) -> bool {
+        let Some(bulk) = self.workbench.bulk.as_mut() else {
+            return false;
+        };
+        if !bulk.running.remove(thread_id) {
+            return false;
+        }
+        match failure {
+            None => bulk.done += 1,
+            Some(reason) => {
+                bulk.failed += 1;
+                bulk.reason.get_or_insert(reason);
+            }
+        }
+        true
+    }
+
     fn on_thread_change(
         &mut self,
         thread_id: &str,
         change: Change,
         result: Result<Reply, Failure>,
+    ) {
+        let failure = result.as_ref().err().map(ToString::to_string);
+        let bulk = self.bulk_answered(thread_id, failure);
+        self.settle_thread_change(thread_id, change, result, bulk);
+        if bulk {
+            self.advance_bulk();
+        }
+    }
+
+    /// Takes over what the host answered to a change. `quiet` leaves saying so to the caller.
+    fn settle_thread_change(
+        &mut self,
+        thread_id: &str,
+        change: Change,
+        result: Result<Reply, Failure>,
+        quiet: bool,
     ) {
         self.workbench.changing.remove(thread_id);
         match result {
@@ -358,7 +460,7 @@ impl Session {
                         return;
                     }
                 }
-                if let Some(text) = change.done() {
+                if let Some(text) = change.done().filter(|_| !quiet) {
                     self.notify(NoticeKind::Info, text);
                 }
             }
@@ -366,8 +468,10 @@ impl Session {
                 if change == Change::Delete {
                     self.workbench.settled_deletes.remove(thread_id);
                 }
-                let text = change.failed(&failure);
-                self.notify(NoticeKind::Error, text);
+                if !quiet {
+                    let text = change.failed(&failure);
+                    self.notify(NoticeKind::Error, text);
+                }
             }
         }
     }
@@ -551,6 +655,7 @@ impl Session {
         }
         let params = ProjectAddParams {
             path: path.to_owned(),
+            create: None,
         };
         let pending = WorkPending::Project {
             path: path.to_owned(),
@@ -563,6 +668,67 @@ impl Session {
             pending,
         );
         Ok(())
+    }
+
+    /// Makes a folder of the computer a project, or a new folder of the name `create` in it.
+    pub fn add_project(&mut self, path: &str, create: Option<&str>) -> Result<(), Refusal> {
+        self.ready()?;
+        let create = create.map(str::trim);
+        if create.is_some_and(str::is_empty) {
+            return Err(Refusal::Empty);
+        }
+        if std::mem::replace(&mut self.workbench.adding_project, true) {
+            return Err(Refusal::Busy);
+        }
+        let params = ProjectAddParams {
+            path: path.to_owned(),
+            create: create.map(str::to_owned),
+        };
+        self.work_request(
+            "projects.add",
+            &params,
+            Self::work_reply(WorkKind::Project),
+            WorkPending::AddProject,
+        );
+        Ok(())
+    }
+
+    fn on_project_added(&mut self, result: Result<Reply, Failure>) {
+        self.workbench.adding_project = false;
+        let project = match result {
+            Ok(Reply::Work(reply)) => match *reply {
+                WorkReply::Project(project) => *project,
+                _ => return,
+            },
+            Ok(_) => return,
+            Err(failure) => {
+                let text = trf!(
+                    "没能添加项目：{failure}",
+                    "Could not add the project: {failure}"
+                );
+                self.notify(NoticeKind::Error, text);
+                return;
+            }
+        };
+        let name = project.name.clone();
+        self.workbench.added_project = Some(project.path.clone());
+        match self
+            .projects
+            .iter_mut()
+            .find(|known| known.path == project.path)
+        {
+            Some(known) => *known = project,
+            None => self.projects.push(project),
+        }
+        // Conversations that an agent already had there show up with the lists.
+        self.refresh();
+        let text = trf!("已添加项目“{name}”", "Added the project \"{name}\"");
+        self.notify(NoticeKind::Info, text);
+    }
+
+    /// The path of the project that [`Self::add_project`] added, once.
+    pub fn take_added_project(&mut self) -> Option<String> {
+        self.workbench.added_project.take()
     }
 
     fn on_project_change(&mut self, path: &str, change: Change, result: Result<Reply, Failure>) {
@@ -601,7 +767,11 @@ impl Session {
             ),
             WorkReply::ArchivedProject(count) => self.notify(
                 NoticeKind::Info,
-                trf!("已归档 {count} 个会话。", "Archived {count} conversations."),
+                if count == 1 {
+                    tr!("已归档 1 个会话。", "Archived 1 conversation.").to_owned()
+                } else {
+                    trf!("已归档 {count} 个会话。", "Archived {count} conversations.")
+                },
             ),
             _ => {}
         }
@@ -635,10 +805,15 @@ impl Session {
     /// Lists a folder for the new conversation's working folder. A paired device may only
     /// list folders inside projects the host knows.
     pub fn browse_folders(&mut self, path: &str) {
+        self.list_folders(Some(path.to_owned()));
+    }
+
+    /// Lists a folder, or the user's own one on the computer when none is given.
+    fn list_folders(&mut self, path: Option<String>) {
         let online = self.ready().is_ok();
         let folders = &mut self.workbench.folders;
         folders.generation += 1;
-        folders.path = Some(path.to_owned());
+        folders.path.clone_from(&path);
         folders.error = None;
         if !online {
             folders.loading = false;
@@ -649,7 +824,8 @@ impl Session {
         folders.loading = true;
         let generation = folders.generation;
         let params = FsListParams {
-            path: Some(path.to_owned()),
+            path,
+            folders: folders.adding.then_some(true),
         };
         self.work_request(
             "fs.list",
@@ -680,6 +856,29 @@ impl Session {
                 WorkPending::Worktrees { opened },
             );
         }
+    }
+
+    /// Opens the folder picker to choose a folder that becomes a project. It starts beside the
+    /// project worked in last.
+    pub fn open_folders_to_add(&mut self) {
+        let beside = self
+            .visible_projects()
+            .max_by_key(|project| project.last_activity_at)
+            .and_then(|project| {
+                let path = project.path.trim_end_matches(['/', '\\']);
+                let end = path.rfind(['/', '\\'])?;
+                // The parent of "C:/work" is the drive "C:/", and that of "/work" is "/".
+                let root = end == 0 || path[..end].ends_with(':');
+                Some(path[..end + usize::from(root)].to_owned())
+            });
+        let folders = &self.workbench.folders;
+        self.workbench.folders = crate::workbench::Folders {
+            generation: folders.generation,
+            opened: folders.opened + 1,
+            adding: true,
+            ..Default::default()
+        };
+        self.list_folders(beside);
     }
 
     // --- Git history ---------------------------------------------------------------------
@@ -924,86 +1123,6 @@ impl Session {
         self.touch();
     }
 
-    // --- workflow progress ---------------------------------------------------------------
-
-    pub fn show_workflows(&mut self, path: &str) {
-        self.close_workflows();
-        self.workbench.workflows.project = Some(path.to_owned());
-        self.refresh_workflows();
-    }
-
-    pub fn refresh_workflows(&mut self) {
-        self.request_workflows(None);
-    }
-
-    pub fn more_workflows(&mut self) {
-        if let Some(before) = self.workbench.workflows.next_before.clone() {
-            self.request_workflows(Some(before));
-        }
-    }
-
-    fn request_workflows(&mut self, before: Option<String>) {
-        let view = &self.workbench.workflows;
-        let Some(project) = view.project.as_ref() else {
-            return;
-        };
-        if view.request.is_some() {
-            return;
-        }
-        let error = if self.ready().is_err() {
-            Some(Refusal::Offline.to_string())
-        } else if !self.projects.iter().any(|entry| entry.path == *project && !entry.hidden) {
-            Some(tr!("这个项目已不在列表中。", "This project is no longer listed.").into())
-        } else {
-            None
-        };
-        if error.is_some() {
-            self.workbench.workflows.error = error;
-            self.touch();
-            return;
-        }
-
-        let params = serde_json::json!({
-            "projectPath": project,
-            "beforeId": before,
-            "limit": WORKFLOW_PAGE,
-        });
-        let id = self.next_id;
-        let view = &mut self.workbench.workflows;
-        view.request = Some(id);
-        view.error = None;
-        self.work_request(
-            "workflows.list",
-            &params,
-            Self::work_reply(WorkKind::Workflows),
-            WorkPending::Workflows { id, before },
-        );
-    }
-
-    pub fn close_workflows(&mut self) {
-        if let Some(id) = self.workbench.workflows.request {
-            self.pending.remove(&id);
-            self.outbox.retain(|outgoing| outgoing.id != id);
-        }
-        self.workbench.workflows = Workflows::default();
-        self.touch();
-    }
-
-    /// A host that does not answer this optional request must not leave the sheet loading.
-    pub fn workflows_timed_out(&mut self, id: u64) {
-        let view = &mut self.workbench.workflows;
-        if view.request == Some(id) {
-            self.pending.remove(&id);
-            self.outbox.retain(|outgoing| outgoing.id != id);
-            view.request = None;
-            view.error = Some(tr!(
-                "主机未返回工作流进度，可能尚未支持此功能。",
-                "The host did not answer. It may not support workflow progress."
-            ).into());
-            self.touch();
-        }
-    }
-
     // --- this phone ----------------------------------------------------------------------
 
     /// Asks the host how it lists this phone.
@@ -1031,6 +1150,7 @@ impl Session {
                 self.on_thread_change(&thread_id, change, result)
             }
             WorkPending::Project { path, change } => self.on_project_change(&path, change, result),
+            WorkPending::AddProject => self.on_project_added(result),
             WorkPending::Archived { generation } => {
                 if self.workbench.archived.generation == generation {
                     self.on_archived(result);
@@ -1069,30 +1189,6 @@ impl Session {
                     Ok(_) => {}
                 }
             }
-            WorkPending::Workflows { id, before } if work.workflows.request == Some(id) => {
-                let view = &mut work.workflows;
-                view.request = None;
-                match reply {
-                    Ok(WorkReply::Workflows(page)) => {
-                        view.add_page(page, before.as_deref());
-                    }
-                    Err(failure) if failure.code() == Some(ErrorCode::NotFound) => {
-                        view.error = Some(tr!(
-                            "这台主机暂不支持查看工作流进度。",
-                            "This host does not support workflow progress."
-                        ).into());
-                    }
-                    Err(Failure::Disconnected | Failure::NotSent) => {
-                        view.error = Some(Refusal::Offline.to_string());
-                    }
-                    _ => {
-                        view.error = Some(tr!(
-                            "无法读取工作流进度。",
-                            "Could not load workflow progress."
-                        ).into());
-                    }
-                }
-            }
             WorkPending::Folders { generation } if generation == work.folders.generation => {
                 work.folders.loading = false;
                 match reply {
@@ -1100,7 +1196,10 @@ impl Session {
                         work.folders.path = Some(listing.path.clone());
                         work.folders.listing = Some(listing);
                     }
-                    Err(failure) => work.folders.error = Some(folder_failure(&failure)),
+                    Err(failure) => {
+                        let adding = work.folders.adding;
+                        work.folders.error = Some(folder_failure(&failure, adding));
+                    }
                     Ok(_) => {}
                 }
             }
@@ -1161,9 +1260,9 @@ impl Session {
 /// Why the picker cannot open a folder. The host lists for a paired device, and starts its
 /// conversations in, only folders inside the computer's projects; a worktree beside the
 /// repository is one that needs adding as a project first.
-fn folder_failure(failure: &Failure) -> String {
+fn folder_failure(failure: &Failure, adding: bool) -> String {
     match failure.code() {
-        Some(ErrorCode::Unauthorized) => tr!(
+        Some(ErrorCode::Unauthorized) if !adding => tr!(
             "这个文件夹不在电脑上的项目里，不能在这里开始会话。请先在电脑上把它添加为项目。",
             "This folder is outside the computer's projects, so no conversation can start here. Add it as a project on the computer first."
         )

@@ -89,6 +89,23 @@ impl Timeline {
         timeline
     }
 
+    /// Keeps the requests the host names beside the page. One further back waits for its own page.
+    pub fn await_requests(&mut self, pending: Vec<Item>) {
+        for item in pending {
+            if !self.positions.contains_key(&item.id) {
+                self.detached.insert(item.id.clone(), item);
+            }
+        }
+    }
+
+    /// The agent waits for an answer to something in a page that is not loaded yet.
+    pub fn has_older_request(&self) -> bool {
+        self.has_more
+            && self.detached.values().any(|item| {
+                matches!(&item.kind, ItemKind::Request(request) if request.resolution.is_none())
+            })
+    }
+
     pub fn items(&self) -> &VecDeque<Item> {
         &self.items
     }

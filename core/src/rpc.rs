@@ -11,11 +11,11 @@ use arco_proto::{
     ConfigOption, Item, ItemKind, NoticeLevel, QueuedMessage, SlashCommand, ThreadEvent,
     ThreadSummary, ThreadUsage,
     rpc::{
-        AgentMentionsResult, AgentOptionsResult, AgentsResult, AppInfo, ErrorCode, FsEntry,
-        FsFindResult, GitDiffResult, GitStatusResult, OptionsResult, ProjectsResult, RelayActions,
-        RemoteStatus, RewindFilesResult, RpcError, ServerEvent, ThreadFindResult,
-        ThreadItemsResult, ThreadOpenResult, ThreadResult, ThreadSideQuestionResult,
-        ThreadsListResult, WorkspaceFileResult,
+        AgentMentionsResult, AgentOptionsResult, AgentsResult, AppInfo, ErrorCode,
+        FilePreviewContent, FsEntry, FsFindResult, GitDiffResult, GitStatusResult, OptionsResult,
+        ProjectsResult, RelayActions, RemoteStatus, RewindFilesResult, RpcError, ServerEvent,
+        ThreadFindResult, ThreadItemsResult, ThreadOpenResult, ThreadResult,
+        ThreadSideQuestionResult, ThreadsListResult, WorkspaceFileResult,
     },
 };
 use arco_relay_client::packet::{self, Kind};
@@ -43,6 +43,8 @@ pub enum ReplyKind {
     Options,
     Files,
     File,
+    /// `threads.readImage`.
+    Image,
     GitStatus,
     GitDiff,
     Remote,
@@ -50,7 +52,7 @@ pub enum ReplyKind {
     Work(crate::workbench::WorkKind),
     /// `threads.rewindFiles`.
     RewindFiles,
-    /// `threads.sideQuestion`.
+    /// `threads.sideChat`.
     SideAnswer,
     /// `threads.find`.
     Find,
@@ -76,6 +78,7 @@ pub enum Reply {
     Options(OptionsResult),
     Files(Vec<FsEntry>),
     File(Box<WorkspaceFileResult>),
+    Image(Box<FilePreviewContent>),
     GitStatus(GitStatusResult),
     GitDiff(Box<GitDiffResult>),
     Remote(RemoteStatus),
@@ -153,6 +156,8 @@ struct OpenPage {
     usage: ThreadUsage,
     #[serde(default)]
     queue: Vec<QueuedMessage>,
+    #[serde(default)]
+    pending_requests: Vec<Box<RawValue>>,
     /// The relay adds its approval guards beside the snapshot.
     #[serde(default)]
     incarnation: Option<String>,
@@ -169,9 +174,11 @@ impl OpenPage {
             turn_id: self.turn_id,
             pending_actions: decode_actions(&self.pending_actions),
         };
+        let decode = |items: Vec<Box<RawValue>>| items.iter().map(|raw| decode_item(raw)).collect();
         let snapshot = ThreadOpenResult {
             thread: self.thread,
-            items: self.items.iter().map(|raw| decode_item(raw)).collect(),
+            items: decode(self.items),
+            pending_requests: decode(self.pending_requests),
             has_more: self.has_more,
             seq: self.seq,
             options: self.options,
@@ -276,6 +283,7 @@ fn decode_body(kind: ReplyKind, raw: Source<'_>) -> Result<Reply, Failure> {
         ReplyKind::Options => Reply::Options(parse(raw)?),
         ReplyKind::Files => Reply::Files(parse(raw)?),
         ReplyKind::File => Reply::File(Box::new(parse(raw)?)),
+        ReplyKind::Image => Reply::Image(Box::new(parse(raw)?)),
         ReplyKind::GitStatus => Reply::GitStatus(parse(raw)?),
         ReplyKind::GitDiff => Reply::GitDiff(Box::new(parse(raw)?)),
         ReplyKind::Remote => Reply::Remote(parse(raw)?),

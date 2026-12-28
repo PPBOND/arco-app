@@ -30,6 +30,7 @@ fn info() -> AppInfo {
         home_dir: "C:/Users/me".into(),
         data_dir: "C:/Users/me/.arco".into(),
         remote_client: true,
+        content_connections: false,
     }
 }
 
@@ -59,6 +60,7 @@ fn agent(capabilities: AgentCapabilities) -> AgentInfo {
         kind: AgentKind::Acp,
         installed: true,
         path: None,
+        folder: None,
         version: None,
         auth: AgentAuth {
             state: AuthState::Ok,
@@ -66,6 +68,9 @@ fn agent(capabilities: AgentCapabilities) -> AgentInfo {
             account: None,
             provider: None,
             endpoint: None,
+            can_sign_out: false,
+            email: None,
+            services: Vec::new(),
         },
         capabilities,
         error: None,
@@ -98,6 +103,7 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         pinned: false,
         internal: false,
         unseen_failure_id: None,
+        can_accept_direct_input: None,
     }
 }
 
@@ -164,6 +170,7 @@ fn snapshot(items: Vec<Item>, thread: ThreadSummary, has_more: bool) -> ThreadOp
     ThreadOpenResult {
         thread,
         items,
+        pending_requests: Vec::new(),
         has_more,
         seq: 1,
         options: Vec::new(),
@@ -796,33 +803,41 @@ fn side_questions_keep_their_answers_beside_the_conversation() {
     // A running turn is no obstacle; the question goes exactly as typed.
     assert_eq!(session.ask_side("  "), Err(Refusal::Empty));
     session.ask_side(" Why? ").unwrap();
-    session.ask_side("And?").unwrap();
-    let requests = sent(&mut session);
+    let (id, params) = request(&sent(&mut session), "threads.sideChat");
     assert_eq!(
-        requests[0].2,
-        json!({"threadId": THREAD, "question": " Why? "})
+        params,
+        json!({
+            "threadId": THREAD, "chatId": 1, "question": " Why? ",
+            "follow": true, "requireExisting": false, "inference": {}
+        })
     );
+    // The agent takes one at a time.
+    assert_eq!(session.ask_side("And?"), Err(Refusal::Busy));
     reply(
         &mut session,
-        requests[1].0,
-        Err(rpc_error(ErrorCode::BadRequest)),
-    );
-    reply(
-        &mut session,
-        requests[0].0,
+        id,
         Ok(Reply::SideAnswer(ThreadSideQuestionResult {
             answer: "Because.".into(),
         })),
     );
+    // The next one goes on from it, and a question the computer refused ends nothing.
+    session.ask_side("And?").unwrap();
+    let (id, params) = request(&sent(&mut session), "threads.sideChat");
+    assert_eq!(params["chatId"], 1);
+    assert_eq!(params["requireExisting"], true);
+    reply(&mut session, id, Err(rpc_error(ErrorCode::BadRequest)));
     let entries = &ops(&session).side.entries;
     assert_eq!(entries[0].question, " Why? ");
     assert_eq!(entries[0].answer, Some(Ok("Because.".into())));
     assert!(matches!(entries[1].answer, Some(Err(_))));
 
-    // A cleared panel drops a late answer.
+    // A cleared panel drops a late answer, and the computer forgets the questions too.
     session.ask_side("Late?").unwrap();
-    let (id, _) = request(&sent(&mut session), "threads.sideQuestion");
+    let (id, params) = request(&sent(&mut session), "threads.sideChat");
+    assert_eq!(params["requireExisting"], true);
     session.clear_side();
+    let (_, params) = request(&sent(&mut session), "threads.closeSideChat");
+    assert_eq!(params, json!({"threadId": THREAD, "chatId": 1}));
     reply(
         &mut session,
         id,
@@ -839,6 +854,53 @@ fn side_questions_keep_their_answers_beside_the_conversation() {
         false,
     );
     assert_eq!(plain.ask_side("Why?"), Err(Refusal::Unsupported));
+}
+
+#[test]
+fn side_questions_start_over_once_the_computer_lost_the_earlier_ones() {
+    let mut session = viewing(history());
+    let asks = |session: &mut Session, question: &str| {
+        session.ask_side(question).unwrap();
+        let (id, params) = request(&sent(session), "threads.sideChat");
+        (
+            id,
+            params["chatId"].clone(),
+            params["requireExisting"].clone(),
+        )
+    };
+    let answer = || {
+        Ok(Reply::SideAnswer(ThreadSideQuestionResult {
+            answer: "Yes.".into(),
+        }))
+    };
+    let (id, chat, _) = asks(&mut session, "One?");
+    assert_eq!(chat, 1);
+    reply(&mut session, id, answer());
+    // The computer cannot go on with it: the next question starts another.
+    let (id, ..) = asks(&mut session, "Two?");
+    reply(&mut session, id, Err(rpc_error(ErrorCode::HistoryChanged)));
+    let (id, chat, existing) = asks(&mut session, "Three?");
+    assert_eq!((chat, existing), (json!(2), json!(false)));
+    reply(&mut session, id, answer());
+    // Nor does it outlive the connection.
+    session.on_net(NetEvent::Offline {
+        reason: "gone".into(),
+        retry_in: std::time::Duration::from_secs(1),
+    });
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
+    sent(&mut session);
+    let (_, chat, existing) = asks(&mut session, "Four?");
+    assert_eq!((chat, existing), (json!(3), json!(false)));
+    let starts: Vec<bool> = ops(&session)
+        .side
+        .entries
+        .iter()
+        .map(|entry| entry.starts)
+        .collect();
+    assert_eq!(starts, [true, false, true, true]);
 }
 
 #[test]
@@ -876,7 +938,7 @@ fn the_side_question_field_belongs_to_its_conversation() {
     sent(&mut session);
     session.ask_side(question).unwrap();
     assert_eq!(ops(&session).side.input, "");
-    let (_, params) = request(&sent(&mut session), "threads.sideQuestion");
+    let (_, params) = request(&sent(&mut session), "threads.sideChat");
     assert_eq!(params["question"], question);
     assert_eq!(ops(&session).side.entries[0].question, question);
 }
@@ -1153,6 +1215,96 @@ fn a_queue_entry_taken_back_stays_locked_until_the_queue_drops_it() {
     assert!(!session.thread.as_ref().unwrap().is_queue_busy("q1"));
     assert!(!ops(&session).restoring());
     assert_eq!(session.draft(THREAD).unwrap().text, "One");
+}
+
+/// The history with images in `u2`: one the page left out, a small one it has, and one more it left
+/// out.
+fn left_out_history() -> Vec<Item> {
+    let mut content = with_images("Second", 3);
+    for place in [1, 3] {
+        content[place] = ContentBlock::Image {
+            mime_type: "image/png".into(),
+            data: Some(String::new()),
+            uri: None,
+        };
+    }
+    let mut items = history();
+    items[3] = item("u2", 4, "t2", ItemKind::UserMessage { content });
+    items
+}
+
+fn original(data: &str) -> Result<Reply, Failure> {
+    let content = arco_proto::rpc::FilePreviewContent::Image {
+        mime_type: "image/jpeg".into(),
+        base64: data.into(),
+        full_size: None,
+    };
+    Ok(Reply::Image(Box::new(content)))
+}
+
+#[test]
+fn an_edit_reads_the_images_its_page_left_out_before_it_leaves() {
+    let mut session = viewing(left_out_history());
+    edit_now(&mut session, "u2").unwrap();
+    let reads = sent(&mut session);
+    assert_eq!(methods(&reads), ["threads.readImage"; 2]);
+    // The originals, not copies.
+    assert_eq!(
+        reads[0].2,
+        json!({"threadId": THREAD, "ordinal": 4, "index": 1, "edge": null})
+    );
+    assert_eq!(reads[1].2["index"], 3);
+    assert!(ops(&session).restoring());
+    assert_eq!(session.ask_edit("u1"), Err(Refusal::Busy));
+    reply(&mut session, reads[1].0, original("Mw=="));
+    assert!(sent(&mut session).is_empty());
+    reply(&mut session, reads[0].0, original("MQ=="));
+    let (id, params) = request(&sent(&mut session), "threads.rollback");
+    assert_eq!(params["beforeTurnId"], "t2");
+    reply(&mut session, id, Ok(Reply::Empty));
+    let draft = session.draft(THREAD).unwrap();
+    let images: Vec<_> = draft.images.iter().map(|image| &*image.data).collect();
+    assert_eq!(
+        (draft.text.as_str(), images),
+        ("Second", vec!["MQ==", "iVBORw==", "Mw=="])
+    );
+    assert!(notices(&mut session).is_empty());
+}
+
+#[test]
+fn an_edit_whose_images_cannot_be_read_changes_nothing() {
+    let mut session = viewing(left_out_history());
+    let start = |session: &mut Session| {
+        edit_now(session, "u2").unwrap();
+        let reads = sent(session);
+        (reads[0].0, reads[1].0)
+    };
+    let (first, second) = start(&mut session);
+    reply(&mut session, first, Err(Failure::Disconnected));
+    reply(&mut session, second, original("Mw=="));
+    assert!(sent(&mut session).is_empty());
+    assert!(!ops(&session).restoring());
+    assert_eq!(notices(&mut session).len(), 1);
+
+    // A turn that started meanwhile keeps its message.
+    let (first, second) = start(&mut session);
+    let running = summary(THREAD, ThreadStatus::Running);
+    thread_event(&mut session, 2, ThreadEvent::Summary { thread: running });
+    for read in [first, second] {
+        reply(&mut session, read, original("Mw=="));
+    }
+    assert!(sent(&mut session).is_empty());
+    assert_eq!(notices(&mut session)[0].1, Refusal::Running.to_string());
+
+    // So does one the user leaves before the images are here.
+    let mut session = viewing(left_out_history());
+    let (first, second) = start(&mut session);
+    reopen(&mut session, summary(THREAD, ThreadStatus::Idle));
+    for read in [first, second] {
+        reply(&mut session, read, original("Mw=="));
+    }
+    assert!(sent(&mut session).is_empty());
+    assert!(!ops(&session).restoring());
 }
 
 #[test]
@@ -1591,7 +1743,7 @@ fn a_conversation_opened_again_ignores_answers_to_the_earlier_opening() {
     session.open_find();
     session.find_text("First");
     let (find, _) = request(&sent(&mut session), "threads.find");
-    let (side, _) = request(&requests, "threads.sideQuestion");
+    let (side, _) = request(&requests, "threads.sideChat");
     reply(
         &mut session,
         side,

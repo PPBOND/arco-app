@@ -22,7 +22,9 @@ pub mod relay;
 pub mod rpc;
 pub mod session;
 pub mod timeline;
+pub mod usage;
 pub mod workbench;
+pub mod workflows;
 
 pub use arco_proto as proto;
 

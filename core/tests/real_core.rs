@@ -30,7 +30,10 @@ use arco_mobile_core::{
     pairing::{self, HostOrigin, PairFailure, PairRequest},
     proto::{ItemKind, RequestResolution, StopReason},
     random,
-    session::{Delivery, Draft, Link, Refusal, SendMode, Session, Target, new_thread_key},
+    session::{
+        ChatPicture, Delivery, Draft, Link, PictureKey, Refusal, SendMode, Session, Target,
+        new_thread_key,
+    },
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -965,7 +968,7 @@ fn paired_phone(fixture: &mut Fixture, desk: &mut Desk) -> (Phone, HostOrigin, S
 #[test]
 #[ignore = "needs ARCO_CORE_FIXTURE; see the module docs"]
 fn project_picture_round_trips_over_the_phone_connection() {
-    use arco_mobile_core::{media, session::ChatPicture};
+    use arco_mobile_core::media;
     let mut fixture = Fixture::start();
     let mut desk = Desk::connect(&fixture);
     let (mut phone, _, _) = paired_phone(&mut fixture, &mut desk);
@@ -987,29 +990,194 @@ fn project_picture_round_trips_over_the_phone_connection() {
     let assets = tempfile::Builder::new().prefix("build-").tempdir_in(&cwd).unwrap();
     let file = assets.path().join("share/chart.png");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let bytes = media::decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=").unwrap();
+    let bytes = picture_png(900, 600);
     std::fs::write(&file, &bytes).unwrap();
     let path = media::image_path(&cwd, &file.to_string_lossy().replace('\\', "/")).unwrap();
+    let key = PictureKey::Project(path);
     phone
         .session
-        .load_chat_pictures("fake:history", &cwd, std::slice::from_ref(&path));
+        .load_pictures("fake:history", Some(&cwd), std::slice::from_ref(&key));
     phone.until("project picture", |s| {
         !matches!(
-            s.thread.as_ref().unwrap().picture(&path),
+            s.thread.as_ref().unwrap().picture(&key),
             Some(ChatPicture::Loading)
         )
     });
-    let Some(ChatPicture::Ready { data, .. }) =
-        phone.session.thread.as_ref().unwrap().picture(&path)
+    let Some(ChatPicture::Ready {
+        data,
+        reduced: true,
+        ..
+    }) = phone.session.thread.as_ref().unwrap().picture(&key)
     else {
         panic!("project picture unavailable");
     };
-    assert!(media::decode(data).unwrap() == bytes);
+    let copy = media::decode(data).unwrap();
+    assert!(copy.starts_with(b"\xff\xd8\xff"));
+    assert!(copy.len() * 20 < bytes.len(), "{} bytes", copy.len());
     assert!(phone.session.files.preview.is_none());
 }
 
-/// Starts a conversation with `text`, approves the fake agent's request and waits for the turn
-/// to end, so the conversation is idle. Returns its ID.
+/// A picture without compression, as a PNG.
+fn picture_png(width: u32, height: u32) -> Vec<u8> {
+    let mut rows = Vec::new();
+    for y in 0..height {
+        rows.push(0);
+        rows.extend((0..width).flat_map(|x| [(x ^ y) as u8, x as u8, y as u8]));
+    }
+    let mut data = vec![0x78, 0x01];
+    let blocks = rows.chunks(65_535);
+    let last = blocks.len() - 1;
+    for (at, block) in blocks.enumerate() {
+        let len = block.len() as u16;
+        data.push(u8::from(at == last));
+        data.extend(len.to_le_bytes());
+        data.extend((!len).to_le_bytes());
+        data.extend(block);
+    }
+    let (a, b) = rows.iter().fold((1, 0), |(a, b), byte| {
+        let a = (a + u32::from(*byte)) % 65_521;
+        (a, (b + a) % 65_521)
+    });
+    data.extend((b << 16 | a).to_be_bytes());
+    let mut header = [width.to_be_bytes(), height.to_be_bytes()].concat();
+    header.extend([8, 2, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (kind, data) in [(b"IHDR", header), (b"IDAT", data), (b"IEND", Vec::new())] {
+        png.extend((data.len() as u32).to_be_bytes());
+        let start = png.len();
+        png.extend(kind);
+        png.extend(data);
+        let crc = png[start..].iter().fold(!0u32, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0xEDB8_8320 * (crc & 1))
+            })
+        });
+        png.extend((!crc).to_be_bytes());
+    }
+    png
+}
+
+/// The first message of the open conversation with an image that its page left out.
+fn left_out_image(session: &Session) -> Option<PictureKey> {
+    use arco_mobile_core::media;
+    let timeline = session.thread.as_ref()?.timeline.as_ref()?;
+    let item = timeline
+        .items()
+        .iter()
+        .find(|item| media::left_out_image(item, 0).is_some())?;
+    Some(PictureKey::Item {
+        item_id: item.id.clone(),
+        index: 0,
+    })
+}
+
+#[test]
+#[ignore = "needs ARCO_CORE_FIXTURE; see the module docs"]
+fn an_image_in_a_message_is_read_in_the_size_it_is_shown() {
+    use arco_mobile_core::media;
+    let mut fixture = Fixture::start();
+    let mut desk = Desk::connect(&fixture);
+    let (mut phone, _, _) = paired_phone(&mut fixture, &mut desk);
+    let workspace = phone
+        .session
+        .visible_projects()
+        .find(|project| project.name == "workspace")
+        .unwrap()
+        .path
+        .clone();
+    let original = picture_png(900, 600);
+    let draft = new_thread_key(&workspace);
+    phone
+        .session
+        .attach_image(&draft, "image/png", &original)
+        .unwrap();
+    let thread = finished_conversation(&mut phone, &workspace, "Look at a picture");
+    let open = |phone: &mut Phone| {
+        phone.session.open_thread(&thread);
+        phone.session.reopen_thread();
+        phone.until("the conversation", |session| {
+            session
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.writable())
+        });
+    };
+    open(&mut phone);
+    let key = left_out_image(&phone.session).expect("the page leaves the image out");
+    let load = |phone: &mut Phone| {
+        phone
+            .session
+            .load_pictures(&thread, Some(&workspace), std::slice::from_ref(&key));
+    };
+    let data = |picture: Option<&ChatPicture>| match picture {
+        Some(ChatPicture::Ready { data, reduced, .. }) => Some((data.clone(), *reduced)),
+        _ => None,
+    };
+    load(&mut phone);
+    phone.until("its small copy", |session| {
+        data(session.thread.as_ref().unwrap().picture(&key)).is_some()
+    });
+    let (copy, reduced) = data(phone.session.thread.as_ref().unwrap().picture(&key)).unwrap();
+    assert!(reduced);
+    assert!(copy.len() * 20 < original.len(), "{} bytes", copy.len());
+    assert!(media::decode(&copy).unwrap().starts_with(b"\xff\xd8\xff"));
+
+    phone.session.view_picture(key.clone());
+    phone.until("the picture in full", |session| {
+        let viewed = session.thread.as_ref().unwrap().viewed_picture(&key);
+        data(viewed).is_some_and(|(whole, _)| whole.len() > copy.len())
+    });
+    phone.session.close_picture();
+    let edges: Vec<_> = phone
+        .sent_params("threads.readImage")
+        .iter()
+        .map(|params| params["edge"].clone())
+        .collect();
+    assert_eq!(edges, [json!(media::THUMB_SIDE), json!(media::FULL_SIDE)]);
+
+    // A reload keeps the copy, so nothing is read again.
+    open(&mut phone);
+    assert_eq!(left_out_image(&phone.session).as_ref(), Some(&key));
+    assert!(!phone.session.wants_pictures(std::slice::from_ref(&key)));
+
+    // The event that brings a message leaves its image out as well.
+    phone
+        .session
+        .attach_image(&thread, "image/png", &original)
+        .unwrap();
+    phone
+        .session
+        .set_draft_text(&thread, "Finish queue fixture turn");
+    phone.session.send().unwrap();
+    phone.until("the second message", |session| {
+        let thread = session.thread.as_ref().unwrap();
+        let items = thread.timeline.as_ref().unwrap().items();
+        let left_out = |item: &&_| media::left_out_image(item, 0).is_some();
+        items.iter().filter(left_out).count() == 2 && !thread.is_active()
+    });
+
+    // An edit from the message reads the original first. This host then refuses it while the agent's
+    // background work runs: both messages stay and nothing comes back into the composer.
+    let PictureKey::Item { item_id, .. } = &key else {
+        unreachable!()
+    };
+    let edit = phone.session.ask_edit(item_id).unwrap();
+    phone.session.edit_from(&edit).unwrap();
+    phone.until("the refused edit", |session| {
+        !session.thread.as_ref().unwrap().ops.rolling_back
+    });
+    assert_eq!(phone.sent_params("threads.readImage").len(), 3);
+    assert_eq!(phone.sent_params("threads.rollback").len(), 1);
+    let draft = phone.session.draft(&thread);
+    assert!(draft.is_none_or(|draft| draft.text.is_empty() && draft.images.is_empty()));
+    let items = phone.session.thread.as_ref().unwrap();
+    let items = items.timeline.as_ref().unwrap().items();
+    let kept = |item: &&_| media::left_out_image(item, 0).is_some();
+    assert_eq!(items.iter().filter(kept).count(), 2);
+}
+
+/// Starts a conversation with `text` and what the draft has, approves the fake agent's request and
+/// waits for the turn to end, so the conversation is idle. Returns its ID.
 fn finished_conversation(phone: &mut Phone, workspace: &str, text: &str) -> String {
     phone.session.begin_new_thread(workspace);
     phone.until("agent options", |session| {
@@ -1386,7 +1554,6 @@ fn a_paired_phone_searches_manages_and_reads_git_history() {
     // What the phone leaves out is refused to a paired device by the host itself.
     let mut probe = Desk::connect_paired(&origin, &credential);
     for (method, params) in [
-        ("projects.add", json!({"path": workspace})),
         ("projects.remove", json!({"path": workspace})),
         ("workspace.createWorktree", json!({"cwd": workspace})),
         // The conversation ledger (budgets and metered spend) stays on the computer.
@@ -1484,6 +1651,21 @@ fn conversation_operations_reach_a_real_core() {
         ops(&phone.session).side.entries[0].answer,
         Some(Ok("Side answer: What happened?".into()))
     );
+    // The next one goes to the agent with the first and its answer. After clearing, one does not:
+    // this agent repeats all it is given.
+    let ask = |phone: &mut Phone, question: &str| {
+        phone.session.ask_side(question).unwrap();
+        phone.until("the next side answer", |session| {
+            !ops(session).side.is_answering()
+        });
+        let entry = ops(&phone.session).side.entries.last().unwrap();
+        entry.answer.clone().unwrap().expect("an answer")
+    };
+    let answer = ask(&mut phone, "And then?");
+    assert!(answer.contains("What happened?"), "{answer}");
+    assert!(answer.ends_with("And then?"), "{answer}");
+    phone.session.clear_side();
+    assert_eq!(ask(&mut phone, "Anew?"), "Side answer: Anew?");
 
     // Find covers the user's own words.
     phone.session.open_find();

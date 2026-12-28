@@ -3,6 +3,11 @@
 use arco_proto::{ContentBlock, Item, ItemKind, ToolCall, ToolContent, ToolStatus};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+/// The longest side of a picture in the conversation, in pixels.
+pub const THUMB_SIDE: u32 = 480;
+/// The longest side of a picture in the viewer and in the file preview.
+pub const FULL_SIDE: u32 = 2048;
+
 /// Normalize host paths on the phone before passing them to workspace.readFile.
 pub fn image_path(cwd: &str, href: &str) -> Option<String> {
     if href.len() > 4096 || cwd.is_empty() {
@@ -120,7 +125,8 @@ pub fn image_mime(path: &str) -> Option<&'static str> {
     .find_map(|(suffix, mime)| ext.eq_ignore_ascii_case(suffix).then_some(mime))
 }
 
-/// One inline image: its declared type and its base64 payload.
+/// One inline image: its declared type and its base64 payload, which is empty when the page left
+/// it out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlineImage<'a> {
     pub mime_type: &'a str,
@@ -131,28 +137,52 @@ pub struct InlineImage<'a> {
 /// out: the phone has no way to load them.
 pub fn item_images(item: &Item) -> Vec<InlineImage<'_>> {
     match &item.kind {
+        ItemKind::AgentMessage { text, .. } => markdown_images(text),
+        _ => content_images(item)
+            .into_iter()
+            .map(|(_, image)| image)
+            .collect(),
+    }
+}
+
+/// The images in the content of a message or tool call, with their places there.
+fn content_images(item: &Item) -> Vec<(usize, InlineImage<'_>)> {
+    match &item.kind {
         ItemKind::UserMessage { content } => content
             .iter()
-            .filter_map(|block| match block {
+            .enumerate()
+            .filter_map(|(place, block)| match block {
                 ContentBlock::Image {
                     mime_type,
                     data: Some(data),
                     ..
-                } => Some(InlineImage { mime_type, data }),
+                } => Some((place, InlineImage { mime_type, data })),
                 _ => None,
             })
             .collect(),
         ItemKind::ToolCall(call) => call
             .content
             .iter()
-            .filter_map(|content| match content {
-                ToolContent::Image { mime_type, data } => Some(InlineImage { mime_type, data }),
+            .enumerate()
+            .filter_map(|(place, content)| match content {
+                ToolContent::Image { mime_type, data } => {
+                    Some((place, InlineImage { mime_type, data }))
+                }
                 _ => None,
             })
             .collect(),
-        ItemKind::AgentMessage { text, .. } => markdown_images(text),
         _ => Vec::new(),
     }
+}
+
+/// Where the host has the `index`-th of [`item_images`], when the page left it out: its place in
+/// the item's content.
+pub fn left_out_image(item: &Item, index: usize) -> Option<u32> {
+    let images = content_images(item);
+    let (place, _) = images
+        .get(index)
+        .filter(|(_, image)| image.data.is_empty())?;
+    u32::try_from(*place).ok()
 }
 
 /// The `![…](data:image/…;base64,…)` images of Markdown text, in order. A link still streaming

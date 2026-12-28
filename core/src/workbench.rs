@@ -10,12 +10,16 @@ use arco_proto::{
     rpc::{
         FsEntry, FsListResult, GitBlameRange, GitBlameResult, GitBranchesResult,
         GitCommitDiffResult, GitCommitResult, GitCommitSummary, GitLogResult, ProjectArchiveResult,
-        RemoteDevice, SearchHit, SearchResult, WorktreesResult,
+        RemoteDevice, SearchHit, SearchResult, UsageSummary, WorkflowRun, WorkflowRunResult,
+        WorkflowTemplate, WorkflowTemplatesResult, WorkspaceDownloadResult, WorktreesResult,
     },
 };
-use serde_json::{Value, value::RawValue};
+use serde_json::value::RawValue;
 
-use crate::rpc::{Failure, Reply, Source, parse};
+use crate::{
+    rpc::{Failure, Reply, Source, parse},
+    workflows::WorkflowPage,
+};
 
 /// Hits a search of every project asks for.
 pub const SEARCH_LIMIT: u32 = 50;
@@ -32,8 +36,6 @@ pub const ARCHIVED_SCREEN: usize = 30;
 pub const LOG_PAGE: u32 = 100;
 /// Lines one blame request covers, the most the host returns.
 pub const BLAME_LINES: u32 = 2_000;
-/// Workflow runs in one explicitly requested page.
-pub const WORKFLOW_PAGE: usize = 10;
 
 /// The result type of a request this module answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +43,11 @@ pub enum WorkKind {
     Search,
     Project,
     ArchiveProject,
+    /// `workflows.list`
     Workflows,
+    /// A change to a run, which answers with it.
+    Workflow,
+    WorkflowTemplates,
     Folders,
     Worktrees,
     Branches,
@@ -49,6 +55,10 @@ pub enum WorkKind {
     Commit,
     CommitDiff,
     Blame,
+    /// `usage.summary`
+    Usage,
+    /// `workspace.downloadFile`
+    Download,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +68,8 @@ pub enum WorkReply {
     /// How many conversations `projects.archiveThreads` archived.
     ArchivedProject(u32),
     Workflows(WorkflowPage),
+    Workflow(Box<WorkflowRun>),
+    WorkflowTemplates(Vec<WorkflowTemplate>),
     Folders(FsListResult),
     Worktrees(WorktreesResult),
     Branches(GitBranchesResult),
@@ -65,6 +77,8 @@ pub enum WorkReply {
     Commit(Box<GitCommitResult>),
     CommitDiff(Box<GitCommitDiffResult>),
     Blame(Box<GitBlameResult>),
+    Usage(UsageSummary),
+    Download(WorkspaceDownloadResult),
 }
 
 /// Parses a successful result into the type `kind` names.
@@ -79,7 +93,11 @@ pub(crate) fn decode_body(kind: WorkKind, raw: Source<'_>) -> Result<WorkReply, 
         WorkKind::ArchiveProject => {
             WorkReply::ArchivedProject(parse::<ProjectArchiveResult>(raw)?.archived_count)
         }
-        WorkKind::Workflows => WorkReply::Workflows(WorkflowPage::read(&parse(raw)?)?),
+        WorkKind::Workflows => WorkReply::Workflows(WorkflowPage::read(parse(raw)?)?),
+        WorkKind::Workflow => WorkReply::Workflow(Box::new(parse::<WorkflowRunResult>(raw)?.run)),
+        WorkKind::WorkflowTemplates => {
+            WorkReply::WorkflowTemplates(parse::<WorkflowTemplatesResult>(raw)?.templates)
+        }
         WorkKind::Folders => WorkReply::Folders(parse(raw)?),
         WorkKind::Worktrees => WorkReply::Worktrees(parse(raw)?),
         WorkKind::Branches => WorkReply::Branches(parse(raw)?),
@@ -87,7 +105,29 @@ pub(crate) fn decode_body(kind: WorkKind, raw: Source<'_>) -> Result<WorkReply, 
         WorkKind::Commit => WorkReply::Commit(Box::new(parse(raw)?)),
         WorkKind::CommitDiff => WorkReply::CommitDiff(Box::new(parse(raw)?)),
         WorkKind::Blame => WorkReply::Blame(Box::new(parse(raw)?)),
+        WorkKind::Usage => WorkReply::Usage(parse(raw)?),
+        WorkKind::Download => WorkReply::Download(parse(raw)?),
     })
+}
+
+/// The same change to several conversations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkChange {
+    Archive,
+    Pin(bool),
+    Delete,
+}
+
+/// How far a [`BulkChange`] is. The host takes only so many requests at once.
+#[derive(Debug, Clone)]
+pub(crate) struct Bulk {
+    pub change: BulkChange,
+    pub waiting: std::collections::VecDeque<String>,
+    pub running: HashSet<String>,
+    pub done: usize,
+    pub failed: usize,
+    /// Why the first one failed.
+    pub reason: Option<String>,
 }
 
 /// Everything this module keeps for one connected host.
@@ -95,15 +135,19 @@ pub(crate) fn decode_body(kind: WorkKind, raw: Source<'_>) -> Result<WorkReply, 
 pub struct Workbench {
     pub search: Search,
     pub archived: Archived,
-    pub workflows: Workflows,
     pub folders: Folders,
     pub git: Git,
     pub device: Device,
     /// Conversations with a rename, pin, archive or delete in flight. Another change to the same
     /// conversation waits for the answer.
     pub changing: HashSet<String>,
+    pub(crate) bulk: Option<Bulk>,
     /// Projects with a change in flight, by path.
     pub changing_projects: HashSet<String>,
+    /// A folder on its way to become a project.
+    pub adding_project: bool,
+    /// The project that was added last, until the app took note of it.
+    pub(crate) added_project: Option<String>,
     /// Removed conversations, each with the first request ID sent after its removal arrived.
     /// Answers to earlier requests may list it from before the removal.
     pub(crate) removals: HashMap<String, u64>,
@@ -307,105 +351,6 @@ impl Archived {
     }
 }
 
-// --- workflow progress -----------------------------------------------------------------------
-
-/// One project's workflows while its progress sheet is open.
-#[derive(Debug, Clone, Default)]
-pub struct Workflows {
-    pub project: Option<String>,
-    pub runs: Vec<WorkflowRunView>,
-    pub next_before: Option<String>,
-    pub request: Option<u64>,
-    pub error: Option<String>,
-}
-
-/// The fields the phone displays or uses to open a step's conversation. The optional host
-/// reply is read from JSON until the shared protocol exports its workflow types.
-#[derive(Debug, Clone)]
-pub struct WorkflowRunView {
-    pub id: String,
-    project: String,
-    pub title: String,
-    pub status: String,
-    pub steps: Vec<WorkflowStepView>,
-}
-
-#[derive(Debug, Clone)]
-pub struct WorkflowStepView {
-    pub title: String,
-    pub status: String,
-    pub thread_id: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct WorkflowPage {
-    runs: Vec<WorkflowRunView>,
-    next_before: Option<String>,
-}
-
-impl WorkflowPage {
-    fn read(data: &Value) -> Result<Self, Failure> {
-        let runs = data["runs"]
-            .as_array()
-            .ok_or_else(|| Failure::Malformed("workflows.list".into()))?;
-        Ok(Self {
-            runs: runs.iter().take(WORKFLOW_PAGE).filter_map(WorkflowRunView::read).collect(),
-            next_before: nonempty(&data["nextBefore"]).map(str::to_owned),
-        })
-    }
-}
-
-impl WorkflowRunView {
-    fn read(run: &Value) -> Option<Self> {
-        const MAX_STEPS: usize = 50;
-        let template = &run["template"];
-        let states: HashMap<&str, &Value> = run["steps"]
-            .as_array()?
-            .iter()
-            .take(MAX_STEPS)
-            .filter_map(|state| Some((nonempty(&state["stepId"])?, state)))
-            .collect();
-        let steps = template["steps"]
-            .as_array()?
-            .iter()
-            .take(MAX_STEPS)
-            .filter_map(|step| {
-                let step_id = nonempty(&step["id"])?;
-                let state = states.get(step_id);
-                Some(WorkflowStepView {
-                    title: nonempty(&step["title"]).unwrap_or(step_id).to_owned(),
-                    status: state.and_then(|state| nonempty(&state["status"])).unwrap_or_default().into(),
-                    thread_id: state.and_then(|state| nonempty(&state["threadId"])).map(str::to_owned),
-                })
-            })
-            .collect();
-        Some(Self {
-            id: nonempty(&run["id"])?.to_owned(),
-            project: nonempty(&run["cwd"])?.to_owned(),
-            title: nonempty(&template["name"])?.to_owned(),
-            status: nonempty(&run["status"]).unwrap_or_default().into(),
-            steps,
-        })
-    }
-}
-
-fn nonempty(value: &Value) -> Option<&str> {
-    value.as_str().filter(|text| !text.trim().is_empty())
-}
-
-impl Workflows {
-    pub(crate) fn add_page(&mut self, page: WorkflowPage, before: Option<&str>) {
-        if before.is_none() {
-            self.runs.clear();
-        }
-        let mut known: HashSet<String> = self.runs.iter().map(|run| run.id.clone()).collect();
-        self.runs.extend(page.runs.into_iter().filter(|run| {
-            self.project.as_deref() == Some(run.project.as_str()) && known.insert(run.id.clone())
-        }));
-        self.next_before = page.next_before.filter(|next| Some(next.as_str()) != before);
-    }
-}
-
 // --- folders for a new conversation ------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
@@ -419,6 +364,9 @@ pub struct Folders {
     pub error: Option<String>,
     /// The Git worktrees of the repository the picker opened in.
     pub worktrees: Option<WorktreesResult>,
+    /// The picker chooses a folder that becomes a project, anywhere on the computer except its
+    /// private places.
+    pub adding: bool,
     pub(crate) generation: u64,
     /// Counts the openings of the picker; the worktrees answer belongs to one.
     pub(crate) opened: u64,

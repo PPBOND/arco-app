@@ -8,7 +8,8 @@
 // the way Kettu's phone composer does; the send button becomes Stop, Steer or Queue while a turn
 // runs, with a separate Stop beside it once something is typed. No speech or realtime buttons.
 // Colors, icons and the placeholder follow Kettu's phone composer and the interface language.
-// The caret is reported, and the text can be replaced at it, for the `@` menu.
+// The caret is reported, and the text can be replaced at it, for the `@` menu. A tap anywhere on
+// the card that hits no control opens the keyboard.
 
 use arco_mobile_core::{session::DraftImage, tr};
 use makepad_widgets::*;
@@ -202,30 +203,29 @@ live_design! {
         }
     }
 
-    // The remove button of an attachment card: a white disc with a hairline and a cross.
+    // The remove button of an attachment card: a white disc with a hairline and a cross in the
+    // top right corner of what a finger can hit.
     RemoveBadge = <Button> {
-        width: 22, height: 22
-        padding: 0, margin: 0
+        width: 40, height: 40
+        padding: 0, margin: 0, spacing: 0
         text: ""
-        align: {x: 0.5, y: 0.5}
-        icon_walk: { width: 12, height: 12, margin: 0 }
-        draw_icon: {
-            svg_file: dep("crate://self/resources/icons/close.svg")
-            color: (ARCO_TEXT)
-            color_hover: (ARCO_TEXT)
-            color_down: (ARCO_TEXT)
-            color_focus: (ARCO_TEXT)
-        }
+        icon_walk: {width: 0, height: 0, margin: 0}
         draw_bg: {
+            uniform ink: (ARCO_TEXT)
             uniform rim: (ARCO_HAIRLINE_STRONG)
             uniform theme_surface_muted: (ARCO_SURFACE_MUTED)
             uniform theme_surface: (ARCO_SURFACE)
             fn pixel(self) -> vec4 {
                 let sdf = Sdf2d::viewport(self.pos * self.rect_size);
-                let c = self.rect_size * 0.5;
+                let c = vec2(self.rect_size.x - 11.0, 11.0);
                 sdf.circle(c.x, c.y, 10.0);
                 sdf.fill_keep(mix(self.theme_surface, self.theme_surface_muted, self.down));
                 sdf.stroke(self.rim, 0.7);
+                sdf.move_to(c.x - 3.4, c.y - 3.4);
+                sdf.line_to(c.x + 3.4, c.y + 3.4);
+                sdf.move_to(c.x + 3.4, c.y - 3.4);
+                sdf.line_to(c.x - 3.4, c.y + 3.4);
+                sdf.stroke(self.ink, 1.2);
                 return sdf.result;
             }
         }
@@ -296,10 +296,12 @@ live_design! {
             draw_text: { color: (ARCO_TEXT), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_TAG) } }
         }
         remove = <Button> {
-            width: 26, height: 26
-            padding: 0, margin: 0
+            width: 36, height: 28
+            // Reaches over the end of the name, so that a finger finds it.
+            padding: {right: 7}, margin: {left: -10}
+            spacing: 0
             text: ""
-            align: {x: 0.5, y: 0.5}
+            align: {x: 1.0, y: 0.5}
             icon_walk: { width: 12, height: 12, margin: 0 }
             draw_icon: {
                 svg_file: dep("crate://self/resources/icons/close.svg")
@@ -518,6 +520,9 @@ impl Widget for ComposerEditor {
 const IMAGE_SLOTS: usize = 4;
 const FILE_SLOTS: usize = 3;
 
+/// How far a finger may drift on the card and still have tapped it, a little over Android's 8.
+const TAP_DRIFT: f64 = 10.0;
+
 /// The composer's width before it was first drawn: a narrow phone's card.
 const FALLBACK_WIDTH: f64 = 318.0;
 
@@ -537,15 +542,21 @@ pub struct PromptInput {
     effort_measure: DrawText,
     #[rust]
     enabled: bool,
-    /// A message is on its way and the text waits, locked, for the answer.
+    /// A message is on its way, and the next one waits for its answer.
     #[rust]
     busy: bool,
     /// The face last applied to the send button.
     #[rust]
     face: Option<(Face, Task)>,
-    /// Whether the text was last drawn locked, in muted ink.
+    /// The soft keyboard is up.
     #[rust]
-    locked: Option<bool>,
+    keyboard: bool,
+    /// The text gives up the focus to take it again, which brings the keyboard back.
+    #[rust]
+    refocus: bool,
+    /// The text takes the focus once it is on the screen.
+    #[rust]
+    edit_when_drawn: bool,
     /// The image ID and file path behind each attachment slot as last drawn, and how many files
     /// there were in all.
     #[rust]
@@ -601,7 +612,6 @@ impl LiveHook for PromptInput {
         if matches!(apply.from, ApplyFrom::UpdateFromDoc { .. }) {
             // Repaint the controls without replacing the editor, cursor or draft.
             self.face = None;
-            self.locked = None;
             self.fitted = None;
             self.capsules.mode = None;
             self.attachments_settled = false;
@@ -661,6 +671,27 @@ impl Widget for PromptInput {
                 cx.keyboard.set_text_ime_dismissed();
             }
         }
+        match event {
+            Event::VirtualKeyboard(keyboard) => {
+                self.keyboard = matches!(
+                    keyboard,
+                    VirtualKeyboardEvent::WillShow { .. } | VirtualKeyboardEvent::DidShow { .. }
+                );
+            }
+            Event::KeyFocus(_) if std::mem::take(&mut self.refocus) => {
+                self.text_input(ids!(text_input)).set_key_focus(cx);
+            }
+            _ => {}
+        }
+        // The controls and the text took theirs: the rest of the card belongs to the text. With a
+        // picture on it that is half of the card.
+        if let Hit::FingerUp(up) = event.hits(cx, self.deref.area())
+            && up.is_over
+            && !up.has_long_press_occurred
+            && (up.abs - up.abs_start).length() < TAP_DRIFT
+        {
+            self.edit(cx);
+        }
         // A thumbnail decoded in the background: draw again so the screen shows it.
         if let Event::Signal = event
             && self.thumbs.poll(cx)
@@ -676,11 +707,30 @@ impl Widget for PromptInput {
         // The composer fills the tray: its width is the tray's inner width.
         let width = cx.turtle().inner_width();
         self.fit_capsules(cx, width);
-        self.deref.draw_walk(cx, scope, walk)
+        let step = self.deref.draw_walk(cx, scope, walk);
+        if std::mem::take(&mut self.edit_when_drawn) {
+            self.edit(cx);
+        }
+        step
     }
 }
 
 impl PromptInput {
+    /// Puts the caret into the text and brings up the keyboard.
+    fn edit(&mut self, cx: &mut Cx) {
+        let input = self.text_input(ids!(text_input));
+        if input.is_read_only() {
+            return;
+        }
+        if cx.has_key_focus(input.area()) && !self.keyboard {
+            // Put away without leaving the text, the keyboard comes back with the focus.
+            self.refocus = true;
+            cx.set_key_focus(Area::Empty);
+        } else {
+            input.set_key_focus(cx);
+        }
+    }
+
     fn apply_face(&mut self, cx: &mut Cx) {
         let face = Face::of(self.task, self.enabled, self.busy);
         if self.face == Some((face, self.task)) {
@@ -830,8 +880,9 @@ impl PromptInput {
         self.task
     }
 
-    /// Sets the button's task and whether it accepts presses, and locks the text while a send
-    /// is unresolved. `busy` says the send is still on its way: the button shows three dots.
+    /// Sets the button's task and whether it accepts presses. `locked`: nothing can be written,
+    /// because the drafts cannot be read or the conversation cannot go on. `busy`: a message is on
+    /// its way and the button shows three dots; the next one can be written meanwhile.
     pub fn configure(&mut self, cx: &mut Cx, task: Task, enabled: bool, locked: bool, busy: bool) {
         if self.task != task || self.enabled != enabled || self.busy != busy {
             self.task = task;
@@ -843,19 +894,9 @@ impl PromptInput {
         if input.is_read_only() != locked {
             input.set_is_read_only(cx, locked);
             if locked {
-                // The receipt owns the draft until delivery is resolved. Do not
-                // accept invisible native edits while Rust cannot commit them.
+                // Do not accept invisible native edits while Rust cannot commit them.
                 release_focus(cx, input.area());
             }
-        }
-        // Text waiting for its answer reads muted, like Kettu's message on its way.
-        if self.locked != Some(locked) {
-            self.locked = Some(locked);
-            let ink = rgb(if locked { style::MUTED } else { style::LABEL });
-            input.apply_over(
-                cx,
-                live! { draw_text: { color: (ink), color_hover: (ink), color_focus: (ink) } },
-            );
         }
     }
 
@@ -1138,6 +1179,19 @@ impl PromptInputRef {
 
     pub fn release_editor_focus(&self, cx: &mut Cx) {
         release_focus(cx, self.text_input(ids!(text_input)).area());
+    }
+
+    /// The user is writing here.
+    pub fn is_edited(&self, cx: &Cx) -> bool {
+        let area = self.text_input(ids!(text_input)).area();
+        !area.is_empty() && cx.has_key_focus(area)
+    }
+
+    /// The user goes on writing here once the composer is on the screen.
+    pub fn edit_when_drawn(&self) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.edit_when_drawn = true;
+        }
     }
 
     pub fn set_text_at(&self, cx: &mut Cx, text: &str, caret: usize) {

@@ -27,6 +27,9 @@ fn summary(id: &str, cwd: &str, updated_at: i64, archived: bool) -> ThreadSummar
         internal: false,
         unseen_failure_id: None,
         can_accept_direct_input: None,
+        parent_led: false,
+        after_answer: None,
+        last_turn: None,
     }
 }
 

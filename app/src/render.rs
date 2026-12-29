@@ -1020,7 +1020,7 @@ pub fn turn_end(
 pub fn has_copy_text(item: &Item) -> bool {
     let filled = |text: &str| !text.trim().is_empty();
     match &item.kind {
-        ItemKind::UserMessage { content } => content.iter().any(|block| match block {
+        ItemKind::UserMessage { content, .. } => content.iter().any(|block| match block {
             ContentBlock::Text { text } => filled(text),
             ContentBlock::Image { .. } => true,
             ContentBlock::File { .. } => false,
@@ -1038,7 +1038,7 @@ pub fn has_copy_text(item: &Item) -> bool {
 /// Plain text of an item for copying.
 pub fn copy_text(item: &Item) -> Option<String> {
     match &item.kind {
-        ItemKind::UserMessage { content } => Some(user_content(content).0),
+        ItemKind::UserMessage { content, .. } => Some(user_content(content).0),
         ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => {
             Some(text.clone())
         }
@@ -1509,6 +1509,7 @@ mod tests {
             "user",
             ItemKind::UserMessage {
                 content: vec![ContentBlock::Text { text: ack.into() }],
+                from: None,
             }
         )));
     }

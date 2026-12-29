@@ -183,8 +183,12 @@ pub enum Confirm {
         value: String,
         label: String,
     },
-    /// Resubmit text whose delivery the host could not confirm.
+    /// Resubmit a message whose delivery the host could not confirm.
     SendAsNew {
+        key: String,
+    },
+    /// Drop a message that the host did not confirm or did not take.
+    ForgetSent {
         key: String,
     },
     /// Stop while messages wait in the queue. Whether the host keeps them depends on the
@@ -196,6 +200,15 @@ pub enum Confirm {
     Work(crate::workbench::WorkConfirm),
     /// A conversation operation of the chat screen, see [`crate::screens::chat_actions`].
     Chat(crate::screens::chat_actions::ChatConfirm),
+}
+
+/// What the user does with a message the phone cannot settle alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentAction {
+    Again,
+    /// Back into the composer.
+    TakeBack,
+    Forget,
 }
 
 /// Answers being assembled for a questions request.
@@ -524,7 +537,8 @@ pub enum AppAction {
     /// Puts the agent's slash command, by name, in front of the draft on screen, in place of a
     /// command typed there. Nothing is sent: the user sends the draft.
     InsertCommand(String),
-    CheckDelivery,
+    /// What to do with the message sent last, which the host did not confirm or did not take.
+    Sent(SentAction),
     ViewImage(ImageKey),
     CloseViewer,
     /// Fork, edit, rewind, find, side questions and the other operations of the open

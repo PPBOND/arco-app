@@ -214,6 +214,8 @@ fn decode_actions(raw: &[Box<RawValue>]) -> Vec<arco_proto::rpc::RelayPendingAct
 struct ItemsPage {
     items: Vec<Box<RawValue>>,
     has_more: bool,
+    #[serde(default)]
+    seq: Option<u64>,
 }
 
 /// Parses a successful result into the type `kind` names.
@@ -277,6 +279,7 @@ fn decode_body(kind: ReplyKind, raw: Source<'_>) -> Result<Reply, Failure> {
             Reply::ThreadItems(ThreadItemsResult {
                 items: page.items.iter().map(|raw| decode_item(raw)).collect(),
                 has_more: page.has_more,
+                seq: page.seq,
             })
         }
         ReplyKind::Thread => Reply::Thread(parse(raw)?),

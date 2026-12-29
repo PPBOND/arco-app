@@ -398,6 +398,12 @@ fn turn_ended(timeline: &Timeline, turn_id: &str) -> bool {
     })
 }
 
+/// The user wrote it. Arco tells a conversation of its child sessions in such messages too, and the
+/// agent that started a child session writes to it in them.
+pub fn is_own(item: &Item) -> bool {
+    matches!(item.kind, ItemKind::UserMessage { from: None, .. })
+}
+
 /// The user message opened its turn. A message that joined a running turn cannot be taken back
 /// alone, and the oldest loaded turn may have opened on a page that is not loaded yet.
 fn opens_turn(timeline: &Timeline, item_id: &str) -> bool {
@@ -512,6 +518,27 @@ fn put_back(draft: &mut Draft, returning: Returning) -> usize {
     lost + dropped
 }
 
+/// Puts the message sent last from `draft` back into it, ahead of what the user wrote since. The
+/// caller has seen to the room for its pictures.
+pub(super) fn put_back_sent(draft: &mut Draft) {
+    let Some(sent) = draft.attempt.take() else {
+        return;
+    };
+    let mut inserted = sent.inserted;
+    inserted.retain(|path| !draft.files.contains(path));
+    put_back(
+        draft,
+        Returning {
+            token: String::new(),
+            text: sent.text,
+            files: sent.files,
+            images: sent.images,
+            lost: 0,
+        },
+    );
+    draft.inserted.extend(inserted);
+}
+
 /// How a rewind answer ends.
 enum Rewound {
     Phase(RewindPhase),
@@ -607,7 +634,9 @@ impl Session {
                 .turn_id
                 .clone()
                 .filter(|turn_id| caps.fork.at_turn && turn_ended(timeline, turn_id)),
-            edit: user && caps.history_edit.rollback_conversation && opens_turn(timeline, item_id),
+            edit: is_own(item)
+                && caps.history_edit.rollback_conversation
+                && opens_turn(timeline, item_id),
             rewind: user && caps.history_edit.rewind_files,
         }
     }
@@ -819,19 +848,17 @@ impl Session {
         }
         let timeline = thread.timeline.as_ref().ok_or(Refusal::Syncing)?;
         let item = timeline.item(item_id).ok_or(Refusal::Gone)?;
-        let opens = matches!(item.kind, ItemKind::UserMessage { .. })
+        let opens = is_own(item)
             && item.turn_id.is_some()
             && opens_turn(timeline, item_id);
         if !opens {
             return Err(Refusal::Unsupported);
         }
         let draft = self.drafts.get(&thread.id);
-        if draft.is_some_and(super::Draft::is_locked) {
-            return Err(Refusal::Busy);
-        }
+        draft.map_or(Ok(()), Draft::settled)?;
         // The message's pictures come back into the draft. Refuse before the host takes the
         // message out of the conversation when the draft has no room for all of them.
-        if let ItemKind::UserMessage { content } = &item.kind {
+        if let ItemKind::UserMessage { content, .. } = &item.kind {
             let room = MAX_IMAGES
                 .saturating_sub(draft.map_or(0, |draft| draft.images.len()))
                 .saturating_sub(self.returning_images(&thread.id));
@@ -853,7 +880,7 @@ impl Session {
             .and_then(latest_user_message)
             .ok_or(Refusal::Gone)?;
         let linked_images = match &item.kind {
-            ItemKind::UserMessage { content } => content
+            ItemKind::UserMessage { content, .. } => content
                 .iter()
                 .filter(|block| matches!(block, ContentBlock::Image { data: None, .. }))
                 .count(),
@@ -877,7 +904,7 @@ impl Session {
             return Err(Refusal::Gone);
         }
         let left_out = match &item.kind {
-            ItemKind::UserMessage { content } => left_out_images(content),
+            ItemKind::UserMessage { content, .. } => left_out_images(content),
             _ => Vec::new(),
         };
         if left_out.is_empty() {
@@ -973,7 +1000,8 @@ impl Session {
         images: Vec<(usize, ContentBlock)>,
     ) -> Result<(), Refusal> {
         let (thread, item) = self.edit_start(&edit.item_id)?;
-        let (ItemKind::UserMessage { content }, Some(turn_id)) = (&item.kind, &item.turn_id) else {
+        let (ItemKind::UserMessage { content, .. }, Some(turn_id)) = (&item.kind, &item.turn_id)
+        else {
             return Err(Refusal::Unsupported);
         };
         let params = ThreadRollbackParams {
@@ -1720,9 +1748,6 @@ impl Session {
             return Err(Refusal::Busy);
         }
         let draft = self.drafts.get(&thread.id);
-        if draft.is_some_and(super::Draft::is_locked) {
-            return Err(Refusal::Busy);
-        }
         let lost = message
             .content
             .iter()

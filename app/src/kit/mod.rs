@@ -23,6 +23,7 @@ mod motion;
 pub mod prompt_input;
 pub mod swipe_row;
 pub mod theme;
+pub mod touch;
 pub mod touch_scroll;
 
 pub fn live_design(cx: &mut Cx) {

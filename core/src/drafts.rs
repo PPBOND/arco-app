@@ -14,21 +14,47 @@
 //! no saved draft refers to it any more, so a crash at any point leaves every reference readable.
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
 };
 
-use arco_proto::ContentBlock;
+use serde::Deserialize;
 
 use crate::{
-    session::{Attempt, Draft, DraftImage},
+    session::{Delivery, Draft, DraftImage, Target},
     trf,
 };
 
-/// How a saved receipt refers to an image file instead of carrying the image.
-const IMAGE_REFERENCE: &str = "arco-draft-image:";
+/// A draft as saved. Up to 0.1.2 a message on its way stayed in the composer, locked until the
+/// host confirmed it, and `attempt` held its receipt beside it.
+#[derive(Deserialize)]
+struct Saved {
+    #[serde(flatten)]
+    draft: Draft,
+    #[serde(default)]
+    attempt: Option<Receipt>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Receipt {
+    client_message_id: String,
+    target: Target,
+    delivery: Delivery,
+}
+
+impl From<Saved> for Draft {
+    fn from(saved: Saved) -> Self {
+        let Saved { mut draft, attempt } = saved;
+        if let Some(receipt) = attempt.filter(|_| draft.attempt.is_none()) {
+            let sent = draft.hand_over(receipt.target);
+            sent.client_message_id = receipt.client_message_id;
+            sent.delivery = receipt.delivery;
+        }
+        draft
+    }
+}
 
 pub struct DraftStore {
     path: PathBuf,
@@ -94,33 +120,8 @@ impl DraftStore {
             for back in &mut draft.returning {
                 back.images.retain_mut(&mut read);
             }
-        }
-        for draft in drafts.values_mut() {
-            if let Some(attempt) = draft.attempt.as_mut() {
-                attempt.content.retain_mut(|block| match block {
-                    ContentBlock::Image { data, uri, .. } => {
-                        let Some(id) = uri.as_deref().and_then(|uri| uri.strip_prefix(IMAGE_REFERENCE))
-                        else {
-                            return true;
-                        };
-                        match self.read_image(id) {
-                            Ok(text) => {
-                                *data = Some(text);
-                                *uri = None;
-                                true
-                            }
-                            Err(error) => {
-                                if error.kind() == io::ErrorKind::NotFound {
-                                    missing += 1;
-                                } else {
-                                    unreadable.get_or_insert(error.to_string());
-                                }
-                                false
-                            }
-                        }
-                    }
-                    _ => true,
-                });
+            if let Some(sent) = &mut draft.attempt {
+                sent.images.retain_mut(&mut read);
             }
         }
         if let Some(error) = unreadable
@@ -169,8 +170,11 @@ impl DraftStore {
                 );
             }
         };
-        match serde_json::from_slice(&bytes) {
-            Ok(drafts) => (drafts, None),
+        match serde_json::from_slice::<BTreeMap<String, Saved>>(&bytes) {
+            Ok(saved) => (
+                saved.into_iter().map(|(key, saved)| (key, saved.into())).collect(),
+                None,
+            ),
             Err(error) => {
                 let problem = match self.keep_aside() {
                     Ok(kept) => trf!(
@@ -250,11 +254,7 @@ impl DraftStore {
                 _ => {}
             }
         } else {
-            let on_disk: BTreeMap<&String, Cow<Draft>> = drafts
-                .iter()
-                .map(|(key, draft)| (key, with_image_references(draft)))
-                .collect();
-            let bytes = serde_json::to_vec(&on_disk).map_err(io::Error::other)?;
+            let bytes = serde_json::to_vec(drafts).map_err(io::Error::other)?;
             write_atomically(&self.path, &bytes, durable)?;
         }
         let keep = referenced(drafts);
@@ -326,65 +326,14 @@ fn referenced(drafts: &BTreeMap<String, Draft>) -> HashSet<String> {
         .collect()
 }
 
-/// A draft's own images and those of the messages on their way back into it.
+/// A draft's own images, those of the messages on their way back into it, and those of the
+/// message sent from it that is not settled.
 fn draft_images(draft: &Draft) -> impl Iterator<Item = &DraftImage> {
     draft
         .images
         .iter()
         .chain(draft.returning.iter().flat_map(|back| &back.images))
-}
-
-/// The draft as saved: a receipt's images become references to the image files. A draft is
-/// frozen while its receipt is unresolved, so the receipt's images are the draft's, in order.
-fn with_image_references(draft: &Draft) -> Cow<'_, Draft> {
-    let Some(attempt) = draft.attempt.as_ref() else {
-        return Cow::Borrowed(draft);
-    };
-    if !attempt
-        .content
-        .iter()
-        .any(|block| matches!(block, ContentBlock::Image { data: Some(_), .. }))
-    {
-        return Cow::Borrowed(draft);
-    }
-    let mut images = draft.images.iter();
-    let content = attempt
-        .content
-        .iter()
-        .map(|block| {
-            let ContentBlock::Image {
-                mime_type,
-                data: Some(data),
-                ..
-            } = block
-            else {
-                return block.clone();
-            };
-            match images.next() {
-                Some(image) if *image.data == **data => ContentBlock::Image {
-                    mime_type: mime_type.clone(),
-                    data: None,
-                    uri: Some(format!("{IMAGE_REFERENCE}{}", image.id)),
-                },
-                // Not one of the draft's images: keep it in the file as it is.
-                _ => block.clone(),
-            }
-        })
-        .collect();
-    // Spelled out so that a new draft field cannot be left behind here.
-    Cow::Owned(Draft {
-        text: draft.text.clone(),
-        files: draft.files.clone(),
-        inserted: draft.inserted.clone(),
-        images: draft.images.clone(),
-        returning: draft.returning.clone(),
-        attempt: Some(Attempt {
-            client_message_id: attempt.client_message_id.clone(),
-            content,
-            target: attempt.target.clone(),
-            delivery: attempt.delivery,
-        }),
-    })
+        .chain(draft.attempt.iter().flat_map(|sent| &sent.images))
 }
 
 fn write_atomically(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
@@ -407,7 +356,6 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::session::{Delivery, DraftImage, Target};
 
     fn drafts(text: &str) -> BTreeMap<String, Draft> {
         BTreeMap::from([(
@@ -512,28 +460,67 @@ mod tests {
         assert_eq!(&*loaded["fake:a"].images[0].data, photo.as_str());
     }
 
+    /// A message on its way keeps its pictures in files of their own, beside those of the next one.
     #[test]
-    fn receipts_refer_to_image_files_and_get_their_images_back() {
+    fn a_message_on_its_way_keeps_its_pictures_beside_the_next_one() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = DraftStore::new(dir.path(), "abc");
         let mut saved = drafts("What is this?");
         let draft = saved.get_mut("fake:a").unwrap();
         draft.images = vec![image("cc33", "iVBORw==")];
-        draft.attempt = Some(Attempt {
-            client_message_id: "m1".into(),
-            content: draft.content(),
-            target: Target::Send {
-                thread_id: "fake:a".into(),
-            },
-            delivery: Delivery::Unconfirmed,
+        draft.hand_over(Target::Send {
+            thread_id: "fake:a".into(),
         });
+        draft.text = "The next one".into();
+        draft.images = vec![image("dd44", "RA==")];
         store.save(&saved, true).unwrap();
-        let file = fs::read_to_string(store.path()).unwrap();
-        assert!(file.contains("arco-draft-image:cc33"));
-        assert!(!file.contains("iVBORw=="));
+        assert_eq!(image_files(dir.path()), ["cc33", "dd44"]);
+        assert!(!fs::read_to_string(store.path()).unwrap().contains("iVBORw=="));
         let (loaded, problem) = DraftStore::new(dir.path(), "abc").load();
+        assert_eq!((&loaded, problem), (&saved, None));
+        let sent = loaded["fake:a"].attempt.as_ref().unwrap();
+        assert_eq!(&*sent.images[0].data, "iVBORw==");
+        // Confirmed: its pictures go, those of the next message stay.
+        saved.get_mut("fake:a").unwrap().attempt = None;
+        store.save(&saved, false).unwrap();
+        assert_eq!(image_files(dir.path()), ["dd44"]);
+    }
+
+    /// Version 0.1.2 kept a message on its way in a locked composer. After the update the message
+    /// waits beside the composer, with its receipt and its picture, and the composer is free.
+    #[test]
+    fn a_composer_locked_by_an_earlier_version_is_free_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = DraftStore::new(dir.path(), "abc");
+        fs::create_dir_all(dir.path().join("drafts-abc.images")).unwrap();
+        fs::write(dir.path().join("drafts-abc.images").join("cc33"), "iVBORw==").unwrap();
+        fs::write(
+            store.path(),
+            r#"{"fake:a":{"text":"Look @a.rs ","files":["a.rs"],"inserted":["a.rs"],
+                "images":[{"mimeType":"image/jpeg","id":"cc33"}],
+                "attempt":{"clientMessageId":"m1","content":[{"type":"text","text":"Look @a.rs "},
+                    {"type":"file","path":"a.rs","name":"a.rs"},
+                    {"type":"image","mimeType":"image/jpeg","uri":"arco-draft-image:cc33"}],
+                    "target":{"type":"send","threadId":"fake:a"},"delivery":"unknown"}},
+              "fake:b":{"text":"Only typed","files":[],"attempt":null}}"#,
+        )
+        .unwrap();
+        let (loaded, problem) = store.load();
         assert_eq!(problem, None);
-        assert_eq!(loaded, saved);
+        let draft = &loaded["fake:a"];
+        assert!(draft.is_blank() && draft.inserted.is_empty());
+        let sent = draft.attempt.as_ref().unwrap();
+        assert_eq!(
+            (sent.client_message_id.as_str(), sent.text.as_str(), sent.delivery),
+            ("m1", "Look @a.rs ", Delivery::Unknown)
+        );
+        assert_eq!((&sent.files, &sent.inserted), (&vec!["a.rs".to_owned()], &vec!["a.rs".to_owned()]));
+        assert_eq!(&*sent.images[0].data, "iVBORw==");
+        assert_eq!(loaded["fake:b"], drafts("Only typed")["fake:a"]);
+        // Saved and read again it is the same.
+        store.save(&loaded, true).unwrap();
+        assert_eq!(image_files(dir.path()), ["cc33"]);
+        assert_eq!(DraftStore::new(dir.path(), "abc").load(), (loaded, None));
     }
 
     /// A message on its way back keeps its pictures in files like the draft's own, so a restart

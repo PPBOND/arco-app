@@ -121,6 +121,13 @@ impl App {
             (Screen::Workflow, ids!(screens.workflow)),
             (Screen::NewWorkflow, ids!(screens.new_workflow)),
         ];
+        // Someone in the middle of a sentence goes on with it in the conversation that opened.
+        if std::mem::take(&mut self.writing_on)
+            && screen == Screen::Chat
+            && self.ui.prompt_input(ids!(screens.new_thread.prompt)).is_edited(cx)
+        {
+            self.ui.prompt_input(ids!(screens.chat.prompt)).edit_when_drawn();
+        }
         for (editor_screen, path) in [
             (Screen::Chat, ids!(screens.chat.prompt)),
             (Screen::NewThread, ids!(screens.new_thread.prompt)),
@@ -497,6 +504,14 @@ pub(super) fn confirm_text(confirm: &Confirm) -> (String, &'static str) {
             )
             .to_owned(),
             tr!("再次发送", "Send again"),
+        ),
+        Confirm::ForgetSent { .. } => (
+            tr!(
+                "移除这条消息？它不会再发送，内容也不会保留。",
+                "Remove this message? It will not be sent, and its content is not kept."
+            )
+            .to_owned(),
+            tr!("移除", "Remove"),
         ),
         Confirm::Stop {queued:0} => (
             tr!("刚发送的补充消息可能还在排队，停止会清空未送达的消息。仍要停止吗？","A follow-up may still be queued. Stopping may discard it. Stop anyway?").to_owned(),

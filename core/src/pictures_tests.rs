@@ -27,6 +27,7 @@ fn message(id: &str, ordinal: u64, images: &[&str]) -> Item {
         turn_id: None,
         kind: ItemKind::UserMessage {
             content: std::iter::once(text).chain(images).collect(),
+            from: None,
         },
     }
 }

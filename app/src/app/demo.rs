@@ -1,6 +1,10 @@
 //! Walks a debug build of the desktop through its screens, see [`crate::demo`].
 
-use arco_mobile_core::{proto::rpc::UsageReading, usage::Period};
+use arco_mobile_core::{
+    proto::rpc::UsageReading,
+    session::{Attempt, Target},
+    usage::Period,
+};
 
 use super::*;
 use crate::{
@@ -213,6 +217,19 @@ impl App {
                 self.open_wanted(cx);
                 return;
             }
+            // The composer of the page: "write 2 Text" attaches two pictures under the text.
+            "write" => return self.demo_draft(rest, None),
+            // The message sent last, in one of its states: "outgoing unknown 1 Text".
+            "outgoing" => {
+                let (state, message) = rest.split_once(' ').unwrap_or((rest, "0"));
+                let delivery = match state {
+                    "sending" => Delivery::Sending,
+                    "checking" => Delivery::Checking,
+                    "unknown" => Delivery::Unknown,
+                    _ => Delivery::NotSent,
+                };
+                return self.demo_draft(message, Some(delivery));
+            }
             "thread-menu" => work(WorkAction::ThreadMenu(rest.to_owned())),
             "project-menu" => work(WorkAction::ProjectMenu("C:/work/arco-app".into())),
             "rename" => work(WorkAction::RenameThread("claude:layout".into())),
@@ -231,5 +248,49 @@ impl App {
             }
         };
         self.dispatch(cx, action);
+    }
+
+    /// Fills the draft of the page from `message`, the number of its pictures and its text, or with
+    /// `delivery` the message sent from there last.
+    fn demo_draft(&mut self, message: &str, delivery: Option<Delivery>) {
+        let (count, text) = message.split_once(' ').unwrap_or((message, ""));
+        let Some(key) = self.draft_key() else {
+            return;
+        };
+        let Some(session) = self.state.session_mut() else {
+            return;
+        };
+        let picture = include_bytes!("../../resources/arco.png");
+        let mut written = Session::new("demo");
+        written.set_draft_text(&key, text);
+        for _ in 0..count.parse().unwrap_or(0) {
+            let _ = written.attach_image(&key, "image/png", picture);
+        }
+        if text.contains("@README.md") {
+            written.attach_file(&key, "README.md");
+        }
+        let written = written.draft(&key).cloned().unwrap_or_default();
+        let mut draft = session.draft(&key).cloned().unwrap_or_default();
+        match delivery {
+            None => {
+                draft.text = written.text;
+                draft.files = written.files;
+                draft.images = written.images;
+            }
+            Some(delivery) => {
+                draft.attempt = Some(Attempt {
+                    client_message_id: message.to_owned(),
+                    text: written.text,
+                    files: Vec::new(),
+                    inserted: Vec::new(),
+                    images: written.images,
+                    target: Target::Send {
+                        thread_id: key.clone(),
+                    },
+                    delivery,
+                });
+            }
+        }
+        session.import_drafts([(key, draft)].into());
     }
 }

@@ -23,7 +23,7 @@ use std::{
 use arco_mobile_core::{
     media,
     proto::{
-        InteractionRequest, Item, ItemKind, NoticeLevel, PlanStatus, RequestBody,
+        InteractionRequest, Item, ItemKind, MessageSource, NoticeLevel, PlanStatus, RequestBody,
         RequestResolution, StopReason, ThreadStatus, ToolStatus,
     },
     session::{Answerable, ChatPicture, Link, PictureKey, Session},
@@ -2247,14 +2247,18 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
     let mut inline_pictures = Vec::new();
     let mut stream = None;
     let (parts, files) = match &item.kind {
-        ItemKind::UserMessage { content } => {
+        ItemKind::UserMessage { content, from } => {
             let (body, files) = render::user_content_for_transcript(content);
             // Blank lines at the ends would show as empty space inside the bubble.
             let body = body.trim_start_matches(['\n', '\r']).trim_end();
-            let parts = if body.is_empty() {
-                Vec::new()
-            } else {
-                text::plain_parts(body)
+            let parts = match from {
+                _ if body.is_empty() => Vec::new(),
+                // It stands where the user's own messages do. What Arco writes there names itself.
+                Some(MessageSource::Parent { .. }) => {
+                    let whose = tr!("父会话", "Parent session");
+                    text::plain_parts(&format!("{whose} · {body}"))
+                }
+                _ => text::plain_parts(body),
             };
             (parts, text::one_line(&files, 96))
         }
@@ -2560,11 +2564,30 @@ mod tests {
     }
 
     #[test]
+    fn a_message_of_the_parent_session_names_it() {
+        use arco_mobile_core::proto::ContentBlock;
+        let shown = |from, text: &str| {
+            let content = vec![ContentBlock::Text { text: text.into() }];
+            let item = item(ItemKind::UserMessage { content, from });
+            derive(&item, true, "h/t").parts.join("|")
+        };
+        let parent = || {
+            Some(MessageSource::Parent {
+                thread_id: "claude:parent".into(),
+            })
+        };
+        assert_eq!(shown(None, "\nRun the tests\n"), "Run the tests");
+        assert_eq!(shown(parent(), "Run the tests"), "父会话 · Run the tests");
+        assert_eq!(shown(parent(), " \n"), "");
+    }
+
+    #[test]
     fn submit_notice_and_stream_update_the_same_running_tail() {
         let user = item(ItemKind::UserMessage {
             content: vec![ContentBlock::Text {
                 text: "Hello".into(),
             }],
+            from: None,
         });
         let mut timeline = Timeline::from_snapshot(vec![user], 0, false);
         let open = Rc::new(HashSet::new());
@@ -2909,6 +2932,7 @@ mod tests {
                 content: vec![ContentBlock::Image {
                     mime_type: mime.into(), data: Some(data.into()), uri: None,
                 }],
+                from: None,
             });
             let agent = item(ItemKind::AgentMessage {
                 text: format!("![](data:{mime};base64,{data})"), streaming: false,
@@ -2930,6 +2954,7 @@ mod tests {
         };
         let user = item(ItemKind::UserMessage {
             content: vec![picture(""), picture("AAAA")],
+            from: None,
         });
         let view = derive(&user, false, "h/t");
         assert_eq!(
@@ -2971,6 +2996,7 @@ mod tests {
         let body = "请核对项目里的设置，检查代码与设计是否一致。".repeat(21);
         let user = item(ItemKind::UserMessage {
             content: vec![ContentBlock::Text { text: body.clone() }],
+            from: None,
         });
         let view = derive(&user, false, "h/t");
         assert!(view.parts.len() >= 3);

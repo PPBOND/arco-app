@@ -18,7 +18,7 @@ use arco_mobile_core::{
     proto::{RequestBody, RequestResolution, rpc::AuthSession},
     random,
     relay::{self, RelayPairFailure, RelaySecret},
-    session::{Draft, Link, Notice, NoticeKind, Refusal, Session},
+    session::{Delivery, Draft, Link, Notice, NoticeKind, Refusal, Session},
     tr, trf,
 };
 use makepad_widgets::*;
@@ -46,7 +46,7 @@ use crate::{
     services,
     state::{
         Active, AppAction, AppState, Confirm, PairForm, Picker, ProjectSort, QuestionsDraft,
-        Screen, Tab,
+        Screen, SentAction, Tab,
     },
     style::{self, SymbolSet},
     workbench::WorkAction,
@@ -442,6 +442,9 @@ pub struct App {
     /// The screen shown last.
     #[rust]
     page: Option<Screen>,
+    /// A conversation opened with what the user wrote while it started.
+    #[rust]
+    writing_on: bool,
     /// What the widget on the phone's home screen was given last.
     #[rust]
     widget: Option<String>,
@@ -473,6 +476,8 @@ impl LiveRegister for App {
 
 impl AppMain for App {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        let touch = crate::kit::touch::by_the_middle(event);
+        let event = touch.as_ref().unwrap_or(event);
         let modal = self.state.confirm.is_some() || self.state.locked;
         if self.first_frame.is_event(event).is_some() {
             services::started();
@@ -1287,11 +1292,7 @@ impl App {
                 self.state.viewer = Some(key);
             }
             AppAction::CloseViewer => self.close_viewer(cx),
-            AppAction::CheckDelivery => {
-                if let Some(key) = self.draft_key() {
-                    self.state.confirm = Some(Confirm::SendAsNew { key });
-                }
-            }
+            AppAction::Sent(action) => self.settle_sent(action),
             AppAction::Browse(dir) => {
                 let cwd = self
                     .state
@@ -1415,6 +1416,34 @@ impl App {
             Screen::Files => self.state.attach_to.clone(),
             _ => None,
         }
+    }
+
+    /// Does what the user chose for the message that waits over the composer on screen.
+    fn settle_sent(&mut self, action: SentAction) {
+        let Some(key) = self.draft_key() else {
+            return;
+        };
+        let Some(session) = self.state.session_mut() else {
+            return;
+        };
+        // The host may have it after all: sending it again could double it.
+        let unknown = session
+            .draft(&key)
+            .and_then(|draft| draft.attempt.as_ref())
+            .is_some_and(|sent| sent.delivery == Delivery::Unknown);
+        let result = match action {
+            SentAction::Again if unknown => {
+                self.state.confirm = Some(Confirm::SendAsNew { key });
+                return;
+            }
+            SentAction::Again => session.resend(&key),
+            SentAction::TakeBack => session.take_back_sent(&key),
+            SentAction::Forget => {
+                self.state.confirm = Some(Confirm::ForgetSent { key });
+                return;
+            }
+        };
+        self.report(Some(result));
     }
 
     fn begin_attach(&mut self) {
@@ -1546,7 +1575,14 @@ impl App {
                 let result = self
                     .state
                     .session_mut()
-                    .map(|session| session.resend_unknown(&key));
+                    .map(|session| session.resend(&key));
+                self.report(result);
+            }
+            Confirm::ForgetSent { key } => {
+                let result = self
+                    .state
+                    .session_mut()
+                    .map(|session| session.forget_sent(&key));
                 self.report(result);
             }
             Confirm::Stop { .. } => {
@@ -1643,8 +1679,8 @@ impl App {
     }
 
     /// Writes the drafts file, then hands queued requests to the connection. A first submit
-    /// leaves only once its receipt is on storage: if that write fails it is taken back and its
-    /// text stays in the composer, because after a crash nothing could tell whether it arrived.
+    /// leaves only once its receipt is on storage: if that write fails it is taken back into the
+    /// composer, because after a crash nothing could tell whether it arrived.
     /// An edit from a message and a queued message taken back leave only once the message is
     /// saved on its way back, or the host could take out a message nothing on the phone holds.
     fn commit(&mut self) {
@@ -1819,6 +1855,7 @@ impl App {
         };
         if on_form && session.new_thread_draft_key().as_deref() == Some(started.key.as_str()) {
             session.open_started(&started);
+            self.writing_on = session.draft(&started.thread_id).is_some();
             self.state.screen = Screen::Chat;
             self.state.expanded = Default::default();
         } else {

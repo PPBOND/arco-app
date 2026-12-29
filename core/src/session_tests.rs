@@ -28,6 +28,7 @@ fn info() -> AppInfo {
         data_dir: "C:/Users/me/.arco".into(),
         remote_client: true,
         content_connections: false,
+        full_access: true,
     }
 }
 
@@ -54,6 +55,9 @@ fn summary(id: &str, cwd: &str, status: ThreadStatus) -> ThreadSummary {
         internal: false,
         unseen_failure_id: None,
         can_accept_direct_input: None,
+        parent_led: false,
+        after_answer: None,
+        last_turn: None,
     }
 }
 
@@ -368,6 +372,7 @@ fn older_pages_carry_the_snapshot_seq_and_history_changes_reopen() {
         Ok(Reply::ThreadItems(ThreadItemsResult {
             items: vec![message("a", 10, ""), message("b", 20, "")],
             has_more: true,
+            seq: None,
         })),
     );
     let thread = session.thread.as_mut().unwrap();
@@ -406,14 +411,12 @@ fn a_lost_send_is_checked_with_recover_only_and_never_resent() {
         reason: "gone".into(),
         retry_in: std::time::Duration::from_secs(1),
     });
-    let draft = session.draft("fake:a").unwrap();
+    let attempt = session.draft("fake:a").unwrap().attempt.as_ref().unwrap();
     assert_eq!(
-        draft.attempt.as_ref().unwrap().delivery,
-        Delivery::Unconfirmed
+        (attempt.text.as_str(), attempt.delivery),
+        ("Ship it", Delivery::Unconfirmed)
     );
-    assert_eq!(draft.text, "Ship it");
-    session.set_draft_text("fake:a", "edited while unconfirmed");
-    assert_eq!(session.draft("fake:a").unwrap().text, "Ship it");
+    session.set_draft_text("fake:a", "written while unconfirmed");
     assert_eq!(session.send(), Err(Refusal::Offline));
 
     session.on_net(NetEvent::Ready {
@@ -428,9 +431,123 @@ fn a_lost_send_is_checked_with_recover_only_and_never_resent() {
     assert_eq!(sends.len(), 1);
     assert_eq!(sends[0].2["recoverOnly"], true);
     assert_eq!(sends[0].2["clientMessageId"], message_id.as_str());
+    assert_eq!(sends[0].2["content"], serde_json::json!([]), "a check carries nothing");
     find(&requests, "threads.open");
     reply(&mut session, sends[0].0, Ok(Reply::Empty));
+    let draft = session.draft("fake:a").unwrap();
+    assert_eq!(
+        (draft.text.as_str(), draft.attempt.is_none()),
+        ("written while unconfirmed", true)
+    );
+}
+
+/// A message leaves the composer when it is sent. However long the host takes to confirm it, and
+/// whatever comes of it, the next one can be written: a picture over a slow link once locked the
+/// composer for good.
+#[test]
+fn the_composer_is_free_while_a_message_is_on_its_way() {
+    let mut session = viewing("fake:a", Vec::new(), 1);
+    let writes = |session: &mut Session, text: &str| {
+        let shown = session.draft("fake:a").map_or(String::new(), |draft| draft.text.clone());
+        assert!(session.edit_draft_text("fake:a", &shown, text), "{text}");
+        session.attach_image("fake:a", "image/png", b"two").unwrap();
+        let draft = session.draft("fake:a").unwrap().clone();
+        assert_eq!((draft.text.as_str(), draft.images.len()), (text, 1));
+        session.detach_image("fake:a", &draft.images[0].id);
+        let sent = draft.attempt.unwrap();
+        assert_eq!((sent.text.as_str(), sent.images.len()), ("Look", 1));
+        sent.delivery
+    };
+    session.set_draft_text("fake:a", "Look");
+    session.attach_image("fake:a", "image/png", b"one").unwrap();
+    session.send().unwrap();
+    assert!(session.draft("fake:a").unwrap().is_blank());
+    let (id, params) = find(&sent(&mut session), "threads.send");
+    assert_eq!(params["content"][1]["data"], BASE64_STANDARD.encode("one"));
+    assert_eq!(writes(&mut session, "a"), Delivery::Sending);
+    assert_eq!(session.send(), Err(Refusal::Busy), "one after the other");
+    reply(&mut session, id, Err(Failure::Disconnected));
+    assert_eq!(writes(&mut session, "ab"), Delivery::Unconfirmed);
+    session.on_net(NetEvent::Ready {
+        info: info(),
+        device_id: None,
+    });
+    assert_eq!(writes(&mut session, "abc"), Delivery::Checking);
+    let requests = sent(&mut session);
+    let (open, _) = find(&requests, "threads.open");
+    let fresh = snapshot("fake:a", Vec::new(), 1, false);
+    reply(&mut session, open, Ok(Reply::ThreadOpen(Box::new(fresh))));
+    let (check, params) = find(&requests, "threads.send");
+    assert_eq!(params["content"], serde_json::json!([]), "the picture does not go up again");
+    reply(&mut session, check, Err(rpc_error(ErrorCode::DeliveryUnknown)));
+    assert_eq!(writes(&mut session, "abcd"), Delivery::Unknown);
+    assert_eq!(session.send(), Err(Refusal::Unsettled));
+    // The next one goes once the user has seen to the first.
+    session.forget_sent("fake:a").unwrap();
+    session.send().unwrap();
+    let (id, params) = find(&sent(&mut session), "threads.send");
+    assert_eq!(params["content"], serde_json::json!([{"type": "text", "text": "abcd"}]));
+    reply(&mut session, id, Ok(Reply::Empty));
     assert_eq!(session.draft("fake:a"), None);
+}
+
+/// A message the host did not take never pushes into what the user is writing. It waits until
+/// the user sends it again, takes it back or drops it.
+#[test]
+fn a_refused_message_waits_beside_the_one_being_written() {
+    let refused = |typed: &str| {
+        let mut session = viewing("fake:a", Vec::new(), 1);
+        session.set_draft_text("fake:a", "First @a.rs ");
+        session.attach_file("fake:a", "a.rs");
+        session.attach_image("fake:a", "image/png", b"one").unwrap();
+        session.send().unwrap();
+        let (id, _) = find(&sent(&mut session), "threads.send");
+        assert_eq!(session.take_back_sent("fake:a"), Err(Refusal::Busy));
+        assert_eq!(session.forget_sent("fake:a"), Err(Refusal::Busy));
+        session.set_draft_text("fake:a", typed);
+        reply(&mut session, id, Err(rpc_error(ErrorCode::BadRequest)));
+        session
+    };
+    // Nothing written since: it is back as it was.
+    let session = refused("");
+    let draft = session.draft("fake:a").unwrap();
+    assert_eq!(
+        (draft.text.as_str(), draft.files.len(), draft.images.len(), draft.attempt.is_none()),
+        ("First @a.rs ", 1, 1, true)
+    );
+
+    let mut session = refused("Second");
+    let draft = session.draft("fake:a").unwrap();
+    let waiting = draft.attempt.as_ref().unwrap();
+    assert_eq!(
+        (draft.text.as_str(), waiting.text.as_str(), waiting.delivery),
+        ("Second", "First @a.rs ", Delivery::NotSent)
+    );
+    assert_eq!(session.send(), Err(Refusal::Unsettled));
+    // It has no way back while its picture has no room, and loses nothing.
+    for _ in 0..MAX_IMAGES {
+        session.attach_image("fake:a", "image/png", b"more").unwrap();
+    }
+    assert_eq!(session.take_back_sent("fake:a"), Err(Refusal::NoImageRoom));
+    let extra = session.draft("fake:a").unwrap().images[0].id.clone();
+    session.detach_image("fake:a", &extra);
+    session.take_back_sent("fake:a").unwrap();
+    let draft = session.draft("fake:a").unwrap();
+    assert_eq!(
+        (draft.text.as_str(), draft.files.len(), draft.images.len(), draft.attempt.is_none()),
+        ("First @a.rs \n\nSecond", 1, MAX_IMAGES, true)
+    );
+    assert_eq!(session.take_back_sent("fake:a"), Err(Refusal::Empty));
+
+    // Sent again it is a new message with the same content.
+    let mut session = refused("Second");
+    session.resend("fake:a").unwrap();
+    let (id, params) = find(&sent(&mut session), "threads.send");
+    assert_eq!(params["content"][0]["text"], "First @a.rs ");
+    assert_eq!(params["content"].as_array().unwrap().len(), 3);
+    assert!(params.get("recoverOnly").is_none());
+    reply(&mut session, id, Ok(Reply::Empty));
+    assert_eq!(session.draft("fake:a").unwrap().text, "Second");
 }
 
 #[test]
@@ -461,11 +578,12 @@ fn unknown_delivery_keeps_the_text_until_the_user_sends_it_as_new() {
             .iter()
             .any(|notice| notice.kind == NoticeKind::Error)
     );
-    assert_eq!(session.send(), Err(Refusal::Busy));
+    assert_eq!(session.send(), Err(Refusal::Unsettled));
     assert!(sent(&mut session).is_empty());
 
-    session.resend_unknown("fake:a").unwrap();
-    assert_eq!(session.draft("fake:a").unwrap().text, "Retry me");
+    session.resend("fake:a").unwrap();
+    let attempt = session.draft("fake:a").unwrap().attempt.as_ref().unwrap();
+    assert_eq!((attempt.text.as_str(), attempt.delivery), ("Retry me", Delivery::Sending));
     let (_, params) = find(&sent(&mut session), "threads.send");
     assert_ne!(params["clientMessageId"], message_id);
     assert!(params.get("recoverOnly").is_none());
@@ -655,6 +773,7 @@ fn a_request_behind_the_first_page_is_loaded_with_its_page() {
         Ok(Reply::ThreadItems(arco_proto::rpc::ThreadItemsResult {
             items,
             has_more,
+            seq: None,
         }))
     };
     reply(&mut session, id, page(vec![message("m50", 50, "older")], true));
@@ -1010,6 +1129,14 @@ fn a_late_stop_reply_does_not_release_the_next_turns_stop() {
     assert!(!session.thread.as_ref().unwrap().interrupting());
 }
 
+/// What the draft sends.
+fn content(draft: &Draft) -> Vec<ContentBlock> {
+    let target = Target::Send {
+        thread_id: "fake:a".into(),
+    };
+    draft.clone().hand_over(target).content()
+}
+
 #[test]
 fn file_blocks_follow_the_mention_text() {
     let mut session = viewing("fake:a", Vec::new(), 1);
@@ -1018,7 +1145,7 @@ fn file_blocks_follow_the_mention_text() {
     let draft = session.draft("fake:a").unwrap();
     assert_eq!(draft.files, ["README.md"]);
     assert_eq!(
-        draft.content(),
+        content(draft),
         vec![
             ContentBlock::Text {
                 text: "@README.md ".into()
@@ -1062,7 +1189,7 @@ fn form_ready(cwd: &str) -> Session {
 fn queued(id: &str) -> QueuedMessage {
     QueuedMessage {
         id: id.into(),
-        content: vec![ContentBlock::Text { text: id.into() }],
+        content: vec![ContentBlock::Text { text: id.into() }].into(),
     }
 }
 
@@ -1200,12 +1327,48 @@ fn new_conversation_drafts_belong_to_their_project() {
     assert_eq!(session.start_thread(), Ok(()));
     let (_, params) = find(&sent(&mut session), "threads.start");
     assert_eq!(params["cwd"], "/one");
-    session.resend_unknown(&two).unwrap();
+    session.resend(&two).unwrap();
     let (_, params) = find(&sent(&mut session), "threads.start");
     assert_eq!(params["cwd"], "/two");
     assert_eq!(params["agentId"], "fake");
     assert_eq!(params["content"][0]["text"], "For two @same.rs ");
     assert!(params.get("recoverOnly").is_none());
+}
+
+/// What the user writes while a conversation starts goes along into it; written for a project the
+/// form has left, it stays there.
+#[test]
+fn what_is_written_while_a_conversation_starts_goes_along() {
+    let start = |session: &mut Session| {
+        let key = session.new_thread_draft_key().unwrap();
+        session.set_draft_text(&key, "Begin");
+        session.start_thread().unwrap();
+        session.set_draft_text(&key, "and then");
+        assert_eq!(session.start_thread(), Err(Refusal::Busy));
+        let (id, _) = find(&sent(session), "threads.start");
+        let thread = summary("fake:new", "/one", ThreadStatus::Running);
+        reply(session, id, Ok(Reply::Thread(ThreadResult { thread })));
+        (key, session.take_started().unwrap())
+    };
+    let mut session = form_ready("/one");
+    let (key, started) = start(&mut session);
+    session.open_started(&started);
+    assert_eq!(session.draft(&key), None);
+    let draft = session.draft("fake:new").unwrap();
+    assert_eq!((draft.text.as_str(), draft.attempt.is_none()), ("and then", true));
+
+    let mut session = form_ready("/one");
+    let (key, started) = start(&mut session);
+    session.set_draft_text("fake:new", "Already here");
+    session.open_started(&started);
+    assert_eq!(session.draft("fake:new").unwrap().text, "Already here");
+    assert_eq!(session.draft(&key).unwrap().text, "and then");
+
+    let mut session = form_ready("/one");
+    let (key, started) = start(&mut session);
+    session.release_started(&started);
+    assert_eq!(session.draft("fake:new"), None);
+    assert_eq!(session.draft(&key).unwrap().text, "and then");
 }
 
 #[test]
@@ -1810,7 +1973,7 @@ fn phone_images_follow_the_agent_and_the_limits() {
     session.set_draft_text("fake:a", "What is this? @notes.md ");
     let draft = session.draft("fake:a").unwrap().clone();
     assert_eq!(
-        draft.content().last(),
+        content(&draft).last(),
         Some(&ContentBlock::Image {
             mime_type: "image/jpeg".into(),
             data: Some("iVBORwECAw==".into()),
@@ -1839,9 +2002,10 @@ fn phone_images_follow_the_agent_and_the_limits() {
     assert_eq!(params["content"][2]["type"], "image");
     assert_eq!(params["content"][2]["mimeType"], "image/jpeg");
     assert_eq!(params["content"][2]["data"], "iVBORwECAw==");
-    // Clearing removes files, images and the mention attaching added, never while sending.
+    // Clearing the composer leaves the message on its way alone.
     session.clear_attachments("fake:a");
-    assert_eq!(session.draft("fake:a").unwrap().images.len(), 1);
+    let sent = session.draft("fake:a").unwrap().attempt.as_ref().unwrap();
+    assert_eq!((sent.files.len(), sent.images.len()), (1, 1));
 }
 
 #[test]
@@ -2705,7 +2869,7 @@ fn stop_after_explicit_resend_waits_for_confirmation() {
     }
     s.thread.as_mut().unwrap().summary.as_mut().unwrap().status = ThreadStatus::Running;
     assert!(!s.thread.as_ref().unwrap().confirm_stop());
-    s.resend_unknown("fake:a").unwrap();
+    s.resend("fake:a").unwrap();
     assert!(s.thread.as_ref().unwrap().confirm_stop());
 }
 
@@ -2934,7 +3098,7 @@ fn held_drafts_take_no_input_until_the_saved_ones_are_imported() {
     );
     assert_eq!(session.send(), Err(Refusal::DraftsUnread));
     assert_eq!(session.start_thread(), Err(Refusal::DraftsUnread));
-    assert_eq!(session.resend_unknown("t"), Err(Refusal::DraftsUnread));
+    assert_eq!(session.resend("t"), Err(Refusal::DraftsUnread));
     assert!(sent(&mut session).is_empty());
     session.import_drafts(BTreeMap::from([(
         "t".to_owned(),

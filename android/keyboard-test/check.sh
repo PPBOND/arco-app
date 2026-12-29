@@ -4,7 +4,8 @@
 # It drives a paired app on a disposable emulator with the scriptable keyboard next to this file and
 # reads the result where it counts: in the draft the app saved. The emulator needs root (a "Google
 # APIs" image) and a 1080x2400 screen at 420 dpi, which the taps below are made for. The app has to
-# be paired with a throwaway computer and its first conversation has to accept messages.
+# be paired with a throwaway computer and its first conversation has to accept messages and pictures.
+# The cases with a picture also need one on the phone; one of them sends a message.
 #
 #   ADB=.../adb SERIAL=emulator-5554 PROBE=.../probe.apk android/keyboard-test/check.sh app.apk
 set -u
@@ -71,6 +72,27 @@ sys.exit(0 if want in texts(json.load(open(f"{work}/draft", encoding="utf8"))) e
 PY
 }
 
+hide() { shown && { a shell input keyevent BACK; sleep 1.5; }; return 0; }
+clear_draft() { composer; keyboard '[["finish"],["sel",0,0],["del",0,99999]]' 1; }
+finger() { # finger <x> <y> <width> : a finger as a touch screen reports it, with a size; "input tap" has none
+  local dev; dev=$(a shell getevent -pl 2>/dev/null | awk '/add device/ {d=$4} /multi_touch_1"/ {print d; exit}' | tr -d '\r')
+  a shell "for e in '3 47 0' '3 57 $((RANDOM + 1))' '3 53 $(($1 * 32767 / 1080))' '3 54 $(($2 * 32767 / 2400))' '3 48 $(($3 * 15))' '3 49 $(($3 * 15))' '3 58 300' '1 330 1' '0 0 0'; do sendevent $dev \$e; done
+           sleep 0.09; sendevent $dev 3 57 4294967295; sendevent $dev 1 330 0; sendevent $dev 0 0 0"
+}
+opens() { # opens <x> <y> <width> : a finger there brings the keyboard up and leaves the conversation as it is
+  hide; finger "$@"; for _ in 1 2 3 4 5 6; do sleep 0.5; shown && return 0; done; return 1
+}
+picture() { # picks the newest picture of the phone; the sheet stands lower for an agent without commands
+  local row; hide
+  for row in 1984 2144; do
+    a shell input tap 94 2174; sleep 2; a shell input tap 300 $row; sleep 4
+    a shell dumpsys window | grep mCurrentFocus | grep -q $APP || break
+    a shell input keyevent BACK; sleep 1
+  done
+  a shell input tap 177 1586; sleep 4; draft | grep -q '"images":\[{'
+}
+offline() { a shell "iptables -$1 OUTPUT -m owner --uid-owner $(a shell stat -c %u /data/data/$APP | tr -d '\r') -j DROP"; }
+
 event() { # event <name> <during> <afterwards> : with the keyboard open, then the app has to take text
   wanted "$1" || return
   open_chat && composer; local before; before=$(pid)
@@ -116,6 +138,30 @@ event "night mode" 'a shell cmd uimode night yes > /dev/null' 'a shell cmd uimod
 NAV=com.android.internal.systemui.navbar
 event "activity recreated" "a shell cmd overlay enable-exclusive --category $NAV.threebutton" "a shell cmd overlay enable-exclusive --category $NAV.gestural"
 event "activity destroyed in the background" 'a shell settings put global always_finish_activities 1; a shell input keyevent HOME; sleep 3; a shell am start -n $APP/.MakepadApp > /dev/null 2>&1' 'a shell settings put global always_finish_activities 0'
+
+# A finger is as wide as the controls under the text. They once took its taps: the sheet of the
+# model came instead of the keyboard, and beside the send button the message went out.
+if wanted finger; then
+  open_chat; clear_draft; bad=""
+  for at in "540 2036" "100 2036" "980 2036" "540 2085"; do opens $at 120 || bad="$bad ($at)"; done
+  [ -z "$bad" ] && pass "finger on the text" || fail "finger on the text: no keyboard at$bad"
+fi
+if wanted picture; then
+  open_chat; clear_draft; composer # with the keyboard up, which the picker puts away
+  if picture; then
+    bad=""; for at in "540 1900" "540 2036" "900 1860" "980 2036"; do opens $at 120 || bad="$bad ($at)"; done
+    [ -z "$bad" ] && takes_text && draft | grep -q '"images":\[{' && pass "picture in the message" || fail "picture in the message: at$bad"
+  else fail "picture in the message: none was picked"; fi
+fi
+# A message on its way once locked the text until the computer answered, and for good when it could
+# not: a picture over a slow link ended all typing.
+if wanted "on its way"; then
+  open_chat; composer; keyboard '[["finish"],["sel",0,0],["del",0,99999],["commit","sent offline"]]' 1.5
+  offline I; a shell input tap 980 1422; sleep 1.5
+  draft | grep -q '"sent":{[^}]*"text":"sent offline"' && takes_text && ok=1 || ok=
+  offline D
+  hide; opens 540 2036 60 && [ -n "$ok" ] && takes_text && pass "typing with a message on its way" || fail "typing with a message on its way"
+fi
 
 if wanted paste; then # the text menu stands above the empty composer, "Paste" first
   open_chat; composer; keyboard '[["finish"],["sel",0,0],["del",0,99999],["clip","p🎉👨‍👩‍👧𠮷 q"]]' 1.5

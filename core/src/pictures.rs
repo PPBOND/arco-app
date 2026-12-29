@@ -426,7 +426,12 @@ impl Session {
         match place(thread.timeline.as_ref(), key)? {
             Place::File(path) => {
                 let cwd = thread.cwd()?.to_owned();
-                let params = WorkspaceFileParams { cwd, path, edge };
+                let params = WorkspaceFileParams {
+                    cwd,
+                    path,
+                    edge,
+                    known_snapshot: None,
+                };
                 self.request("workspace.readFile", &params, ReplyKind::File, pending);
             }
             Place::Item { ordinal, index } => {

@@ -4,7 +4,7 @@
 use arco_mobile_core::{
     options,
     proto::AuthState,
-    session::{Delivery, Draft, Refusal},
+    session::{Attempt, Delivery, Draft, Refusal},
     tr, trf,
 };
 use makepad_widgets::*;
@@ -17,6 +17,7 @@ use crate::{
     },
     screens::{
         chat::{fill_capsules, tray_footer},
+        outgoing::OutgoingCardWidgetExt,
         sheet::{self, SheetHit, SheetRow},
     },
     state::{AppAction, AppState, ImageKey, Picker},
@@ -33,6 +34,7 @@ live_design! {
     use crate::kit::agent_mark::*;
     use crate::kit::touch_scroll::*;
     use crate::kit::composer_tray::*;
+    use crate::screens::outgoing::*;
     use crate::screens::sheet::Sheet;
     use crate::screens::threads::*;
 
@@ -127,6 +129,9 @@ live_design! {
                         text = { width: Fill }
                         all_agents = <View> {
                             width: Fit, height: Fit
+                            // As large as a finger, without moving what is around it.
+                            padding: {left: 20, right: 12, top: 12, bottom: 12}
+                            margin: {right: -12, top: -12, bottom: -12}
                             cursor: Hand
                             all_label = <Label> {
                                 padding: 0
@@ -151,11 +156,6 @@ live_design! {
                             options_note = <MutedText> { width: Fill }
                         }
                         prepare = <MiniButton> { visible: false }
-                        delivery_box = <View> {
-                            width: Fill, height: Fit
-                            delivery = <MutedText> { width: Fill }
-                        }
-                        send_new = <MiniButton> { visible: false }
                     }
                     // The newest conversations, to go on with instead of starting anew.
                     recent_box = <View> {
@@ -178,6 +178,7 @@ live_design! {
                     }
                 }
             }
+            outgoing = <OutgoingCard> {}
             composer = <ComposerTray> {}
         }
         picker = <Sheet> {
@@ -223,6 +224,13 @@ pub struct NewThreadScreen {
     /// The screen height the sheet's list was last fitted to; negative after new rows.
     #[rust]
     sheet_height: f64,
+}
+
+/// A conversation is being started from this draft.
+fn starting(draft: Option<&Draft>) -> bool {
+    draft
+        .and_then(|draft| draft.attempt.as_ref())
+        .is_some_and(Attempt::is_under_way)
 }
 
 /// The agents of the rows and how many agents are installed.
@@ -367,13 +375,13 @@ impl Widget for NewThreadScreen {
         }
         // Another folder only while nothing is being started from this one.
         if (tapped(self.view(ids!(folder))) || tapped(self.view(ids!(branch))))
-            && !form_draft(state).is_some_and(Draft::is_locked)
+            && !starting(form_draft(state))
             && let Some(cwd) = state.session().and_then(|s| s.new_thread.cwd.clone())
         {
             intents.push(AppAction::Work(WorkAction::OpenFolders(cwd)));
         }
-        if self.button(ids!(send_new)).clicked(actions) {
-            intents.push(AppAction::CheckDelivery);
+        if let Some(action) = self.outgoing_card(ids!(outgoing)).chosen(actions) {
+            intents.push(AppAction::Sent(action));
         }
         if self.view(ids!(picker.scrim)).finger_up(actions).is_some() {
             intents.push(AppAction::ClosePicker);
@@ -562,11 +570,6 @@ impl NewThreadScreen {
             &self.button(ids!(prepare)),
             tr!("从智能体加载选项", "Load options from the agent"),
         );
-        style::set_button(
-            cx,
-            &self.button(ids!(send_new)),
-            tr!("作为新会话开始", "Start as a new conversation"),
-        );
         let chosen = form
             .agent_id
             .as_ref()
@@ -620,41 +623,28 @@ impl NewThreadScreen {
 
         let empty = Draft::default();
         let draft = form_draft(state).unwrap_or(&empty);
-        let delivery = draft.attempt.as_ref().map(|attempt| attempt.delivery);
-        let text = match delivery {
-            Some(Delivery::Sending) => tr!("正在开始…", "Starting…"),
-            Some(Delivery::Unconfirmed | Delivery::Checking) => tr!(
-                "正在确认电脑是否已开始这个会话，不会重复开始。",
-                "Checking whether the host started this conversation. It will not be started again."
-            ),
-            Some(Delivery::Unknown) => tr!(
-                "电脑无法确认这个会话是否已开始。请先查看项目的会话列表。",
-                "The host cannot confirm whether this conversation started. Check the project's list first."
-            ),
-            None => "",
-        };
-        self.view(ids!(delivery_box))
-            .set_visible(cx, !text.is_empty());
-        set_label(cx, &self.label(ids!(delivery)), text);
-        let unknown = delivery == Some(Delivery::Unknown);
-        self.button(ids!(send_new)).set_visible(cx, unknown);
-        let quiet = note.is_empty() && options_note.is_empty() && text.is_empty();
+        self.outgoing_card(ids!(outgoing))
+            .show(cx, draft.attempt.as_ref(), true);
+        let quiet = note.is_empty() && options_note.is_empty();
         self.view(ids!(notes)).set_visible(cx, !quiet);
 
         let prompt = self.prompt_input(ids!(prompt));
-        let typed =
-            !draft.text.trim().is_empty() || !draft.files.is_empty() || !draft.images.is_empty();
         let usable = chosen.is_some_and(|agent| agent.auth.state != AuthState::Required);
-        let enabled =
-            state.is_ready() && typed && usable && !draft.is_locked() && changing.is_none();
-        let busy = matches!(delivery, Some(Delivery::Sending | Delivery::Checking));
+        let enabled = state.is_ready()
+            && !draft.is_blank()
+            && usable
+            && !starting(Some(draft))
+            && changing.is_none();
+        let busy = draft.attempt.as_ref().is_some_and(|attempt| {
+            matches!(attempt.delivery, Delivery::Sending | Delivery::Checking)
+        });
         // Saved drafts that cannot be read yet take no input.
         let held = session.drafts_held();
         prompt.configure(
             cx,
             Task::Send,
             enabled && !held,
-            draft.is_locked() || held,
+            held,
             busy,
         );
         prompt.set_stop(cx, false, false);
@@ -676,7 +666,7 @@ impl NewThreadScreen {
             prompt.set_text(cx, "");
         }
         prompt.set_attachments(cx, &draft.files, &draft.images);
-        prompt.set_plus_visible(cx, form.cwd.is_some() && !draft.is_locked());
+        prompt.set_plus_visible(cx, form.cwd.is_some());
         let fallback = chosen.map(|agent| agent.name.as_str());
         fill_capsules(
             cx,

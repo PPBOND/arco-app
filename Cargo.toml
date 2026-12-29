@@ -8,16 +8,16 @@ members = ["core", "app"]
 exclude = ["third_party/makepad-draw", "third_party/makepad-code-editor"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/PPBOND/arco-app"
 publish = false
 
 [workspace.dependencies]
-arco-proto = { git = "https://github.com/PPBOND/arco.git", rev = "2d0671aa31382613d1a1a300f26bfb51de1ecaed" }
-arco-relay-client = { git = "https://github.com/PPBOND/arco.git", rev = "2d0671aa31382613d1a1a300f26bfb51de1ecaed" }
-arco-relay-channel = { git = "https://github.com/PPBOND/arco.git", rev = "2d0671aa31382613d1a1a300f26bfb51de1ecaed" }
+arco-proto = { git = "https://github.com/PPBOND/arco.git", rev = "d4b99ab816356b714d818f38772aaca1812e79b6" }
+arco-relay-client = { git = "https://github.com/PPBOND/arco.git", rev = "d4b99ab816356b714d818f38772aaca1812e79b6" }
+arco-relay-channel = { git = "https://github.com/PPBOND/arco.git", rev = "d4b99ab816356b714d818f38772aaca1812e79b6" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 

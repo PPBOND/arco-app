@@ -163,7 +163,7 @@ impl Reads {
     /// `Some` once nothing was asked for a while, `None` when the link failed.
     async fn exchange(&mut self, wire: &mut Wire, sink: &impl EventSink) -> Option<()> {
         for read in self.unfinished() {
-            wire.send(read.id, &read.method, &read.params).await.ok()?;
+            wire.send(read.id, &read.method, &read.params).ok()?;
         }
         let mut waiting_since = Instant::now();
         let mut pings = INTERNAL_ID_BASE;
@@ -179,7 +179,7 @@ impl Reads {
                         waiting_since = Instant::now();
                     }
                     self.pending.insert(read.id, read.clone());
-                    wire.send(read.id, &read.method, &read.params).await.ok()?;
+                    wire.send(read.id, &read.method, &read.params).ok()?;
                 }
                 message = wire.recv() => {
                     let (Frame::Reply { id, result }, bytes) = message.ok()? else {
@@ -206,7 +206,7 @@ impl Reads {
                     }
                     pings += 1;
                     pinged = Some(Instant::now());
-                    wire.send(pings, "app.ping", &serde_json::json!({})).await.ok()?;
+                    wire.send(pings, "app.ping", &serde_json::json!({})).ok()?;
                 }
                 _ = sleep(self.quiet), if !busy => return Some(()),
             }

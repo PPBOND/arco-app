@@ -663,7 +663,7 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
             .and_then(|thread| thread.timeline.as_ref())
             .is_some_and(|timeline| {
                 timeline.items().iter().any(|item| {
-                    matches!(&item.kind, ItemKind::UserMessage { content }
+                    matches!(&item.kind, ItemKind::UserMessage { content, from: None }
                         if content.iter().any(|block| matches!(block,
                             arco_mobile_core::proto::ContentBlock::Image { mime_type, .. } if mime_type == "image/png")))
                 })
@@ -699,21 +699,18 @@ fn a_paired_phone_drives_a_real_core_over_the_local_network() {
     // After a lost answer the phone only asks for the receipt; it never sends again.
     let mut restarted = Phone::connect(endpoint.clone(), &credential);
     let attempt = |id: &str| Draft {
-        text: "Request approval before stop".into(),
-        files: Vec::new(),
-        inserted: Vec::new(),
-        images: Vec::new(),
         attempt: Some(arco_mobile_core::session::Attempt {
             client_message_id: id.into(),
-            content: vec![arco_mobile_core::proto::ContentBlock::Text {
-                text: "Request approval before stop".into(),
-            }],
+            text: "Request approval before stop".into(),
+            files: Vec::new(),
+            inserted: Vec::new(),
+            images: Vec::new(),
             target: Target::Send {
                 thread_id: started.clone(),
             },
             delivery: Delivery::Unconfirmed,
         }),
-        returning: Vec::new(),
+        ..Draft::default()
     };
     restarted.session.import_drafts(BTreeMap::from([
         (started.clone(), attempt(&receipt)),

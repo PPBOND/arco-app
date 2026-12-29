@@ -1989,6 +1989,7 @@ mod tests {
                 data_dir: "C:/Users/me/.arco".into(),
                 remote_client: true,
                 content_connections: false,
+                full_access: true,
             },
             device_id: None,
         });

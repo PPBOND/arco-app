@@ -15,8 +15,8 @@ use arco_mobile_core::{
     options,
     proto::{ContentBlock, RequestBody, ThreadStatus, ThreadUsage},
     session::{
-        Delivery, Draft, OpenThread, Refusal, SendMode, Session, Suggestion, accept_mention,
-        mention_at,
+        Attempt, Delivery, Draft, OpenThread, Refusal, SendMode, Session, Suggestion,
+        accept_mention, mention_at,
     },
     tr, trf,
 };
@@ -31,6 +31,7 @@ use crate::{
     plan_limits,
     screens::{
         chat_actions::{self, ChatAction, FindRow, SideRow},
+        outgoing::OutgoingCardWidgetExt,
         sheet::{self, SheetHit, SheetRow},
     },
     state::{AppAction, AppState, ImageKey, Picker},
@@ -47,6 +48,7 @@ live_design! {
     use crate::kit::composer_tray::*;
     use crate::screens::sheet::Sheet;
     use crate::screens::chat_actions::*;
+    use crate::screens::outgoing::*;
 
     // What can be done with a waiting message; "Send now" stands on a tint of the accent.
     QueueAction = <IconButton> {
@@ -154,50 +156,7 @@ live_design! {
                 }
             }
             messages = <Messages> {}
-            // A message whose delivery is not confirmed: what it was, what the phone does about
-            // it, and the one way to send it again.
-            delivery = <View> {
-                visible: false
-                width: Fill, height: Fit
-                <StripCard> {
-                    flow: Right, spacing: 8
-                    align: {y: 0.5}
-                    padding: {left: 18, right: 14, top: 12, bottom: 14}
-                    draw_bg: { color: (ARCO_WARNING_BG) }
-                    checking_box = <View> {
-                        width: Fit, height: Fit
-                        <Symbol> {
-                            icon_walk: { width: 20, height: 20 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/clock.svg"), color: (ARCO_WARNING) }
-                        }
-                    }
-                    unknown_box = <View> {
-                        visible: false
-                        width: Fit, height: Fit
-                        <Symbol> {
-                            icon_walk: { width: 20, height: 20 }
-                            draw_icon: { svg_file: dep("crate://self/resources/icons/alert.svg"), color: (ARCO_DANGER) }
-                        }
-                    }
-                    <View> {
-                        width: Fill, height: Fit
-                        flow: Down, spacing: 1
-                        message = <Label> {
-                            width: Fill
-                            padding: 0
-                            flow: Right
-                            draw_text: { color: (ARCO_TEXT), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_FACTS) } }
-                        }
-                        text = <Label> {
-                            width: Fill
-                            padding: 0
-                            flow: Right
-                            draw_text: { color: (ARCO_MUTED), text_style: <ArcoRegular> { font_size: (ARCO_SIZE_TAG), line_spacing: 1.3 } }
-                        }
-                    }
-                    send_new = <MiniButton> {}
-                }
-            }
+            outgoing = <OutgoingCard> {}
             // The waiting messages: folded to the first one and the count, and unfolded to every
             // message with its actions.
             queue = <View> {
@@ -241,7 +200,7 @@ live_design! {
                             head = <View> {
                                 width: Fill, height: Fit
                                 spacing: 6
-                                padding: {top: 2, bottom: 2}
+                                padding: {top: 8, bottom: 8}
                                 align: {y: 0.5}
                                 cursor: Hand
                                 <Symbol> {
@@ -256,7 +215,7 @@ live_design! {
                             collapse = <View> {
                                 width: Fit, height: Fit
                                 spacing: 3
-                                padding: {left: 6, right: 6, top: 4, bottom: 4}
+                                padding: {left: 12, right: 6, top: 10, bottom: 10}
                                 align: {y: 0.5}
                                 cursor: Hand
                                 collapse_text = <Label> {
@@ -526,20 +485,6 @@ fn in_flight(draft: &Draft) -> bool {
     )
 }
 
-fn delivery_text(draft: &Draft) -> Option<&'static str> {
-    Some(match draft.attempt.as_ref()?.delivery {
-        Delivery::Sending => tr!("正在发送，等待电脑确认…", "Sending, waiting for the computer…"),
-        Delivery::Unconfirmed | Delivery::Checking => tr!(
-            "正在确认电脑是否收到这条消息，不会重复发送。",
-            "Checking whether the host received this message. It will not be sent again."
-        ),
-        Delivery::Unknown => tr!(
-            "电脑无法确认这条消息。再次发送前请先查看会话。",
-            "The host cannot confirm this message. Check the conversation before sending it again."
-        ),
-    })
-}
-
 fn queued_text(content: &[ContentBlock]) -> &str {
     let text = content
         .iter()
@@ -676,8 +621,8 @@ impl Widget for ChatScreen {
         {
             intents.push(AppAction::ViewImage(ImageKey::Draft { key, image_id }));
         }
-        if self.button(ids!(delivery.send_new)).clicked(actions) {
-            intents.push(AppAction::CheckDelivery);
+        if let Some(action) = self.outgoing_card(ids!(outgoing)).chosen(actions) {
+            intents.push(AppAction::Sent(action));
         }
         for (row, item) in self
             .portal_list(ids!(queue.list))
@@ -869,41 +814,6 @@ impl ChatScreen {
             self.filled = None;
             self.redraw(cx);
         }
-    }
-
-    /// Kettu's strip for a message the host has not confirmed: a clock while the phone checks,
-    /// an alert once the host cannot tell, with the explicit way to send it again.
-    fn fill_delivery(&mut self, cx: &mut Cx, draft: &Draft) {
-        let text = delivery_text(draft);
-        self.view(ids!(delivery)).set_visible(cx, text.is_some());
-        let Some(text) = text else {
-            return;
-        };
-        let unknown = draft
-            .attempt
-            .as_ref()
-            .is_some_and(|attempt| attempt.delivery == Delivery::Unknown);
-        self.view(ids!(delivery.checking_box))
-            .set_visible(cx, !unknown);
-        self.view(ids!(delivery.unknown_box))
-            .set_visible(cx, unknown);
-        let first = draft
-            .attempt
-            .as_ref()
-            .map_or("", |attempt| queued_text(&attempt.content));
-        let columns = self.columns(150.0);
-        style::set_label(
-            cx,
-            &self.label(ids!(delivery.message)),
-            &crate::text::one_line(first, columns),
-        );
-        let label = self.label(ids!(delivery.text));
-        let ink = style::rgb(if unknown { style::RED } else { style::MUTED });
-        label.apply_over(cx, live! { draw_text: { color: (ink) } });
-        style::set_label(cx, &label, text);
-        let send_new = self.button(ids!(delivery.send_new));
-        send_new.set_visible(cx, unknown);
-        style::set_button(cx, &send_new, tr!("作为新消息发送", "Send as new"));
     }
 
     /// Kettu's queue strip: folded to the first waiting message and the count, or unfolded to
@@ -1184,12 +1094,14 @@ impl ChatScreen {
 
         let empty = Draft::default();
         let draft = session.draft(&thread.id).unwrap_or(&empty);
-        self.fill_delivery(cx, draft);
+        self.outgoing_card(ids!(outgoing))
+            .show(cx, draft.attempt.as_ref(), false);
         self.fill_queue(cx, thread);
 
         let ready = state.is_ready() && thread.writable();
-        let typed =
-            !draft.text.trim().is_empty() || !draft.files.is_empty() || !draft.images.is_empty();
+        let typed = !draft.is_blank();
+        // The next message leaves after the one on its way. It can be written meanwhile.
+        let under_way = draft.attempt.as_ref().is_some_and(Attempt::is_under_way);
         let active = thread.is_active();
         let task = composer_task(active, typed, session.can_steer());
         let enabled = ready
@@ -1198,7 +1110,7 @@ impl ChatScreen {
                 // Content on its way back into the draft must arrive before it can be sent.
                 Task::Send | Task::Steer | Task::Queue => {
                     typed
-                        && !draft.is_locked()
+                        && !under_way
                         && resumable
                         && thread.option_change.is_none()
                         && !thread.ops.restoring()
@@ -1214,8 +1126,8 @@ impl ChatScreen {
             enabled,
             // A history that cannot be continued takes no keyboard either. Text already typed
             // stays editable, so it can still be copied out.
-            draft.is_locked() || held || (!resumable && !typed),
-            in_flight(draft),
+            held || (!resumable && !typed),
+            in_flight(draft) && task != Task::Stop,
         );
         prompt.set_stop(
             cx,
@@ -1241,7 +1153,7 @@ impl ChatScreen {
         let commands = !thread.commands.is_empty();
         prompt.set_plus_visible(
             cx,
-            (cwd_known || images || commands) && resumable && !draft.is_locked(),
+            (cwd_known || images || commands) && resumable,
         );
         let fallback =
             summary.and_then(|summary| summary.model.as_deref().or(Some(&summary.agent_id)));

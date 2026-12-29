@@ -31,6 +31,7 @@ fn info() -> AppInfo {
         data_dir: "C:/Users/me/.arco".into(),
         remote_client: true,
         content_connections: false,
+        full_access: true,
     }
 }
 
@@ -104,6 +105,9 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         internal: false,
         unseen_failure_id: None,
         can_accept_direct_input: None,
+        parent_led: false,
+        after_answer: None,
+        last_turn: None,
     }
 }
 
@@ -124,6 +128,7 @@ fn user(id: &str, ordinal: u64, turn: &str, text: &str) -> Item {
         turn,
         ItemKind::UserMessage {
             content: vec![ContentBlock::Text { text: text.into() }],
+            from: None,
         },
     )
 }
@@ -468,6 +473,30 @@ fn editing_from_a_message_takes_it_out_and_back_into_the_composer() {
 }
 
 #[test]
+fn only_messages_of_the_user_come_back_into_the_composer() {
+    use arco_proto::MessageSource;
+    let parent = MessageSource::Parent {
+        thread_id: "claude:parent".into(),
+    };
+    let news = MessageSource::Arco {
+        children: Vec::new(),
+    };
+    for source in [None, Some(parent), Some(news)] {
+        let own = source.is_none();
+        let mut items = history();
+        let ItemKind::UserMessage { from, .. } = &mut items[0].kind else {
+            panic!("the first item is a message");
+        };
+        *from = source;
+        assert_eq!(is_own(&items[0]), own);
+        let session = viewing(items);
+        assert_eq!(session.item_actions("u1").edit, own);
+        assert_eq!(session.ask_edit("u1").is_ok(), own);
+        assert!(session.item_actions("u2").edit);
+    }
+}
+
+#[test]
 fn an_edit_confirmed_after_a_newer_turn_names_the_message_seen_when_asked() {
     let mut session = viewing(history());
     let edit = session.ask_edit("u2").unwrap();
@@ -535,6 +564,7 @@ fn restored_content_keeps_its_files_and_images() {
                         uri: Some("https://example.test/a.png".into()),
                     },
                 ],
+                from: None,
             },
         ),
         end("e1", 2, "t1"),
@@ -721,10 +751,12 @@ fn a_real_rewind_keeps_sending_locked_after_its_dialog_closes() {
         [(
             THREAD.to_owned(),
             Draft {
-                text: "Earlier".into(),
                 attempt: Some(Attempt {
                     client_message_id: "m1".into(),
-                    content: text("Earlier"),
+                    text: "Earlier".into(),
+                    files: Vec::new(),
+                    inserted: Vec::new(),
+                    images: Vec::new(),
                     target: Target::Send {
                         thread_id: THREAD.into(),
                     },
@@ -740,7 +772,7 @@ fn a_real_rewind_keeps_sending_locked_after_its_dialog_closes() {
     session.close_rewind();
     assert!(ops(&session).rewind.is_none());
     assert!(ops(&session).restoring());
-    assert_eq!(session.resend_unknown(THREAD), Err(Refusal::Busy));
+    assert_eq!(session.resend(THREAD), Err(Refusal::Busy));
     assert_eq!(session.ask_edit("u2"), Err(Refusal::Busy));
     // Opening the rewind again shows the one on its way and sends nothing.
     session.begin_rewind("u1").unwrap();
@@ -755,7 +787,7 @@ fn a_real_rewind_keeps_sending_locked_after_its_dialog_closes() {
     reply(&mut session, id, Ok(Reply::RewindFiles(rewound(0))));
     assert!(ops(&session).rewind.is_none());
     assert!(!ops(&session).restoring());
-    session.resend_unknown(THREAD).unwrap();
+    session.resend(THREAD).unwrap();
     assert_eq!(
         methods(&sent(&mut session)),
         ["threads.send"],
@@ -1000,6 +1032,7 @@ fn find_searches_one_query_at_a_time_and_jumps_to_older_matches() {
         Ok(Reply::ThreadItems(ThreadItemsResult {
             items: history()[..3].to_vec(),
             has_more: false,
+            seq: None,
         })),
     );
     assert_eq!(session.take_jump().as_deref(), Some("u1"));
@@ -1074,7 +1107,7 @@ fn a_jump_stops_when_an_older_page_does_not_come() {
 fn queued(id: &str, content: Vec<ContentBlock>) -> QueuedMessage {
     QueuedMessage {
         id: id.into(),
-        content,
+        content: content.into(),
     }
 }
 
@@ -1229,7 +1262,7 @@ fn left_out_history() -> Vec<Item> {
         };
     }
     let mut items = history();
-    items[3] = item("u2", 4, "t2", ItemKind::UserMessage { content });
+    items[3] = item("u2", 4, "t2", ItemKind::UserMessage { content, from: None });
     items
 }
 
@@ -1317,6 +1350,7 @@ fn an_edit_needs_room_in_the_draft_for_the_message_pictures() {
             "t2",
             ItemKind::UserMessage {
                 content: with_images("Second", images),
+                from: None,
             },
         );
         viewing(items)
@@ -1365,6 +1399,7 @@ fn an_edit_needs_room_in_the_draft_for_the_message_pictures() {
                     uri: Some("https://example.invalid/a.png".into()),
                 },
             ],
+            from: None,
         },
     );
     let session = viewing(items);

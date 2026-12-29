@@ -11,6 +11,7 @@ pub mod chat_actions;
 pub mod files;
 pub mod hosts;
 pub mod new_thread;
+pub mod outgoing;
 pub mod pair;
 pub mod projects;
 pub mod scan;
@@ -46,6 +47,7 @@ pub fn live_design(cx: &mut Cx) {
     projects::live_design(cx);
     // The chat screen uses the panels of its operations.
     chat_actions::live_design(cx);
+    outgoing::live_design(cx);
     chat::live_design(cx);
     new_thread::live_design(cx);
     files::live_design(cx);

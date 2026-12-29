@@ -7,8 +7,8 @@
 //! module lays it out, like Kettu's conversation sheets, and turns taps into [`ChatAction`]s.
 
 use arco_mobile_core::{
-    proto::{ContentBlock, Item, ItemKind, rpc::RewindFilesResult},
-    session::{EditFrom, Refusal, Rewind, RewindPhase, Session, Suggestion},
+    proto::{ContentBlock, Item, ItemKind, MessageSource, rpc::RewindFilesResult},
+    session::{EditFrom, Refusal, Rewind, RewindPhase, Session, Suggestion, is_own},
     tr, trf,
 };
 use makepad_widgets::*;
@@ -376,8 +376,14 @@ fn item_rows(session: &Session, item_id: &str) -> (String, Vec<SheetRow>) {
             vec![SheetRow::Note(Refusal::Gone.to_string())],
         );
     };
-    let title = match item.kind {
-        ItemKind::UserMessage { .. } => tr!("你的消息", "Your message"),
+    let title = match &item.kind {
+        ItemKind::UserMessage { from, .. } => match from {
+            None => tr!("你的消息", "Your message"),
+            Some(MessageSource::Arco { .. }) => tr!("Arco 的通知", "News from Arco"),
+            Some(MessageSource::Parent { .. }) => {
+                tr!("父会话的消息", "Message from the parent session")
+            }
+        },
         ItemKind::AgentMessage { .. } => tr!("智能体的回复", "The agent's reply"),
         _ => tr!("这一步", "This step"),
     };
@@ -597,7 +603,7 @@ fn prompt_rows(session: &Session) -> (String, Vec<SheetRow>) {
         .items()
         .iter()
         .rev()
-        .filter(|item| matches!(item.kind, ItemKind::UserMessage { .. }))
+        .filter(|item| is_own(item))
         .map(|item| {
             let text = crate::render::copy_text(item).unwrap_or_default();
             let text = crate::text::flat(&text);
@@ -910,7 +916,7 @@ pub struct FindRow {
 /// The first line of a message's text, for a match row.
 fn message_line(item: &Item) -> Option<String> {
     let text = match &item.kind {
-        ItemKind::UserMessage { content } => content
+        ItemKind::UserMessage { content, .. } => content
             .iter()
             .find_map(|block| match block {
                 ContentBlock::Text { text } => Some(text.as_str()),
@@ -945,8 +951,14 @@ pub fn find_rows(session: &Session, columns: usize) -> Vec<FindRow> {
             // A match on a page that is not loaded is named by its place in the conversation.
             let (text, meta) = match item {
                 Some(item) => {
-                    let who = match item.kind {
-                        ItemKind::UserMessage { .. } => tr!("你", "You"),
+                    let who = match &item.kind {
+                        ItemKind::UserMessage { from, .. } => match from {
+                            None => tr!("你", "You"),
+                            Some(MessageSource::Arco { .. }) => "Arco",
+                            Some(MessageSource::Parent { .. }) => {
+                                tr!("父会话", "Parent session")
+                            }
+                        },
                         _ => tr!("智能体", "Agent"),
                     };
                     (
@@ -1415,6 +1427,9 @@ mod tests {
             internal: false,
             unseen_failure_id: None,
             can_accept_direct_input: None,
+            parent_led: false,
+            after_answer: None,
+            last_turn: None,
         }
     }
 
@@ -1430,7 +1445,7 @@ mod tests {
 
     fn user(id: &str, ordinal: u64, turn: &str, text: &str) -> Item {
         let content = vec![ContentBlock::Text { text: text.into() }];
-        item(id, ordinal, turn, ItemKind::UserMessage { content })
+        item(id, ordinal, turn, ItemKind::UserMessage { content, from: None })
     }
 
     fn end(id: &str, ordinal: u64, turn: &str) -> Item {
@@ -1474,6 +1489,7 @@ mod tests {
                 data_dir: "C:/Users/me/.arco".into(),
                 remote_client: true,
                 content_connections: false,
+                full_access: true,
             },
             device_id: None,
         });
@@ -1822,6 +1838,9 @@ mod tests {
             internal: false,
             unseen_failure_id: None,
             can_accept_direct_input: None,
+            parent_led: false,
+            after_answer: None,
+            last_turn: None,
         };
         let mut session = Session::new("device");
         session.open_thread("fake:a");
@@ -1871,8 +1890,37 @@ mod tests {
     }
 
     #[test]
+    fn a_message_that_somebody_else_wrote_says_so() {
+        let parent = MessageSource::Parent {
+            thread_id: "claude:parent".into(),
+        };
+        let news = MessageSource::Arco {
+            children: Vec::new(),
+        };
+        let mut titles = Vec::new();
+        for source in [None, Some(parent), Some(news)] {
+            let mut items = history();
+            let ItemKind::UserMessage { from, .. } = &mut items[0].kind else {
+                panic!("the first item is a message");
+            };
+            *from = source;
+            let state = chatting(summary(ThreadStatus::Idle), items);
+            titles.push(item_rows(state.session().unwrap(), "u1").0);
+        }
+        assert_eq!(titles, ["你的消息", "父会话的消息", "Arco 的通知"]);
+    }
+
+    #[test]
     fn the_users_messages_are_listed_from_the_latest_and_lead_back_to_them() {
-        let mut state = chatting(summary(ThreadStatus::Idle), history());
+        let mut items = history();
+        let from = Some(MessageSource::Arco {
+            children: Vec::new(),
+        });
+        let content = vec![ContentBlock::Text {
+            text: "[Arco] A child session ended".into(),
+        }];
+        items.push(item("n1", 5, "t3", ItemKind::UserMessage { content, from }));
+        let mut state = chatting(summary(ThreadStatus::Idle), items);
         state.picker = Some(Picker::Chat(ChatSheet::Menu));
         assert!(dispatch(&mut state, ChatAction::Prompts).is_none());
         assert_eq!(state.picker, Some(Picker::Chat(ChatSheet::Prompts)));

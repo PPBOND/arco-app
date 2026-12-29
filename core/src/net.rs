@@ -9,10 +9,13 @@
 //! through an Arco relay with this phone's key and binary RPC packets.
 //!
 //! Answers on one link arrive in the order the host sent them, so a picture holds up everything
-//! after it. Where the host offers it, such reads go over a second link, see [`content`].
+//! after it. Where the host offers it, such reads go over a second link, see [`content`]. Requests
+//! go out while the link receives: a picture takes a minute on a weak uplink, and events and
+//! answers do not wait for it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    future::poll_fn,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -61,6 +64,10 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT_CLOSE_CODE: u16 = 4000;
+/// The slowest upload the phone waits for, in bytes a second: the edge of a mobile network.
+const UPLOAD_RATE: f64 = 8.0 * 1024.0;
+/// The longest it waits for one message on a direct link. A relay link tells how far it is.
+const UPLOAD_PATIENCE: Duration = Duration::from_secs(120);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// The host accepts frames up to 32 MiB; a history page can come close.
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -296,6 +303,8 @@ fn describe_io(error: &io::Error) -> String {
 }
 
 /// What the connection thread reports, in order.
+// Only `Ready` is large, and it comes once for a link.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum NetEvent {
     Connecting {
@@ -684,6 +693,9 @@ fn client_hello(
         // Text takes a fraction of its size through a relay.
         deflate: Some(true),
         content_only: None,
+        // The phone shows nothing of these, and an event that it does not know ends a relay link.
+        new_events: None,
+        tool_summaries: None,
     }
 }
 
@@ -759,45 +771,105 @@ fn backoff(attempt: u32) -> Duration {
 
 type Socket = WebSocketStream<Stream>;
 
-/// The connection thread owns both the encoding choice and in-progress reads.
+/// A WebSocket straight to the host.
+struct Direct {
+    socket: Socket,
+    /// Requests to write, one after the other.
+    queue: VecDeque<String>,
+    /// The socket has not got rid of the last one.
+    writing: bool,
+    upload: Upload,
+}
+
+impl Direct {
+    fn new(socket: Socket) -> Self {
+        Self {
+            socket,
+            queue: VecDeque::new(),
+            writing: false,
+            upload: Upload::default(),
+        }
+    }
+
+    fn poll_write(&mut self, cx: &mut Context<'_>) -> Result<(), tungstenite::Error> {
+        loop {
+            if self.writing {
+                if self.socket.poll_flush_unpin(cx)?.is_pending() {
+                    return Ok(());
+                }
+                self.writing = false;
+            }
+            if self.queue.is_empty() || self.socket.poll_ready_unpin(cx)?.is_pending() {
+                return Ok(());
+            }
+            if let Some(request) = self.queue.pop_front() {
+                self.writing = true;
+                self.socket.start_send_unpin(Message::Text(request.into()))?;
+            }
+        }
+    }
+
+    /// The next message. Requests go out meanwhile. Everything under way stays in here, so a
+    /// caller may stop waiting.
+    async fn next(&mut self) -> Option<Result<Message, tungstenite::Error>> {
+        poll_fn(|cx| match self.poll_write(cx) {
+            Ok(()) => self.socket.poll_next_unpin(cx),
+            Err(error) => Poll::Ready(Some(Err(error))),
+        })
+        .await
+    }
+}
+
+/// The connection thread owns both the encoding choice and what is in progress either way.
 enum Wire {
-    Direct(Box<Socket>),
+    Direct(Box<Direct>),
     Relay(Box<arco_relay_client::Connection>),
 }
 
 impl Wire {
-    async fn send(
-        &mut self,
-        id: u64,
-        method: &str,
-        params: &serde_json::Value,
-    ) -> Result<(), String> {
+    /// Hands over a request. It goes out while [`Self::recv`] waits, after those before it.
+    fn send(&mut self, id: u64, method: &str, params: &serde_json::Value) -> Result<(), String> {
         match self {
-            Self::Direct(socket) => socket
-                .send(Message::Text(rpc::request_text(id, method, params).into()))
-                .await
-                .map_err(|error| error.to_string()),
-            Self::Relay(connection) => {
-                let bytes =
-                    packet::request(id, method, params).map_err(|error| relay::describe(&error))?;
-                connection
-                    .send_bytes(&bytes)
-                    .await
-                    .map_err(|error| relay::describe(&error))
+            Self::Direct(direct) => {
+                let request = rpc::request_text(id, method, params);
+                direct.upload.wrote(id, request.len(), Instant::now());
+                direct.queue.push_back(request);
+                Ok(())
             }
+            Self::Relay(connection) => packet::request(id, method, params)
+                .and_then(|request| connection.queue(request))
+                .map_err(|error| relay::describe(&error)),
+        }
+    }
+
+    /// How many of the requests handed over last have not gone out whole. The host reads whole
+    /// ones only, so none of these reached it if the link ends now.
+    fn unsent(&self) -> usize {
+        match self {
+            Self::Direct(direct) => direct.queue.len() + usize::from(direct.writing),
+            Self::Relay(connection) => connection.unsent(),
+        }
+    }
+
+    /// The host may not have all of the requests yet. The answer to a ping would wait behind them.
+    fn busy(&self) -> bool {
+        match self {
+            Self::Direct(direct) => direct.upload.under_way(Instant::now()),
+            Self::Relay(connection) => connection.busy(),
         }
     }
 
     /// Both links retain partial frames across select cancellation.
     async fn recv(&mut self) -> Result<(Frame, usize), String> {
         match self {
-            Self::Direct(socket) => loop {
-                match socket.next().await {
+            Self::Direct(direct) => loop {
+                match direct.next().await {
                     Some(Ok(Message::Text(text))) => {
-                        return Ok((
-                            rpc::parse_frame(&text).unwrap_or(Frame::Ignored),
-                            text.len(),
-                        ));
+                        let frame = rpc::parse_frame(&text).unwrap_or(Frame::Ignored);
+                        if let Frame::Reply { id, .. } = &frame {
+                            direct.upload.answered(*id);
+                        }
+                        return Ok((frame, text.len()));
                     }
                     Some(Ok(Message::Close(_))) | None => return Err(host_closed()),
                     Some(Ok(_)) => {}
@@ -833,15 +905,15 @@ impl Wire {
     /// When the host last sent anything, a part of a large answer included.
     fn heard_at(&self) -> Instant {
         match self {
-            Self::Direct(socket) => socket.get_ref().heard,
+            Self::Direct(direct) => direct.socket.get_ref().heard,
             Self::Relay(connection) => connection.heard_at(),
         }
     }
 
     /// Closes politely where the link supports it. A relay link just drops.
     async fn close(&mut self, frame: Option<CloseFrame>) {
-        if let Self::Direct(socket) = self {
-            let _ = socket.close(frame).await;
+        if let Self::Direct(direct) = self {
+            let _ = direct.socket.close(frame).await;
         }
     }
 }
@@ -929,11 +1001,59 @@ async fn exchange(
     outcome
 }
 
-/// Forwards requests and frames on an open link. Requests without an answer stay in `pending`.
+/// What a direct link carries to the host. Nothing tells how far that is, so this goes by the
+/// slowest uplink worth waiting for.
+#[derive(Default)]
+struct Upload {
+    /// The request handed over last, and when everything up to it has arrived at the latest.
+    last: Option<(u64, Instant)>,
+}
+
+impl Upload {
+    /// `bytes` of the request `id` were handed over at `now`.
+    fn wrote(&mut self, id: u64, bytes: usize, now: Instant) {
+        let from = self.last.map_or(now, |(_, until)| until.max(now));
+        let until = from + Duration::from_secs_f64(bytes as f64 / UPLOAD_RATE);
+        self.last = Some((id, until.min(now + UPLOAD_PATIENCE)));
+    }
+
+    /// The host answered the request `id`, so it has read that far.
+    fn answered(&mut self, id: u64) {
+        self.last.take_if(|(last, _)| *last == id);
+    }
+
+    fn under_way(&self, now: Instant) -> bool {
+        self.last.is_some_and(|(_, until)| now < until)
+    }
+}
+
+/// Forwards requests and frames on an open link. Requests without an answer stay in `pending`,
+/// except those that cannot have reached the host.
 async fn pump(
     mut wire: Wire,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     pending: &mut HashMap<u64, ReplyKind>,
+    content: Option<&mut content::Link>,
+    sink: &impl EventSink,
+) -> Outcome {
+    let mut handed = VecDeque::new();
+    let outcome = forward(&mut wire, commands, pending, &mut handed, content, sink).await;
+    let first = handed.len().saturating_sub(wire.unsent());
+    for id in handed.range(first..) {
+        if pending.remove(id).is_some() {
+            let result = Err(Failure::NotSent);
+            sink.send(NetEvent::Reply { id: *id, result }).await;
+        }
+    }
+    outcome
+}
+
+/// `handed` gets the IDs of the requests handed over, at least of all that have not gone out.
+async fn forward(
+    wire: &mut Wire,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    pending: &mut HashMap<u64, ReplyKind>,
+    handed: &mut VecDeque<u64>,
     mut content: Option<&mut content::Link>,
     sink: &impl EventSink,
 ) -> Outcome {
@@ -942,37 +1062,26 @@ async fn pump(
     let mut ping_sent = Instant::now();
     let mut deadline = Instant::now() + HEARTBEAT_INTERVAL;
     loop {
-        tokio::select! {
+        handed.drain(..handed.len().saturating_sub(wire.unsent()));
+        let request = tokio::select! {
             command = commands.recv() => match command {
                 None | Some(Command::Shutdown) => {
                     wire.close(None).await;
                     return Outcome::Shutdown;
                 }
-                Some(Command::Request(request)) => {
-                    let request = match &content {
-                        Some(content) if reads_content(&request.method) => content.take(request),
-                        _ => Some(request),
-                    };
-                    if let Some(Outgoing { id, kind, method, params }) = request {
-                        pending.insert(id, kind);
-                        if let Err(error) = wire.send(id, &method, &params).await {
-                            return lost(&error, true);
-                        }
-                    }
-                }
+                Some(Command::Request(request)) => match &content {
+                    Some(content) if reads_content(&request.method) => content.take(request),
+                    _ => Some(request),
+                },
                 Some(Command::Reconnect) => {
                     if ping.is_none() {
                         deadline = Instant::now();
                     }
+                    None
                 }
             },
             // The second link could not serve this read, so it goes over this one after all.
-            Some(Outgoing { id, kind, method, params }) = content::returned(&mut content) => {
-                pending.insert(id, kind);
-                if let Err(error) = wire.send(id, &method, &params).await {
-                    return lost(&error, true);
-                }
-            }
+            Some(request) = content::returned(&mut content) => Some(request),
             message = wire.recv() => match message {
                 Ok((frame,bytes)) => {
                     let event = match frame {
@@ -1006,19 +1115,24 @@ async fn pump(
                             ping_sent += waited;
                         }
                     }
+                    None
                 }
                 Err(reason) => return lost(&reason, true),
             },
             _ = sleep_until(deadline) => {
-                // The answer to a ping waits behind a large one that is still arriving. Only a
-                // silent link is lost.
-                if ping.is_some() && wire.heard_at() > ping_sent {
-                    deadline = wire.heard_at() + HEARTBEAT_TIMEOUT;
+                // A large message on its way up has its own watch, and the answer to a ping would
+                // wait behind it.
+                if wire.busy() {
+                    deadline = Instant::now() + HEARTBEAT_TIMEOUT;
+                    continue;
+                }
+                if ping.is_some() {
+                    // Or it waits behind a large answer that is still arriving. Only a silent link
+                    // is lost.
+                    deadline = wire.heard_at().max(ping_sent) + HEARTBEAT_TIMEOUT;
                     if deadline > Instant::now() {
                         continue;
                     }
-                }
-                if ping.is_some() {
                     wire.close(Some(CloseFrame {
                         code: CloseCode::from(HEARTBEAT_TIMEOUT_CLOSE_CODE),
                         reason: "heartbeat timed out".into(),
@@ -1030,12 +1144,22 @@ async fn pump(
                 next_internal += 1;
                 ping = Some(id);
                 ping_sent = Instant::now();
-                deadline = ping_sent + HEARTBEAT_TIMEOUT;
-                if let Err(error) = wire.send(id,"app.ping",&serde_json::json!({})).await {
+                if let Err(error) = wire.send(id, "app.ping", &serde_json::json!({})) {
                     return lost(&error, true);
                 }
+                handed.push_back(id);
+                deadline = ping_sent + HEARTBEAT_TIMEOUT;
+                None
             }
+        };
+        let Some(Outgoing { id, kind, method, params }) = request else {
+            continue;
+        };
+        pending.insert(id, kind);
+        if let Err(error) = wire.send(id, &method, &params) {
+            return lost(&error, true);
         }
+        handed.push_back(id);
     }
 }
 
@@ -1122,7 +1246,7 @@ async fn open_direct(endpoint: &Endpoint) -> Result<Wire, HandshakeError> {
         }
         error => failed(error.to_string()),
     })?;
-    Ok(Wire::Direct(Box::new(socket)))
+    Ok(Wire::Direct(Box::new(Direct::new(socket))))
 }
 
 /// Sends `app.hello` and checks the answer before anything else uses the link. Also returns how
@@ -1147,7 +1271,6 @@ async fn say_hello(
     }
     let sent = Instant::now();
     wire.send(INTERNAL_ID_BASE, "app.hello", &params)
-        .await
         .map_err(failed)?;
     let (reply, round_trip) = timeout(HELLO_TIMEOUT, async {
         loop {
@@ -1613,6 +1736,153 @@ mod tests {
                     && active.threads[0].status == arco_proto::ThreadStatus::AwaitingInput
                     && matches!(**event, ServerEvent::AppResync {})
                     && page.next_cursor.as_deref()==Some("next")
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// A picture on a slow link holds back the answer to a ping. The phone once took that for a
+    /// dead link, cut its own upload off after five seconds, and began again.
+    #[test]
+    fn an_upload_on_its_way_is_not_taken_for_silence() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut upload = Upload::default();
+        assert!(!upload.under_way(at(0)));
+        // 400 KiB take 50 s at the edge of a mobile network.
+        upload.wrote(1, 400 * 1024, at(0));
+        assert!(upload.under_way(at(49)) && !upload.under_way(at(51)));
+        // The next message waits behind the first one.
+        upload.wrote(2, 80 * 1024, at(20));
+        assert!(upload.under_way(at(59)) && !upload.under_way(at(61)));
+        // Only the answer to what was handed over last tells that all of it arrived.
+        upload.answered(1);
+        assert!(upload.under_way(at(30)));
+        upload.answered(2);
+        assert!(!upload.under_way(at(30)));
+        // However large, no message is waited for longer than this.
+        upload.wrote(3, 20 * 1024 * 1024, at(40));
+        assert!(upload.under_way(at(159)) && !upload.under_way(at(161)));
+    }
+
+    /// Both ends of a direct link, without a network.
+    async fn direct_link() -> (Wire, WebSocketStream<TcpStream>) {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (near, far) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let near = Stream::new(super::Link::Plain(near.unwrap()));
+        let near = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+        let far = WebSocketStream::from_raw_socket(far.unwrap().0, Role::Server, None).await;
+        (Wire::Direct(Box::new(Direct::new(near))), far)
+    }
+
+    /// While a picture goes up, what the host says arrives, and it says it at once.
+    #[tokio::test]
+    async fn events_arrive_while_a_picture_goes_up() {
+        let picture = "A".repeat(8 * 1024 * 1024);
+        for relayed in [false, true] {
+            let (commands, mut receiver) = mpsc::unbounded_channel();
+            let (sender, mut events) = mpsc::unbounded_channel();
+            let sink = move |event: NetEvent| {
+                let _ = sender.send(event);
+            };
+            commands
+                .send(Command::Request(Outgoing {
+                    id: 5,
+                    kind: ReplyKind::Empty,
+                    method: "threads.send".into(),
+                    params: json!({ "content": picture }),
+                }))
+                .unwrap();
+            let mut heard = async || {
+                timeout(Duration::from_secs(5), events.recv())
+                    .await
+                    .expect("the phone hears it")
+                    .unwrap()
+            };
+            let whole = |request: &Value| {
+                assert_eq!(request["id"], 5);
+                assert_eq!(request["params"]["content"].as_str(), Some(picture.as_str()));
+            };
+            // The host reads nothing of the request before the phone has heard its event.
+            let mut phone = async |wire| alone(wire, &mut receiver, &sink).await;
+            let host = async |event: NetEvent| {
+                assert!(matches!(event, NetEvent::Event(_)), "{event:?}");
+            };
+            let outcome = if relayed {
+                let (wire, mut far) = relay_circuit().await;
+                let mut event = Vec::new();
+                packet::write_event(&mut event, &ServerEvent::AppResync {}).unwrap();
+                tokio::join!(phone(wire), async {
+                    far.send_bytes(&event).await.unwrap();
+                    host(heard().await).await;
+                    whole(&next_request(&mut far).await);
+                    answer(&mut far, 5, json!({})).await;
+                    assert!(matches!(heard().await, NetEvent::Reply { id: 5, result: Ok(_) }));
+                    drop(far);
+                })
+                .0
+            } else {
+                let (wire, mut far) = direct_link().await;
+                tokio::join!(phone(wire), async {
+                    let event = r#"{"event":"app.resync","data":{}}"#;
+                    far.send(Message::text(event)).await.unwrap();
+                    host(heard().await).await;
+                    let request = far.next().await.unwrap().unwrap().into_text().unwrap();
+                    whole(&serde_json::from_str(&request).unwrap());
+                    far.send(Message::text(r#"{"id":5,"result":{}}"#)).await.unwrap();
+                    assert!(matches!(heard().await, NetEvent::Reply { id: 5, result: Ok(_) }));
+                    drop(far);
+                })
+                .0
+            };
+            assert!(matches!(outcome, Outcome::Lost { was_ready: true, .. }));
+        }
+    }
+
+    /// A link that breaks while a message goes up never delivered it: the host reads whole
+    /// messages only. Requests that went up before it may have been acted on.
+    #[tokio::test]
+    async fn a_message_the_link_broke_under_was_not_sent() {
+        let (wire, mut host) = relay_circuit().await;
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        let (sender, events) = std::sync::mpsc::channel();
+        let sink = move |event: NetEvent| {
+            let _ = sender.send(event);
+        };
+        let request = |id, method: &str, params| {
+            Command::Request(Outgoing {
+                id,
+                kind: ReplyKind::Empty,
+                method: method.into(),
+                params,
+            })
+        };
+        commands
+            .send(request(1, "app.presence", json!({"visible": true})))
+            .unwrap();
+        let picture = "A".repeat(24 * 1024 * 1024);
+        commands
+            .send(request(2, "threads.send", json!({ "content": picture })))
+            .unwrap();
+        let host_side = async {
+            assert_eq!(next_request(&mut host).await["id"], 1);
+            // The host goes away with the picture still on its way.
+            drop(host);
+        };
+        let (outcome, ()) = tokio::join!(alone(wire, &mut receiver, &sink), host_side);
+        assert!(matches!(outcome, Outcome::Lost { was_ready: true, .. }));
+        let events: Vec<NetEvent> = events.try_iter().collect();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    NetEvent::Reply { id: 2, result: Err(Failure::NotSent) },
+                    NetEvent::Reply { id: 1, result: Err(Failure::Disconnected) },
+                ]
             ),
             "{events:?}"
         );

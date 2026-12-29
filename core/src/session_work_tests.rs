@@ -24,6 +24,7 @@ fn info() -> AppInfo {
         data_dir: "C:/Users/me/.arco".into(),
         remote_client: true,
         content_connections: false,
+        full_access: true,
     }
 }
 
@@ -86,6 +87,9 @@ fn summary(id: &str, cwd: &str) -> ThreadSummary {
         internal: false,
         unseen_failure_id: None,
         can_accept_direct_input: None,
+        parent_led: false,
+        after_answer: None,
+        last_turn: None,
     }
 }
 

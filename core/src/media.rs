@@ -148,7 +148,7 @@ pub fn item_images(item: &Item) -> Vec<InlineImage<'_>> {
 /// The images in the content of a message or tool call, with their places there.
 fn content_images(item: &Item) -> Vec<(usize, InlineImage<'_>)> {
     match &item.kind {
-        ItemKind::UserMessage { content } => content
+        ItemKind::UserMessage { content, .. } => content
             .iter()
             .enumerate()
             .filter_map(|(place, block)| match block {

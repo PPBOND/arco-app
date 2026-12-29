@@ -167,7 +167,7 @@ font states. Then check:
 - `zipalign -c -p 4 test.apk` and `apksigner verify --verbose --print-certs test.apk`.
 - The fonts under `assets/makepad/makepad_fonts_*` are the subsets: LXGW WenKai about 5 MB per
   weight and Noto Color Emoji under 1 MB.
-- `aapt dump badging test.apk`: `dev.arco.mobile`, version `0.1.1`, `sdkVersion:'30'`,
+- `aapt dump badging test.apk`: `dev.arco.mobile`, version `0.1.3` (code `3`), `sdkVersion:'30'`,
   `targetSdkVersion:'33'`, `native-code: 'arm64-v8a'`, the launcher icon,
   `INTERNET`, `CAMERA`, `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE` and `USE_BIOMETRIC` as the only
   permissions, and the camera as an optional feature.
@@ -185,9 +185,11 @@ the launcher stays open and review the log for Java exceptions and native crashe
 
 `android/keyboard-test/check.sh` checks text input and the activity's life there: random typing next
 to a plain Android editor, keyboards that are switched or killed, configuration changes, a recreated
-activity and pasted emoji. It uses a scriptable keyboard that makes the calls real ones make. Run it
-on the oldest and the newest Android the app supports after every change to `makepad.patch` or
-`java/`: simulated services have passed where phones failed.
+activity and pasted emoji. It also taps the composer with a finger that has a size, picks a picture,
+and types while a message is on its way: `input tap` reports a point, and phones failed where it
+passed. It uses a scriptable keyboard that makes the calls real ones make. Run it on the oldest and
+the newest Android the app supports after every change to `makepad.patch`, `java/` or the composer:
+simulated services have passed where phones failed.
 
 Pair through a test relay by scanning the computer's `ARCO1.` invitation, compare the code
 groups on both screens, deny once and allow once, then reconnect after killing the app. Pair with

@@ -7,7 +7,7 @@
 //!
 //! Sending follows `docs/API.md`: every new message gets a fresh `clientMessageId`; when the
 //! answer is lost the session only asks again with `recoverOnly`, and it never resubmits on its
-//! own. The draft stays in the composer until the host confirms delivery.
+//! own. The submitted message leaves the composer while the host confirms delivery.
 //!
 //! Through a relay the host also guards answers and stops (`relayActionsV1`): an answer names
 //! the attached session's incarnation and the action ID of that request occurrence, a stop names
@@ -135,6 +135,8 @@ pub enum Refusal {
     Empty,
     /// The previous attempt is still unresolved.
     Busy,
+    /// The message before this one was not confirmed or not sent, and waits for the user.
+    Unsettled,
     NoThread,
     /// The request was already answered or is not in this thread.
     NotPending,
@@ -182,6 +184,10 @@ impl std::fmt::Display for Refusal {
             Self::Busy => tr!(
                 "请等上一个操作完成。",
                 "Wait for the previous request to finish."
+            ),
+            Self::Unsettled => tr!(
+                "请先处理上一条没有确认送达的消息。",
+                "The last message is not confirmed. Decide what to do with it first."
             ),
             Self::NoThread => tr!("请先打开一个会话。", "Open a conversation first."),
             Self::NotPending => tr!(
@@ -243,8 +249,8 @@ impl std::fmt::Display for Refusal {
                 "An image of this message cannot go back to the composer, so it stays queued."
             ),
             Self::NoImageRoom => tr!(
-                "输入框放不下这条消息的图片。先移除几张输入框里的图片，再从这里编辑。",
-                "The composer has no room for this message's pictures. Remove some from the composer, then edit from here."
+                "输入框放不下这条消息的图片。先移除几张输入框里的图片，再试一次。",
+                "The composer has no room for this message's pictures. Remove some from the composer, then try again."
             ),
             Self::DraftsUnread => tr!(
                 "保存的草稿暂时读不到，读到之前不能输入、发送或取回消息。",
@@ -499,7 +505,9 @@ pub struct OptionChange {
     pub value: String,
 }
 
-/// Text and attachments the user is writing, plus the delivery receipt of the last submit.
+/// Text and attachments the user is writing, plus the last message sent from here until it is
+/// settled. A message leaves the composer when it is sent, so the next one can be written however
+/// long the host takes to confirm it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Draft {
@@ -514,7 +522,8 @@ pub struct Draft {
     /// Images from the phone, sent inline as `image` blocks after the text and files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<DraftImage>,
-    #[serde(default)]
+    /// The message sent last, until the host confirmed it. The next one leaves after it.
+    #[serde(default, rename = "sent", skip_serializing_if = "Option::is_none")]
     pub attempt: Option<Attempt>,
     /// Messages on their way back into this draft, saved before the request that takes them
     /// out of the conversation leaves.
@@ -546,29 +555,30 @@ pub struct Returning {
 }
 
 impl Draft {
-    pub(crate) fn content(&self) -> Vec<ContentBlock> {
-        let mut content = vec![ContentBlock::Text {
-            text: self.text.clone(),
-        }];
-        content.extend(self.files.iter().map(|path| ContentBlock::File {
-            path: path.clone(),
-            name: path.rsplit('/').next().map(str::to_owned),
-        }));
-        content.extend(self.images.iter().map(|image| ContentBlock::Image {
-            mime_type: image.mime_type.clone(),
-            data: Some(image.data.to_string()),
-            uri: None,
-        }));
-        content
-    }
-
-    fn is_blank(&self) -> bool {
+    pub fn is_blank(&self) -> bool {
         self.text.trim().is_empty() && self.files.is_empty() && self.images.is_empty()
     }
 
-    /// Text and attachments are frozen while a submit is unresolved.
-    pub fn is_locked(&self) -> bool {
-        self.attempt.is_some()
+    /// Whether the next message can leave: the last one is confirmed.
+    pub(crate) fn settled(&self) -> Result<(), Refusal> {
+        match &self.attempt {
+            None => Ok(()),
+            Some(attempt) if attempt.is_under_way() => Err(Refusal::Busy),
+            Some(_) => Err(Refusal::Unsettled),
+        }
+    }
+
+    /// Moves what the composer holds into a message to `target`. The composer is empty then.
+    pub(crate) fn hand_over(&mut self, target: Target) -> &mut Attempt {
+        self.attempt.insert(Attempt {
+            client_message_id: random::client_message_id(),
+            text: std::mem::take(&mut self.text),
+            files: std::mem::take(&mut self.files),
+            inserted: std::mem::take(&mut self.inserted),
+            images: std::mem::take(&mut self.images),
+            target,
+            delivery: Delivery::Sending,
+        })
     }
 }
 
@@ -585,14 +595,44 @@ pub struct DraftImage {
     pub data: Arc<str>,
 }
 
-/// One submit, identified by its `clientMessageId`.
+/// One message sent, identified by its `clientMessageId`. It keeps what the composer held, so it
+/// can go out once more unchanged or back into the composer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Attempt {
     pub client_message_id: String,
-    pub content: Vec<ContentBlock>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inserted: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<DraftImage>,
     pub target: Target,
     pub delivery: Delivery,
+}
+
+impl Attempt {
+    fn content(&self) -> Vec<ContentBlock> {
+        let mut content = vec![ContentBlock::Text {
+            text: self.text.clone(),
+        }];
+        content.extend(self.files.iter().map(|path| ContentBlock::File {
+            path: path.clone(),
+            name: path.rsplit('/').next().map(str::to_owned),
+        }));
+        content.extend(self.images.iter().map(|image| ContentBlock::Image {
+            mime_type: image.mime_type.clone(),
+            data: Some(image.data.to_string()),
+            uri: None,
+        }));
+        content
+    }
+
+    /// The phone still waits for the host's word. Otherwise the message waits for the user.
+    pub fn is_under_way(&self) -> bool {
+        !matches!(self.delivery, Delivery::Unknown | Delivery::NotSent)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -623,6 +663,9 @@ pub enum Delivery {
     Checking,
     /// The host cannot confirm it. Check the conversation; only an explicit new send resubmits.
     Unknown,
+    /// The host refused it, or it never left the phone whole, while the user was already writing
+    /// the next one. It waits beside the composer instead of coming back into it.
+    NotSent,
 }
 
 /// A conversation a `threads.start` of this phone created. The screen decides whether to open
@@ -1625,6 +1668,13 @@ impl Session {
     /// Opens a conversation this phone just started, showing the host's summary until the
     /// snapshot arrives.
     pub fn open_started(&mut self, started: &Started) {
+        // A late receipt may arrive after the user already opened the conversation and wrote there.
+        if !self.drafts.contains_key(&started.thread_id)
+            && let Some(draft) = self.drafts.remove(&started.key)
+        {
+            self.drafts.insert(started.thread_id.clone(), draft);
+            self.drafts_changed();
+        }
         self.open_thread(&started.thread_id);
         if let Some(thread) = self
             .thread
@@ -2437,13 +2487,13 @@ impl Session {
 
     // --- composer -------------------------------------------------------------------------
 
-    /// Replaces the text of a draft. Ignored while a submit is unresolved.
+    /// Replaces the text of a draft.
     pub fn set_draft_text(&mut self, key: &str, text: &str) {
         if self.drafts_held {
             return;
         }
         let draft = self.drafts.entry(key.to_owned()).or_default();
-        if draft.is_locked() || draft.text == text {
+        if draft.text == text {
             return;
         }
         // Never delete a user-authored copy of a mention after an edit.
@@ -2464,11 +2514,10 @@ impl Session {
     /// made in, never over the whole draft. An edit that has no place in the draft any more is
     /// dropped: `false`, and the composer must show the draft again before it reports more.
     pub fn edit_draft_text(&mut self, key: &str, shown: &str, text: &str) -> bool {
-        let draft = self.drafts.get(key);
-        if self.drafts_held || draft.is_some_and(Draft::is_locked) {
+        if self.drafts_held {
             return false;
         }
-        let current = draft.map_or("", |draft| draft.text.as_str());
+        let current = self.drafts.get(key).map_or("", |draft| draft.text.as_str());
         if current == shown {
             self.set_draft_text(key, text);
             return true;
@@ -2509,7 +2558,7 @@ impl Session {
             return;
         }
         let draft = self.drafts.entry(key.to_owned()).or_default();
-        if draft.is_locked() || draft.files.iter().any(|known| known == path) {
+        if draft.files.iter().any(|known| known == path) {
             return;
         }
         let mention = format!("@{path}");
@@ -2542,9 +2591,6 @@ impl Session {
         // Messages on their way back into this draft keep the room for their images.
         let returning = self.returning_images(key);
         let draft = self.drafts.entry(key.to_owned()).or_default();
-        if draft.is_locked() {
-            return Err(Refusal::Busy);
-        }
         if draft.images.len() + returning >= MAX_IMAGES {
             return Err(Refusal::TooManyImages);
         }
@@ -2559,7 +2605,7 @@ impl Session {
 
     /// Removes every attached file and image, with the mentions attaching added.
     pub fn clear_attachments(&mut self, key: &str) {
-        let Some(draft) = self.drafts.get_mut(key).filter(|draft| !draft.is_locked()) else {
+        let Some(draft) = self.drafts.get_mut(key) else {
             return;
         };
         for path in std::mem::take(&mut draft.inserted) {
@@ -2594,7 +2640,7 @@ impl Session {
 
     /// Detaches a file. A mention that attaching added goes too; one the user typed stays.
     pub fn detach_file(&mut self, key: &str, path: &str) {
-        let Some(draft) = self.drafts.get_mut(key).filter(|draft| !draft.is_locked()) else {
+        let Some(draft) = self.drafts.get_mut(key) else {
             return;
         };
         draft.files.retain(|known| known != path);
@@ -2607,7 +2653,7 @@ impl Session {
 
     /// Removes one attached phone image.
     pub fn detach_image(&mut self, key: &str, image_id: &str) {
-        let Some(draft) = self.drafts.get_mut(key).filter(|draft| !draft.is_locked()) else {
+        let Some(draft) = self.drafts.get_mut(key) else {
             return;
         };
         let before = draft.images.len();
@@ -2643,27 +2689,22 @@ impl Session {
             self.check_images(draft, &agent_id)?;
         }
         let draft = self.drafts.entry(thread_id.clone()).or_default();
-        if draft.is_locked() {
-            return Err(Refusal::Busy);
-        }
+        draft.settled()?;
         if draft.is_blank() {
             return Err(Refusal::Empty);
         }
-        let attempt = Attempt {
-            client_message_id: random::client_message_id(),
-            content: draft.content(),
-            target: Target::Send { thread_id },
-            delivery: Delivery::Sending,
-        };
-        draft.attempt = Some(attempt.clone());
-        let key = attempt_key(&attempt.target);
+        let key = thread_id.clone();
+        let attempt = draft.hand_over(Target::Send { thread_id }).clone();
         self.drafts_changed();
         self.submit(&key, &attempt, false, mode);
         Ok(())
     }
 
+    /// Sends a message, or with `recover` asks whether the host took it. The host tells by the ID,
+    /// so a check carries no content: a picture would take as long as it did the first time.
     fn submit(&mut self, key: &str, attempt: &Attempt, recover: bool, mode: SendMode) {
         let recover_only = recover.then_some(true);
+        let content = if recover { Vec::new() } else { attempt.content() };
         let pending = Pending::Submit {
             key: key.to_owned(),
             client_message_id: attempt.client_message_id.clone(),
@@ -2679,7 +2720,7 @@ impl Session {
                 }
                 let params = ThreadSendParams {
                     thread_id: thread_id.clone(),
-                    content: attempt.content.clone(),
+                    content,
                     mode: mode.wire(),
                     client_message_id: Some(attempt.client_message_id.clone()),
                     recover_only,
@@ -2695,7 +2736,7 @@ impl Session {
                     parent_id: None,
                     agent_id: agent_id.clone(),
                     cwd: cwd.clone(),
-                    content: attempt.content.clone(),
+                    content,
                     options: options.clone(),
                     client_message_id: Some(attempt.client_message_id.clone()),
                     recover_only,
@@ -2747,8 +2788,7 @@ impl Session {
         };
         match result {
             Ok(reply) => {
-                self.drafts.remove(key);
-                self.drafts_changed();
+                self.settle(key);
                 if let Reply::Thread(result) = reply {
                     // Settling the receipt never navigates: the user may have moved on.
                     self.started = Some(Started {
@@ -2761,8 +2801,7 @@ impl Session {
             }
             Err(Failure::Malformed(_)) => {
                 // Only a success carries a result to decode, so the host took the message.
-                self.drafts.remove(key);
-                self.drafts_changed();
+                self.settle(key);
                 self.notify(
                     NoticeKind::Info,
                     tr!(
@@ -2819,8 +2858,7 @@ impl Session {
                 );
             }
             Err(failure) => {
-                draft.attempt = None;
-                self.drafts_changed();
+                self.not_sent(key);
                 self.notify(
                     NoticeKind::Error,
                     trf!("没有发送：{failure}", "Not sent: {failure}"),
@@ -2829,9 +2867,68 @@ impl Session {
         }
     }
 
-    /// Sends the content of an attempt the host could not confirm once more, to the target it
-    /// was meant for, under a new `clientMessageId`. The user confirmed the duplicate risk.
-    pub fn resend_unknown(&mut self, key: &str) -> Result<(), Refusal> {
+    /// The host has the message of the draft `key`. What the user wrote meanwhile stays.
+    fn settle(&mut self, key: &str) {
+        if let Some(draft) = self.drafts.get_mut(key) {
+            draft.attempt = None;
+            if *draft == Draft::default() {
+                self.drafts.remove(key);
+            }
+            self.drafts_changed();
+        }
+    }
+
+    /// The host did not get the message of the draft `key`. It goes back into the composer, or
+    /// waits beside it while the user is already writing the next one: nothing changes under
+    /// their hands.
+    fn not_sent(&mut self, key: &str) {
+        let Some(draft) = self.drafts.get_mut(key) else {
+            return;
+        };
+        if draft.is_blank() && draft.returning.is_empty() {
+            thread_ops::put_back_sent(draft);
+        } else if let Some(attempt) = draft.attempt.as_mut() {
+            attempt.delivery = Delivery::NotSent;
+        }
+        self.drafts_changed();
+    }
+
+    /// The message of the draft `key` that waits for the user, neither confirmed nor under way.
+    fn waiting(&mut self, key: &str) -> Result<&mut Draft, Refusal> {
+        self.drafts_ready()?;
+        let draft = self.drafts.get_mut(key).ok_or(Refusal::Empty)?;
+        match draft.settled() {
+            Err(Refusal::Unsettled) => Ok(draft),
+            Err(refusal) => Err(refusal),
+            Ok(()) => Err(Refusal::Empty),
+        }
+    }
+
+    /// Puts a message the host could not confirm, or did not take, back into its composer, ahead
+    /// of what the user wrote since. Refused while its pictures have no room there.
+    pub fn take_back_sent(&mut self, key: &str) -> Result<(), Refusal> {
+        let returning = self.returning_images(key);
+        let draft = self.waiting(key)?;
+        let pictures = draft.attempt.as_ref().map_or(0, |attempt| attempt.images.len());
+        if draft.images.len() + returning + pictures > MAX_IMAGES {
+            return Err(Refusal::NoImageRoom);
+        }
+        thread_ops::put_back_sent(draft);
+        self.drafts_changed();
+        Ok(())
+    }
+
+    /// Forgets a message the host could not confirm or did not take. The user has seen to it.
+    pub fn forget_sent(&mut self, key: &str) -> Result<(), Refusal> {
+        self.waiting(key)?;
+        self.settle(key);
+        Ok(())
+    }
+
+    /// Sends the content of an attempt the host could not confirm, or did not take, once more, to
+    /// the target it was meant for, under a new `clientMessageId`. For an unconfirmed one the user
+    /// accepted the duplicate risk.
+    pub fn resend(&mut self, key: &str) -> Result<(), Refusal> {
         self.ready()?;
         self.drafts_ready()?;
         // Like a first send, it waits for an edit or a file rewind of its conversation.
@@ -2842,14 +2939,7 @@ impl Session {
         {
             return Err(Refusal::Busy);
         }
-        let attempt = self
-            .drafts
-            .get_mut(key)
-            .and_then(|draft| draft.attempt.as_mut())
-            .ok_or(Refusal::Empty)?;
-        if attempt.delivery != Delivery::Unknown {
-            return Err(Refusal::Busy);
-        }
+        let attempt = self.waiting(key)?.attempt.as_mut().ok_or(Refusal::Empty)?;
         attempt.client_message_id = random::client_message_id();
         attempt.delivery = Delivery::Sending;
         let attempt = attempt.clone();
@@ -2858,7 +2948,7 @@ impl Session {
         Ok(())
     }
 
-    /// Takes back first submits that are still in the outbox, keeping their text. The app calls
+    /// Takes back first submits that are still in the outbox, into their composers. The app calls
     /// it when their receipt could not be saved: without one, a restart could not check whether
     /// the host got the message, so it is safer not to send it at all.
     pub fn withdraw_new_submits(&mut self, reason: &str) -> usize {
@@ -2877,17 +2967,16 @@ impl Session {
             });
         for (id, key, client_message_id) in &withdrawn {
             self.pending.remove(id);
-            if let Some(draft) = self.drafts.get_mut(key)
-                && draft
-                    .attempt
-                    .as_ref()
-                    .is_some_and(|attempt| &attempt.client_message_id == client_message_id)
-            {
-                draft.attempt = None;
+            let ours = self
+                .drafts
+                .get(key)
+                .and_then(|draft| draft.attempt.as_ref())
+                .is_some_and(|attempt| &attempt.client_message_id == client_message_id);
+            if ours {
+                self.not_sent(key);
             }
         }
         if !withdrawn.is_empty() {
-            self.drafts_changed();
             self.notify(
                 NoticeKind::Error,
                 trf!("没有发送：{reason}", "Not sent: {reason}"),
@@ -3181,6 +3270,7 @@ impl Session {
             cwd: summary.cwd.clone(),
             selected: model.map(|model| BTreeMap::from([("model".to_owned(), model)])),
             prepare: prepare.then_some(true),
+            thread_id: None,
         };
         let pending = Pending::ThreadOptions {
             thread_id: thread.id.clone(),
@@ -3488,6 +3578,7 @@ impl Session {
                 .clone()
                 .map(|model| BTreeMap::from([model])),
             prepare: prepare.then_some(true),
+            thread_id: None,
         };
         self.touch();
         if self.ready().is_err() {
@@ -3645,23 +3736,16 @@ impl Session {
             self.check_images(draft, &agent_id)?;
         }
         let draft = self.drafts.entry(key.clone()).or_default();
-        if draft.is_locked() {
-            return Err(Refusal::Busy);
-        }
+        draft.settled()?;
         if draft.is_blank() {
             return Err(Refusal::Empty);
         }
-        let attempt = Attempt {
-            client_message_id: random::client_message_id(),
-            content: draft.content(),
-            target: Target::Start {
-                agent_id,
-                cwd,
-                options,
-            },
-            delivery: Delivery::Sending,
+        let target = Target::Start {
+            agent_id,
+            cwd,
+            options,
         };
-        draft.attempt = Some(attempt.clone());
+        let attempt = draft.hand_over(target).clone();
         self.drafts_changed();
         self.submit(&key, &attempt, false, SendMode::Default);
         Ok(())
@@ -3694,6 +3778,7 @@ impl Session {
             cwd: cwd.to_owned(),
             path: dir.to_owned(),
             edge: None,
+            known_snapshot: None,
         };
         self.request(
             "workspace.listFiles",
@@ -3776,6 +3861,7 @@ impl Session {
                 cwd,
                 path: path.to_owned(),
                 edge: picture.then_some(crate::media::FULL_SIDE),
+                known_snapshot: None,
             };
             self.request("workspace.readFile", &params, ReplyKind::File, pending);
         }
@@ -3831,15 +3917,8 @@ pub use pictures::{ChatPicture, PictureKey};
 mod thread_ops;
 pub use thread_ops::{
     Children, EditFrom, Find, ItemActions, MENTION_FILES, Mentions, Rewind, RewindPhase, Side,
-    SideEntry, Suggestion, ThreadOps, accept_mention, mention_at,
+    SideEntry, Suggestion, ThreadOps, accept_mention, is_own, mention_at,
 };
-
-fn attempt_key(target: &Target) -> String {
-    match target {
-        Target::Send { thread_id } => thread_id.clone(),
-        Target::Start { cwd, .. } => new_thread_key(cwd),
-    }
-}
 
 /// `round_trip` in milliseconds, rounded to the nearest.
 fn whole_millis(round_trip: Duration) -> u64 {

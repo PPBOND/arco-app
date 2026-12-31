@@ -20,7 +20,6 @@ live_design! {
 
     use makepad_code_editor::code_view::CodeView;
 
-    MD_LINE_SPACING = 1.43
     MD_FONT_COLOR = (ARCO_PROSE)
     MD_CODE_INK = (ARCO_INLINE)
     pub MessageCodeFont = <ARCO_FONT_CODE> { font_size: (9.0 * ARCO_CHAT_SCALE) }
@@ -29,8 +28,7 @@ live_design! {
         padding: 0,
         margin: 0,
         paragraph_spacing: 10,
-        pre_code_spacing: 12,
-        heading_base_scale: 1.24
+        pre_code_spacing: 10,
         inline_code_color: (MD_CODE_INK)
 
         font_color: (MD_FONT_COLOR),
@@ -97,47 +95,34 @@ live_design! {
         }
         use_code_block_widget: true
 
-        list_item_layout: { padding: {left: 3.0, right: 0, top: 1.0, bottom: 4.0}, }
+        list_item_layout: { padding: {left: 0, right: 0, top: 0, bottom: 0}, }
         list_item_walk: {margin: 0, height: Fit, width: Fill}
         code_layout: { padding: {top: 10.0, bottom: 10.0}}
         quote_layout: { padding: {left: 12, right: 10, top: 6.0, bottom: 6.0}}
         inline_code_padding: {left: 3, right: 3, top: 1, bottom: 1}
 
-        link = {
-            padding: { top: 1, bottom: 0 },
-            draw_text: {
-                color: (ARCO_PRIMARY_INK),
-                color_pressed: (ARCO_PRIMARY_INK),
-                color_hover: (ARCO_PRIMARY_INK),
-            }
-        }
+        link_color: (ARCO_PRIMARY_INK)
 
         draw_normal: {
             color: (MD_FONT_COLOR),
-            text_style: <ConversationBody> {}
+            text_style: <ChatBody> {}
         }
         draw_italic: {
             color: (MD_FONT_COLOR),
-            text_style: {
-                line_spacing: (MD_LINE_SPACING)
-            }
+            text_style: <ChatBody> {}
         }
         draw_bold: {
             color: (MD_FONT_COLOR),
-            text_style: <ConversationStrong> {}
+            text_style: <ChatStrong> {}
         }
         draw_bold_italic: {
             color: (MD_FONT_COLOR),
-            text_style: {
-                line_spacing: (MD_LINE_SPACING)
-            }
+            text_style: <ChatStrong> {}
         }
         draw_fixed: {
             color: (MD_CODE_INK),
-            text_style: <ARCO_FONT_CODE> {
-                font_size: (11.25 * ARCO_CHAT_SCALE)
-                line_spacing: (MD_LINE_SPACING)
-            }
+            temp_y_shift: 0.0
+            text_style: <ARCO_FONT_CODE> {}
         }
         draw_block: {
             line_color: (MD_FONT_COLOR)
@@ -174,14 +159,25 @@ pub struct ParsedMarkdown {
     events: Vec<Md<'static>>,
     #[rust]
     markers: Vec<String>,
+    #[rust]
+    links: Vec<(usize, std::ops::Range<usize>)>,
+    #[live]
+    link_color: Vec4f,
     #[live]
     paragraph_spacing: f64,
     #[live]
     pre_code_spacing: f64,
     #[live]
-    heading_base_scale: f64,
-    #[live]
     inline_code_color: Vec4f,
+}
+
+// TextFlow positions each span from its top. Match the Roboto baseline and line step
+// even when a wrapped line starts in Geist Mono. Sizes here are points (0.75 pt per sp).
+fn inline_metrics(body: f32) -> (f32, f32, f32) {
+    let code = (body - 1.7 * 0.75).max(12.0 * 0.75);
+    let shift = body * (1900.0 / 2048.0) / code - 1.005;
+    let spacing = body * 1.65 / (code * 1.30);
+    (code, shift, spacing)
 }
 
 fn markdown_events(text: &str) -> Parser<'_> {
@@ -301,6 +297,35 @@ pub(super) fn visit_code_text(text: &str, mut visit: impl FnMut(&str)) {
     }
 }
 
+// Only prose is scanned. Code and existing Markdown link labels stay intact.
+fn web_links(mut text: &str, out: &mut Vec<Md<'static>>) {
+    while let Some((at, _)) = text
+        .match_indices("http")
+        .find(|(i, _)| text[*i..].starts_with("https://") || text[*i..].starts_with("http://"))
+    {
+        if at > 0 {
+            out.push(Md::Text(text[..at].to_owned().into()));
+        }
+        text = &text[at..];
+        let end = text
+            .find(|c: char| c.is_whitespace() || "<>\"，。！？；、【】（）".contains(c))
+            .unwrap_or(text.len());
+        let url = text[..end].trim_end_matches(['.', ',', ';', '!', '?', ')', ']', '}']);
+        out.push(Md::Start(Tag::Link {
+            link_type: pulldown_cmark::LinkType::Autolink,
+            dest_url: url.to_owned().into(),
+            title: "".into(),
+            id: "".into(),
+        }));
+        out.push(Md::Text(url.to_owned().into()));
+        out.push(Md::End(TagEnd::Link));
+        text = &text[url.len()..];
+    }
+    if !text.is_empty() {
+        out.push(Md::Text(text.to_owned().into()));
+    }
+}
+
 // Prepare marker strings and code once per source change. CodeView retains its
 // own document, so every subsequent frame can borrow the same contiguous string.
 fn parse(text: &str, markers: &mut Vec<String>) -> Vec<Md<'static>> {
@@ -308,8 +333,15 @@ fn parse(text: &str, markers: &mut Vec<String>) -> Vec<Md<'static>> {
     let mut lists = Vec::new();
     let mut parsed = Vec::new();
     let mut input = markdown_events(text);
+    let mut in_link = false;
     while let Some(event) = input.next() {
         match &event {
+            Md::Start(Tag::Link { .. }) => in_link = true,
+            Md::End(TagEnd::Link) => in_link = false,
+            Md::Text(body) if !in_link && body.contains("http") => {
+                web_links(body, &mut parsed);
+                continue;
+            }
             Md::Start(Tag::List(start)) => lists.push(*start),
             Md::End(TagEnd::List(_)) => {
                 lists.pop();
@@ -343,6 +375,23 @@ fn parse(text: &str, markers: &mut Vec<String>) -> Vec<Md<'static>> {
     parsed
 }
 
+impl ParsedMarkdown {
+    pub(super) fn link_at(&self, cx: &Cx, pos: Vec2d) -> Option<String> {
+        self.links.iter().find_map(|(event, range)| {
+            let Md::Start(Tag::Link { dest_url, .. }) = self.events.get(*event)? else {
+                return None;
+            };
+            self.flow
+                .areas_tracker
+                .areas
+                .get(range.clone())?
+                .iter()
+                .any(|area| area.rect(cx).contains(pos))
+                .then(|| dest_url.to_string())
+        })
+    }
+}
+
 impl Widget for ParsedMarkdown {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.flow.handle_event(cx, event, scope);
@@ -356,6 +405,7 @@ impl Widget for ParsedMarkdown {
         if self.source != text {
             // A replacement can change a link into code at the same child ID.
             self.flow.clear_items();
+            self.links.clear();
             text.clone_into(&mut self.source);
             self.events = parse(text, &mut self.markers);
             self.redraw(cx);
@@ -365,6 +415,8 @@ impl Widget for ParsedMarkdown {
     fn draw_walk(&mut self, cx: &mut Cx2d, _: &mut Scope, walk: Walk) -> DrawStep {
         let flow = &mut self.flow;
         flow.begin(cx, walk);
+        self.links.clear();
+        let mut link_start = None;
         let mut first = true;
         let mut markers = self.markers.iter();
         let mut marker_advance = None;
@@ -377,7 +429,7 @@ impl Widget for ParsedMarkdown {
                 | Md::DisplayMath(_)
                 | Md::Rule => Some(self.paragraph_spacing),
                 Md::Start(Tag::CodeBlock(_)) => Some(self.pre_code_spacing),
-                Md::Start(Tag::Item) => Some(0.0),
+                Md::Start(Tag::Item) => Some(5.0),
                 _ => None,
             };
             if let Some(gap) = spacing {
@@ -391,12 +443,8 @@ impl Widget for ParsedMarkdown {
             }
             match event {
                 Md::Start(Tag::Heading { level, .. }) => {
-                    let scale = if *level == HeadingLevel::H1 {
-                        1.0
-                    } else {
-                        0.91
-                    };
-                    flow.push_size_abs_scale(self.heading_base_scale * scale);
+                    let size = if *level == HeadingLevel::H1 { 19.0 } else { 17.5 };
+                    flow.push_size_abs_scale(size / 16.0);
                     flow.bold.push();
                 }
                 Md::End(TagEnd::Heading(_)) => {
@@ -441,20 +489,22 @@ impl Widget for ParsedMarkdown {
                             flow.draw_normal.text_style.font_size = size;
                             let advance = flow
                                 .draw_normal
-                                .layout(cx, 0.0, 0.0, None, false, Align::default(), label)
+                                .layout(cx, 0.0, 0.0, None, false, Align::default(), label.trim_end())
                                 .size_in_lpxs
                                 .width;
                             marker_advance = Some((label, size, advance));
                             advance
                         }
                     };
-                    let gutter = advance.max(20.0);
+                    let gutter = advance + 8.0;
                     if remaining.is_none() {
                         flow.font_colors
                             .push(crate::style::rgb(crate::style::MUTED));
                     }
                     flow.begin_list_item(cx, label.trim_end(), f64::from(gutter / size.max(1.0)));
-                    cx.turtle_mut().move_right_down(dvec2(f64::from(gutter - advance), 0.0));
+                    // Skip the space drawn by begin_list_item and use the same inset as wrapped text.
+                    let start = cx.turtle().inner_origin();
+                    cx.turtle_mut().move_to(start);
                     if remaining.is_none() {
                         flow.font_colors.pop();
                     }
@@ -485,13 +535,26 @@ impl Widget for ParsedMarkdown {
                         .set_text(cx, code.trim_end_matches('\n'));
                     block.draw_all_unscoped(cx);
                 }
-                Md::Start(Tag::Link { dest_url, .. }) => {
-                    let link = flow.item_counted(cx, live_id!(link));
-                    link.as_markdown_link().set_href(dest_url);
-                    link.draw_all_unscoped(cx);
+                Md::Start(Tag::Link { .. }) => {
+                    link_start = Some(self.events.len() - events.len() - 1);
+                    flow.areas_tracker.push_tracker();
+                    flow.font_colors.push(self.link_color);
+                    flow.underline.push();
+                }
+                Md::End(TagEnd::Link) => {
+                    if let Some(start) = link_start.take() {
+                        flow.underline.pop();
+                        flow.font_colors.pop();
+                        let (first, end) = flow.areas_tracker.pop_tracker();
+                        self.links.push((start, first..end));
+                    }
                 }
                 Md::Code(s) | Md::InlineMath(s) => {
-                    flow.push_size_rel_scale(0.85);
+                    let size = flow.font_sizes.last().copied().unwrap_or(flow.font_size);
+                    let (code, shift, spacing) = inline_metrics(size);
+                    flow.font_sizes.push(code);
+                    flow.draw_fixed.temp_y_shift = shift;
+                    flow.draw_fixed.text_style.line_spacing = spacing;
                     flow.fixed.push();
                     flow.inline_code.push();
                     flow.font_colors.push(self.inline_code_color);
@@ -503,6 +566,8 @@ impl Widget for ParsedMarkdown {
                 }
                 Md::DisplayMath(s) => {
                     flow.begin_code(cx);
+                    flow.draw_fixed.temp_y_shift = 0.0;
+                    flow.draw_fixed.text_style.line_spacing = 1.42;
                     flow.fixed.push();
                     flow.draw_text(cx, s);
                     flow.fixed.pop();
@@ -521,6 +586,23 @@ impl Widget for ParsedMarkdown {
         flow.end(cx);
         DrawStep::done()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn clickable_links_preserve_destinations_and_leave_examples_alone() {
+    let events = parse(
+        "[下载](out/file.zip) https://example.org/a.mp4?x=1。\n\n`https://code.test`\n\n```\nhttps://block.test\n```",
+        &mut vec![],
+    );
+    let urls: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Md::Start(Tag::Link { dest_url, .. }) => Some(dest_url.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(urls, ["out/file.zip", "https://example.org/a.mp4?x=1"]);
 }
 
 #[cfg(test)]
@@ -555,6 +637,17 @@ fn nested_markers_and_code_are_prepared_only_on_source_change() {
 #[cfg(test)]
 mod tests {
     use super::plain;
+
+    #[test]
+    fn inline_code_shares_the_prose_baseline_and_line_step() {
+        for sp in [12.25, 14.0, 16.0, 17.5, 19.0, 20.0] {
+            let (code, shift, spacing) = super::inline_metrics(sp * 0.75);
+            let code = code / 0.75;
+            assert!((code - (sp - 1.7).max(12.0)).abs() < 0.001);
+            assert!((code * (1.005 + shift) - sp * 1900.0 / 2048.0).abs() < 0.001);
+            assert!((code * 1.30 * spacing - sp * 1.65).abs() < 0.001);
+        }
+    }
 
     #[test]
     fn a_message_reads_without_its_marks() {

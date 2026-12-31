@@ -30,6 +30,125 @@ pub fn user_content_for_transcript(content: &[ContentBlock]) -> (String, String)
     user_content_parts(content, false)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct QuestionAnswer {
+    pub question: String,
+    pub answer: String,
+}
+
+/// Recognize complete Codex option replies in replayed content. History and edits keep the source.
+pub fn question_answers(content: &[ContentBlock]) -> Option<Vec<QuestionAnswer>> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Answer {
+        question_item_id: String,
+        question: Option<String>,
+        answer: String,
+    }
+
+    const OPEN: &str = "<send_user_message_question_reply>";
+    const CLOSE: &str = "</send_user_message_question_reply>";
+    let source = match content {
+        [ContentBlock::Text { text }] => Cow::Borrowed(text.as_str()),
+        blocks => {
+            let mut text = String::new();
+            for block in blocks {
+                let ContentBlock::Text { text: part } = block else {
+                    return None;
+                };
+                if text.len() + part.len() > 256 * 1024 {
+                    return None;
+                }
+                text.push_str(part);
+            }
+            Cow::Owned(text)
+        }
+    };
+    if source.len() > 256 * 1024 || !source.contains(OPEN) {
+        return None;
+    }
+    let mut text = source.trim();
+    if let Some(inner) = text.strip_prefix("<subagent_notification>")
+        .and_then(|value| value.strip_suffix("</subagent_notification>"))
+    {
+        text = inner.trim();
+    }
+    // Kettu can put explicitly marked context in front of an answer in the saved transcript.
+    while let Some((opening, body)) = text.strip_prefix('<').and_then(|text| text.split_once('>')) {
+        let tag = opening.split_ascii_whitespace().next()?;
+        if !matches!(tag, "kettu-guide" | "kettu-memory" | "kettu-role" | "kettu-workspace" | "kettu-bot-context") {
+            break;
+        }
+        text = body.split_once(&format!("</{tag}>"))?.1.trim_start();
+    }
+    let mut visible = Vec::new();
+    while !text.is_empty() {
+        let body = text.strip_prefix(OPEN)?;
+        let mut values = serde_json::Deserializer::from_str(body).into_iter::<Vec<Answer>>();
+        let rows = values.next()?.ok()?;
+        text = body[values.byte_offset()..].trim_start().strip_prefix(CLOSE)?.trim_start();
+        if rows.is_empty() || visible.len() + rows.len() > 64 {
+            return None;
+        }
+        for row in rows {
+            let (tool, id, _): (String, String, u32) = serde_json::from_str(&row.question_item_id).ok()?;
+            if tool != "request_user_input_async" || id.is_empty() || row.answer.trim().is_empty() {
+                return None;
+            }
+            visible.push(QuestionAnswer {
+                question: row.question.unwrap_or_default(),
+                answer: row.answer,
+            });
+        }
+    }
+    (!visible.is_empty()).then_some(visible)
+}
+
+fn question_answer_text(content: &[ContentBlock]) -> Option<String> {
+    Some(question_answers(content)?.into_iter().map(|pair| {
+        if pair.question.is_empty() { pair.answer } else { format!("{}\n{}", pair.question, pair.answer) }
+    }).collect::<Vec<_>>().join("\n\n"))
+}
+
+#[cfg(test)]
+#[test]
+fn codex_question_answers_show_without_the_transport_envelope() {
+    let text = r#"<send_user_message_question_reply>
+[{"questionItemId":"[\"request_user_input_async\",\"call_demo\",0]","question":"Choose a color","answer":"Blue"},
+{"questionItemId":"[\"request_user_input_async\",\"call_demo\",1]","question":"选择形状","answer":"圆形"}]
+</send_user_message_question_reply>"#;
+    let block = |text: &str| ContentBlock::Text { text: text.into() };
+    let content = [block(text)];
+    assert_eq!(
+        question_answer_text(&content).as_deref(),
+        Some("Choose a color\nBlue\n\n选择形状\n圆形")
+    );
+    assert_eq!(user_content(&content).0, text);
+    assert!(question_answer_text(&[block(&format!("Example:\n{text}"))]).is_none());
+    assert!(question_answer_text(&[block(&text.replace("request_user_input_async", "other"))]).is_none());
+    assert!(question_answer_text(&[block(text), block("Some text")]).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn replayed_question_answers_accept_split_blocks_and_marked_context() {
+    let text = r#"<subagent_notification>
+<kettu-role name="review">Background context</kettu-role>
+<send_user_message_question_reply>[{"questionItemId":"[\"request_user_input_async\",\"call_old\",2]","answer":"Use option B","source":"history"}]</send_user_message_question_reply>
+</subagent_notification>"#;
+    let block = |text: &str| ContentBlock::Text { text: text.into() };
+    let split = text.find("option B").unwrap();
+    let (start, end) = text.split_at(split);
+    assert_eq!(
+        question_answers(&[block(start), block(end)]).unwrap(),
+        [QuestionAnswer { question: String::new(), answer: "Use option B".into() }]
+    );
+    let json = text.lines().nth(2).unwrap()
+        .trim_start_matches("<send_user_message_question_reply>")
+        .trim_end_matches("</send_user_message_question_reply>");
+    assert!(question_answers(&[block(json)]).is_none());
+}
+
 fn user_content_parts(content: &[ContentBlock], mark_inline_images: bool) -> (String, String) {
     let mut text = Vec::new();
     let mut files = Vec::new();
@@ -1038,7 +1157,9 @@ pub fn has_copy_text(item: &Item) -> bool {
 /// Plain text of an item for copying.
 pub fn copy_text(item: &Item) -> Option<String> {
     match &item.kind {
-        ItemKind::UserMessage { content, .. } => Some(user_content(content).0),
+        ItemKind::UserMessage { content, .. } => {
+            Some(question_answer_text(content).unwrap_or_else(|| user_content(content).0))
+        }
         ItemKind::AgentMessage { text, .. } | ItemKind::Reasoning { text, .. } => {
             Some(text.clone())
         }

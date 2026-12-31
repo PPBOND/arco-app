@@ -50,6 +50,11 @@ Geist Mono (https://github.com/vercel/geist-font)
   Copyright (c) 2023 Vercel, in collaboration with basement.studio. Licensed under the SIL Open
   Font License 1.1 (LICENSES/OFL-1.1.txt). app/resources/fonts/GeistMono-Regular.ttf is a subset.
 
+Roboto (Android system font, version 3.005)
+  Copyright 2011 Google Inc. All Rights Reserved. Licensed under the Apache License, Version 2.0
+  (LICENSES/Apache-2.0.txt). app/resources/fonts/RobotoChat-*.ttf are static Latin subsets
+  of the Android font at weights 400 and 600.
+
 Every other package the app links keeps its own license. notices.py writes
 THIRD_PARTY_NOTICES.txt for one build target from `cargo metadata`: each linked package with its
 version, license expression and license files, and each bundled font with the copyright and

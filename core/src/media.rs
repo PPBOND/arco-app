@@ -10,6 +10,11 @@ pub const FULL_SIDE: u32 = 2048;
 
 /// Normalize host paths on the phone before passing them to workspace.readFile.
 pub fn image_path(cwd: &str, href: &str) -> Option<String> {
+    file_path(cwd, href).filter(|path| image_mime(path).is_some())
+}
+
+/// Only the current project can supply a file named in a Markdown link.
+pub fn file_path(cwd: &str, href: &str) -> Option<String> {
     if href.len() > 4096 || cwd.is_empty() {
         return None;
     }
@@ -26,9 +31,9 @@ pub fn image_path(cwd: &str, href: &str) -> Option<String> {
     }
     let decoded = String::from_utf8(decoded).ok()?;
     if let Some(path) = decoded.strip_prefix("file://") {
-        project_image_path(cwd, path, true)
+        project_path(cwd, path, true)
     } else {
-        project_image_path(cwd, &decoded, false)
+        project_path(cwd, &decoded, false)
     }
 }
 
@@ -50,7 +55,8 @@ pub fn tool_image_path(cwd: &str, call: &ToolCall) -> Option<String> {
     }
     call.locations
         .iter()
-        .find_map(|location| project_image_path(cwd, &location.path, false))
+        .filter_map(|location| project_path(cwd, &location.path, false))
+        .find(|path| image_mime(path).is_some())
 }
 
 fn normalized_path(path: &str) -> String {
@@ -67,7 +73,7 @@ fn normalized_path(path: &str) -> String {
     }
 }
 
-fn project_image_path(cwd: &str, path: &str, file_url: bool) -> Option<String> {
+fn project_path(cwd: &str, path: &str, file_url: bool) -> Option<String> {
     if path.len() > 4096 || cwd.is_empty() {
         return None;
     }
@@ -97,10 +103,14 @@ fn project_image_path(cwd: &str, path: &str, file_url: bool) -> Option<String> {
         .filter(|p| *p != ".")
         .collect::<Vec<_>>()
         .join("/");
-    relative_image(&relative).then_some(relative)
+    relative_file(&relative).then_some(relative)
 }
 
 pub(crate) fn relative_image(path: &str) -> bool {
+    relative_file(path) && image_mime(path).is_some()
+}
+
+fn relative_file(path: &str) -> bool {
     path.len() <= 4096
         && !path.starts_with(['/', '~'])
         && !path.contains([':', '\\'])
@@ -108,7 +118,6 @@ pub(crate) fn relative_image(path: &str) -> bool {
         && path
             .split('/')
             .all(|p| !matches!(p.trim(), "" | "." | ".."))
-        && image_mime(path).is_some()
 }
 
 /// The MIME type of a supported project picture, from its filename.
@@ -331,6 +340,35 @@ pub fn decode(data: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use arco_proto::{ToolKind, ToolLocation};
+
+    #[test]
+    fn file_links_are_relative_to_the_host_project() {
+        let cwd = r"C:\work\app";
+        for url in [
+            "./out/my%20clip.mp4",
+            "file:///C:/work/app/out/my%20clip.mp4",
+            "c:/WORK/app/out/my%20clip.mp4#t=5",
+        ] {
+            assert_eq!(file_path(cwd, url).as_deref(), Some("out/my clip.mp4"));
+            assert_eq!(image_path(cwd, url), None);
+        }
+        assert_eq!(
+            file_path("/work", "target/a.zip").as_deref(),
+            Some("target/a.zip")
+        );
+        for url in [
+            "%2e%2e%2fother",
+            "file:///c:/else/x",
+            "https://host/file",
+            "javascript:alert(1)",
+            "intent://a",
+            "//host/file",
+            "#heading",
+            "x%00y",
+        ] {
+            assert!(file_path(cwd, url).is_none(), "{url}");
+        }
+    }
 
     #[test]
     fn image_links_stay_inside_the_current_host_project() {

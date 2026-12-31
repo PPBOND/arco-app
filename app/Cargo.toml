@@ -26,8 +26,10 @@ serde_json.workspace = true
 # Pinned to the Makepad revision Moly v0.2.4 (33b09e82) ships with on Android and iOS.
 makepad-widgets = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
 makepad-code-editor = { git = "https://github.com/wyeworks/makepad", rev = "1aa19396cc42763865deecbe8b5de2b5ddabc67a" }
+mermaid-svg = "=0.8.0"
 # Same parser and feature set as the pinned Makepad Markdown widget.
 pulldown-cmark = { version = "0.12.2", default-features = false, features = ["simd"] }
+resvg = { version = "0.45.1", default-features = false, features = ["text"] }
 rqrr = { version = "0.11", default-features = false }
 # Long messages are cut into parts between whole characters (extended grapheme clusters); the
 # version Makepad's text stack already uses.

@@ -1165,6 +1165,7 @@ impl App {
                 services::select_text(title, tr!("完成", "Done"), &text, code);
             }
             AppAction::TakeFile { cwd, path, how } => self.take_file(&cwd, &path, how),
+            AppAction::Web(url, action) => services::web(&url, action),
             AppAction::TakePicture { key, how } => self.take_picture(&key, how),
             AppAction::Respond {
                 request_id,

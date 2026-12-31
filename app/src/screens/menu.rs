@@ -303,6 +303,7 @@ fn menu_rows(state: &AppState) -> Option<(String, Vec<SheetRow>)> {
             project_menu(session, path, on_page)
         }
         Menu::File { cwd, path } => file_menu(cwd, path, super::files::shown_text(session, path)),
+        Menu::Web(url) => web_menu(url),
         Menu::WorkflowProject => (
             tr!("在哪个项目里运行", "Run in").to_owned(),
             session
@@ -423,6 +424,93 @@ pub fn has_unseen_failure(thread: &ThreadSummary) -> bool {
     thread.status == ThreadStatus::Error && thread.unseen_failure_id.is_some()
 }
 
+fn web_menu(url: &str) -> (String, Vec<SheetRow>) {
+    use crate::services::{Web, is_video, web_host};
+    let host = web_host(url).unwrap_or_default();
+    let command = |icon, title: &str, action| SheetRow::Command {
+        icon,
+        title: title.to_owned(),
+        detail: String::new(),
+        danger: false,
+        action: AppAction::Web(url.to_owned(), action),
+    };
+    let mut rows = Vec::new();
+    if is_video(url) {
+        rows.push(command(
+            live_id!(play),
+            tr!("播放视频", "Play video"),
+            Web::Play,
+        ));
+    }
+    rows.push(command(
+        live_id!(globe),
+        tr!("打开网页", "Open in browser"),
+        Web::Open,
+    ));
+    rows.push(command(
+        live_id!(download),
+        tr!("下载到手机", "Download to phone"),
+        Web::Download,
+    ));
+    rows.push(SheetRow::Command {
+        icon: live_id!(copy),
+        title: tr!("复制链接", "Copy link").to_owned(),
+        detail: text::one_line(url, 42),
+        danger: false,
+        action: AppAction::CopyText(url.to_owned()),
+    });
+    (host.to_owned(), rows)
+}
+
+#[cfg(test)]
+#[test]
+fn files_and_web_links_offer_the_right_actions() {
+    use crate::services::{Web, web_host};
+    let (_, video) = file_menu("/work", "out/demo.MP4", None);
+    assert!(
+        matches!(&video[0], SheetRow::Command { action: AppAction::TakeFile { how: Take::Play, path, .. }, .. } if path == "out/demo.MP4")
+    );
+    assert!(matches!(
+        &video[1],
+        SheetRow::Command {
+            action: AppAction::TakeFile {
+                how: Take::Save,
+                ..
+            },
+            ..
+        }
+    ));
+    let (_, zip) = file_menu("/work", "out/demo.zip", None);
+    assert!(matches!(
+        &zip[0],
+        SheetRow::Command {
+            action: AppAction::TakeFile {
+                how: Take::Save,
+                ..
+            },
+            ..
+        }
+    ));
+    let (host, site) = web_menu("https://example.test/demo.webm?x=1");
+    assert_eq!(host, "example.test");
+    assert!(matches!(
+        &site[0],
+        SheetRow::Command {
+            action: AppAction::Web(_, Web::Play),
+            ..
+        }
+    ));
+    for bad in [
+        "javascript:alert(1)",
+        "https://",
+        "https://foo@bar",
+        "https://foo\\bar",
+        "https://a.b/\n",
+    ] {
+        assert!(web_host(bad).is_none());
+    }
+}
+
 /// `text` is what the preview shows of the file.
 fn file_menu(cwd: &str, path: &str, text: Option<&str>) -> (String, Vec<SheetRow>) {
     let name = crate::app::project_name(path).to_owned();
@@ -446,7 +534,7 @@ fn file_menu(cwd: &str, path: &str, text: Option<&str>) -> (String, Vec<SheetRow
     let mut rows = vec![
         take(
             live_id!(download),
-            tr!("保存到手机", "Save on the phone"),
+            tr!("下载到手机", "Download to phone"),
             place,
             Take::Save,
         ),
@@ -464,6 +552,17 @@ fn file_menu(cwd: &str, path: &str, text: Option<&str>) -> (String, Vec<SheetRow
             action: AppAction::CopyText(path.to_owned()),
         },
     ];
+    if crate::services::is_video(path) {
+        rows.insert(
+            0,
+            take(
+                live_id!(play),
+                tr!("播放视频", "Play video"),
+                tr!("从电脑取回后播放。", "Fetch from the computer and play."),
+                Take::Play,
+            ),
+        );
+    }
     if let Some(text) = text {
         rows.push(SheetRow::Command {
             icon: live_id!(select_text),

@@ -17,6 +17,8 @@ use std::{
 use arco_mobile_core::media;
 use makepad_widgets::{image_cache::ImageBuffer, *};
 
+use crate::diagrams;
+
 /// Thumbnails are scaled to at most this many pixels on the long side.
 pub const THUMB_SIDE: usize = media::THUMB_SIDE as usize;
 /// The viewer keeps at most this; phones send images at 1568 px.
@@ -84,9 +86,14 @@ impl Drop for Payload {
 struct Job {
     key: String,
     payload: Payload,
-    max_side: usize,
+    decode: Decode,
     lifetime: Weak<()>,
     done: ToUISender<Done>,
+}
+
+enum Decode {
+    Photo(usize),
+    Diagram(diagrams::Style, Arc<diagrams::Fonts>),
 }
 
 struct Done {
@@ -116,6 +123,25 @@ impl Cache {
         max_side: usize,
         data: impl FnOnce() -> Option<&'a str>,
     ) -> Option<Decoded> {
+        self.get_image(key, Decode::Photo(max_side.clamp(1, FULL_SIDE)), data)
+    }
+
+    pub fn get_diagram(
+        &mut self,
+        key: &str,
+        source: &str,
+        style: diagrams::Style,
+        fonts: Arc<diagrams::Fonts>,
+    ) -> Option<Decoded> {
+        self.get_image(key, Decode::Diagram(style, fonts), || Some(source))
+    }
+
+    fn get_image<'a>(
+        &mut self,
+        key: &str,
+        decode: Decode,
+        data: impl FnOnce() -> Option<&'a str>,
+    ) -> Option<Decoded> {
         self.clock += 1;
         if let Some(cached) = self.entries.get_mut(key) {
             cached.used = self.clock;
@@ -137,7 +163,7 @@ impl Cache {
                 let job = Job {
                     key: key.to_owned(),
                     payload,
-                    max_side: max_side.clamp(1, FULL_SIDE),
+                    decode,
                     lifetime: Arc::downgrade(&self.lifetime),
                     done: self.arrived.sender(),
                 };
@@ -237,13 +263,18 @@ fn worker() -> &'static Sender<Job> {
                 for Job {
                     key,
                     payload,
-                    max_side,
+                    decode: kind,
                     lifetime,
                     done,
                 } in queue
                 {
                     let image = if lifetime.strong_count() > 0 {
-                        decode(&payload.0).map(|buffer| shrink(buffer, max_side))
+                        match kind {
+                            Decode::Photo(max_side) => {
+                                decode(&payload.0).map(|buffer| shrink(buffer, max_side))
+                            }
+                            Decode::Diagram(style, fonts) => diagrams::render(&payload.0, style, &fonts),
+                        }
                     } else {
                         None
                     };

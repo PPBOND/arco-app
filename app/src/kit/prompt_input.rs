@@ -391,7 +391,7 @@ live_design! {
                     color_focus: (ARCO_TEXT)
                     color_empty: (ARCO_FAINT)
                     color_empty_focus: (ARCO_FAINT)
-                    text_style: <ConversationBody> {}
+                    text_style: <ChatBody> { line_spacing: 1.28 }
                     fn get_color(self) -> vec4 {
                         return mix(self.color, self.color_empty, self.empty);
                     }
@@ -425,10 +425,7 @@ live_design! {
                 visible: false
                 draw_bg: {symbol: 1.0, base: (ARCO_STOP), ink: (ARCO_ON_STOP)}
             }
-            submit = <SendFace> {
-                margin: 0
-                enable_long_press: true
-            }
+            submit = <SendFace> {}
         }
     }
 
@@ -548,12 +545,9 @@ pub struct PromptInput {
     /// The face last applied to the send button.
     #[rust]
     face: Option<(Face, Task)>,
-    /// The soft keyboard is up.
+    /// A press must not turn into a different action while the finger is down.
     #[rust]
-    keyboard: bool,
-    /// The text gives up the focus to take it again, which brings the keyboard back.
-    #[rust]
-    refocus: bool,
+    submit_armed: bool,
     /// The text takes the focus once it is on the screen.
     #[rust]
     edit_when_drawn: bool,
@@ -648,17 +642,23 @@ impl Widget for PromptInput {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         // Makepad buttons claim keyboard focus on press. Tapping a composer
         // action must not terminate a live composition before the action fires.
-        let editing = match event {
+        let pressed = match event {
             Event::MouseDown(_) => true,
             Event::TouchUpdate(update) => update.touches.iter().any(|p| {
                 matches!(p.state, makepad_platform::event::TouchState::Start)
             }),
             _ => false,
-        }
-        .then(|| self.text_input(ids!(text_input)).area())
-        .filter(|area| !area.is_empty() && cx.has_key_focus(*area))
-        .map(|area| (area, cx.keyboard_text_ime_dismissed()));
+        };
+        let editing = pressed
+            .then(|| self.text_input(ids!(text_input)).area())
+            .filter(|area| !area.is_empty() && cx.has_key_focus(*area))
+            .map(|area| (area, cx.keyboard_text_ime_dismissed()));
         self.deref.handle_event(cx, event, scope);
+        if pressed {
+            self.submit_armed = self.enabled
+                && !self.busy
+                && cx.fingers.is_area_captured(self.button(ids!(submit)).area());
+        }
         if let Some((area, dismissed)) = editing
             && [ids!(stop), ids!(submit), ids!(plus)].into_iter().any(|id| {
                 let button = self.widget(id).area();
@@ -670,18 +670,6 @@ impl Widget for PromptInput {
             if dismissed {
                 cx.keyboard.set_text_ime_dismissed();
             }
-        }
-        match event {
-            Event::VirtualKeyboard(keyboard) => {
-                self.keyboard = matches!(
-                    keyboard,
-                    VirtualKeyboardEvent::WillShow { .. } | VirtualKeyboardEvent::DidShow { .. }
-                );
-            }
-            Event::KeyFocus(_) if std::mem::take(&mut self.refocus) => {
-                self.text_input(ids!(text_input)).set_key_focus(cx);
-            }
-            _ => {}
         }
         // The controls and the text took theirs: the rest of the card belongs to the text. With a
         // picture on it that is half of the card.
@@ -722,12 +710,13 @@ impl PromptInput {
         if input.is_read_only() {
             return;
         }
-        if cx.has_key_focus(input.area()) && !self.keyboard {
-            // Put away without leaving the text, the keyboard comes back with the focus.
-            self.refocus = true;
-            cx.set_key_focus(Area::Empty);
-        } else {
-            input.set_key_focus(cx);
+        let area = input.area();
+        input.set_key_focus(cx);
+        if cx.has_key_focus(area)
+            && let Some(editor) = input.borrow()
+        {
+            // Back hides the keyboard but leaves the editor and its composition alive.
+            cx.show_text_ime_with_config(area, dvec2(0.0, 0.0), editor.get_ime_config());
         }
     }
 
@@ -755,9 +744,12 @@ impl PromptInput {
         let enabled = f64::from(!matches!(face, Face::Idle | Face::StopIdle));
         let busy = f64::from(face == Face::Busy);
         let idle = base;
+        // Makepad rejects slow clicks when long press is enabled. Only these two have a menu.
+        let options = matches!(self.task, Task::Steer | Task::Queue);
         button.apply_over(
             cx,
             live! {
+                enable_long_press: (options)
                 draw_bg: { symbol: (symbol), base: (base), ink: (ink), idle: (idle), enabled: (enabled), busy: (busy) }
             },
         );
@@ -793,13 +785,12 @@ impl PromptInput {
 
     /// The send button was tapped while enabled. What it means depends on [`Self::task`].
     pub fn submitted(&self, actions: &Actions) -> bool {
-        self.enabled && !self.busy && self.button(ids!(submit)).clicked(actions)
+        self.submit_armed && self.button(ids!(submit)).clicked(actions)
     }
 
     /// The send button was held while it steers or queues: the user wants to choose.
     pub fn send_options_requested(&self, actions: &Actions) -> bool {
-        self.enabled
-            && !self.busy
+        self.submit_armed
             && matches!(self.task, Task::Steer | Task::Queue)
             && self.button(ids!(submit)).long_pressed(actions)
     }
@@ -885,6 +876,7 @@ impl PromptInput {
     /// its way and the button shows three dots; the next one can be written meanwhile.
     pub fn configure(&mut self, cx: &mut Cx, task: Task, enabled: bool, locked: bool, busy: bool) {
         if self.task != task || self.enabled != enabled || self.busy != busy {
+            self.submit_armed = false;
             self.task = task;
             self.enabled = enabled;
             self.busy = busy;

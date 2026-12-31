@@ -964,6 +964,32 @@ fn paired_phone(fixture: &mut Fixture, desk: &mut Desk) -> (Phone, HostOrigin, S
 
 #[test]
 #[ignore = "needs ARCO_CORE_FIXTURE; see the module docs"]
+fn a_project_file_link_downloads_the_original_bytes() {
+    let mut fixture = Fixture::start();
+    let mut desk = Desk::connect(&fixture);
+    let (mut phone, _, _) = paired_phone(&mut fixture, &mut desk);
+    phone.session.open_thread("fake:history");
+    phone.until("history", |s| {
+        s.thread.as_ref().is_some_and(|t| t.timeline.is_some())
+    });
+    let thread = phone.session.thread.as_ref().unwrap();
+    let cwd = thread.summary.as_ref().unwrap().cwd.clone().unwrap();
+    let assets = tempfile::tempdir_in(&cwd).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let source = assets.path().join("demo clip.mp4");
+    let bytes = vec![0x81; 3 * 1024 * 1024 + 7];
+    std::fs::write(&source, &bytes).unwrap();
+    let href = source.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+    let path = arco_mobile_core::media::file_path(&cwd, &href).unwrap();
+    phone.session.download_file(&cwd, &path, dest.path()).unwrap();
+    phone.until("file download", |s| s.download.is_none());
+    let result = phone.session.take_downloaded().unwrap().unwrap();
+    assert_eq!(result, dest.path().join("demo clip.mp4"));
+    assert!(std::fs::read(result).unwrap() == bytes);
+}
+
+#[test]
+#[ignore = "needs ARCO_CORE_FIXTURE; see the module docs"]
 fn project_picture_round_trips_over_the_phone_connection() {
     use arco_mobile_core::media;
     let mut fixture = Fixture::start();

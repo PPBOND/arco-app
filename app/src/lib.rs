@@ -8,6 +8,7 @@ pub mod app;
 #[cfg(debug_assertions)]
 mod demo;
 mod diagnostics;
+mod diagrams;
 mod images;
 mod kit;
 mod notices;

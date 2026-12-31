@@ -81,6 +81,31 @@ live_design! {
         }
     }
 
+    // Roboto's line box is 2400/2048 em. At 16 sp, 1.408 gives a 26.4 sp baseline step.
+    pub ChatBody = <ConversationBody> {
+        font_family: {
+            prose = font("crate://self/resources/fonts/RobotoChat-Regular.ttf", 0.0, 0.0)
+            latin = font(
+                "crate://makepad_fonts_chinese_regular/resources/LXGWWenKaiRegular.ttf",
+                "crate://makepad_fonts_chinese_regular_2/resources/LXGWWenKaiRegular.ttf.2",
+                0.0, -0.02
+            )
+        }
+        line_spacing: 1.408
+    }
+
+    pub ChatStrong = <ConversationStrong> {
+        font_family: {
+            prose = font("crate://self/resources/fonts/RobotoChat-SemiBold.ttf", 0.0, 0.0)
+            latin = font(
+                "crate://makepad_fonts_chinese_bold/resources/LXGWWenKaiBold.ttf",
+                "crate://makepad_fonts_chinese_bold_2/resources/LXGWWenKaiBold.ttf.2",
+                0.0, -0.02
+            )
+        }
+        line_spacing: 1.408
+    }
+
     // The same faces for the interface, where most text takes one line.
     pub ArcoRegular = <ConversationBody> { line_spacing: 1.24 }
     pub ArcoStrong = <ConversationStrong> { line_spacing: 1.24 }

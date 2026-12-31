@@ -151,10 +151,70 @@ pub fn watch(_title: Option<&str>) {
 /// What happens to a file that came from the computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Take {
+    Play,
     /// It stays on the phone: a picture in the gallery, anything else in the downloads.
     Save,
     /// The user picks an app for it.
     Share,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Web {
+    Open,
+    Download,
+    Play,
+}
+
+/// Show the actual destination before asking the phone to contact an external site.
+pub fn web_host(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    (url.len() <= 8192
+        && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !host.is_empty()
+        && !host.contains(['@', '%'])
+        && !url.contains('\\')
+        && !url.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        }))
+    .then_some(host)
+}
+
+pub fn web(_url: &str, _action: Web) {
+    #[cfg(target_os = "android")]
+    if web_host(_url).is_some() {
+        use arco_mobile_core::tr;
+        let (method, error) = match _action {
+            Web::Open => ("open", tr!("无法打开网页", "Could not open the page")),
+            Web::Download => (
+                "download",
+                tr!("无法开始下载", "Could not start the download"),
+            ),
+            Web::Play => (
+                "play",
+                tr!(
+                    "无法播放此视频，请尝试下载后打开",
+                    "Cannot play this video. Try downloading it."
+                ),
+            ),
+        };
+        android::texts(
+            "webLink",
+            &[
+                _url,
+                method,
+                tr!("关闭", "Close"),
+                error,
+                tr!("已加入系统下载队列", "Added to Android downloads"),
+            ],
+        );
+    }
+}
+
+pub fn is_video(path: &str) -> bool {
+    mime_type(path.split(['?', '#']).next().unwrap_or_default()).starts_with("video/")
 }
 
 /// What another app shared with Arco.
@@ -209,6 +269,17 @@ pub fn hand_over(_title: &str, _name: &str, _how: Take) {
     match _how {
         Take::Save => android::texts("saveFile", &[_name, mime_type(_name)]),
         Take::Share => android::texts("shareFile", &[_title, _name, mime_type(_name)]),
+        Take::Play => android::texts(
+            "playFile",
+            &[
+                _name,
+                arco_mobile_core::tr!("关闭", "Close"),
+                arco_mobile_core::tr!(
+                    "无法播放此视频，请尝试下载后打开",
+                    "Cannot play this video. Try downloading it."
+                ),
+            ],
+        ),
     }
     #[cfg(not(target_os = "android"))]
     if _how == Take::Save {
@@ -240,7 +311,12 @@ pub fn mime_type(name: &str) -> &'static str {
         "pdf" => "application/pdf",
         "zip" => "application/zip",
         "apk" => "application/vnd.android.package-archive",
-        "mp4" => "video/mp4",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "3gp" => "video/3gpp",
+        "avi" => "video/x-msvideo",
         "mp3" => "audio/mpeg",
         "html" | "htm" => "text/html",
         "json" => "application/json",

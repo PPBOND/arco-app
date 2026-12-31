@@ -128,6 +128,7 @@ live_design! {
                 note = <MutedText> { width: Fill }
             }
             blame = <MiniButton> { visible: false }
+            download = <MiniButton> { visible: false }
         }
         <Hairline> {}
         // An image file: the picture as wide as the screen, scrolling when it is tall; a tap
@@ -228,8 +229,30 @@ impl Widget for FilesScreen {
         let list = self.portal_list(ids!(list));
         let rows = rows(state);
         let attaching = state.attach_to.is_some();
+        let cwd = state
+            .session()
+            .and_then(|session| session.files.cwd.clone());
         for (index, _) in super::tapped_rows(&list, actions) {
             match rows.get(index) {
+                Some(Row::File { path, .. } | Row::Change { path, .. })
+                    if !attaching
+                        && services::offered().exchange
+                        && services::is_video(path)
+                        && !matches!(
+                            rows.get(index),
+                            Some(Row::Change {
+                                status: "deleted",
+                                ..
+                            })
+                        ) =>
+                {
+                    if let Some(cwd) = &cwd {
+                        intents.push(AppAction::Work(WorkAction::FileMenu {
+                            cwd: cwd.clone(),
+                            path: (*path).to_owned(),
+                        }));
+                    }
+                }
                 Some(Row::Change { path, status }) => intents.push(if attaching {
                     AppAction::PickFile((*path).to_owned())
                 } else if is_picture(path) && *status != "deleted" {
@@ -249,9 +272,6 @@ impl Widget for FilesScreen {
                 Some(Row::Section(_)) | None => {}
             }
         }
-        let cwd = state
-            .session()
-            .and_then(|session| session.files.cwd.clone());
         for (index, _) in super::menu::held_rows(&list, actions) {
             let path = match rows.get(index) {
                 Some(Row::Change { path, status }) if *status != "deleted" => path,
@@ -469,6 +489,25 @@ impl Widget for PreviewScreen {
             self.redraw(cx);
         }
         if let Event::Actions(actions) = event
+            && self.button(ids!(download)).clicked(actions)
+            && let Some(files) = scope
+                .data
+                .get::<AppState>()
+                .and_then(AppState::session)
+                .map(|s| &s.files)
+            && let (Some(cwd), Some(preview)) = (&files.cwd, &files.preview)
+        {
+            cx.widget_action(
+                self.widget_uid(),
+                &scope.path,
+                AppAction::TakeFile {
+                    cwd: cwd.clone(),
+                    path: preview.path.clone(),
+                    how: services::Take::Save,
+                },
+            );
+        }
+        if let Event::Actions(actions) = event
             && self.button(ids!(blame)).clicked(actions)
         {
             cx.widget_action(
@@ -551,6 +590,9 @@ impl PreviewScreen {
             return;
         };
         // The title has the name already.
+        let download = self.button(ids!(download));
+        download.set_visible(cx, services::offered().exchange && preview.diff.is_none());
+        style::set_button(cx, &download, tr!("下载", "Download"));
         let nested = preview.path.contains(['/', '\\']);
         self.view(ids!(path_box)).set_visible(cx, nested);
         self.label(ids!(path)).set_text(cx, &preview.path);

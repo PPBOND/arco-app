@@ -9,6 +9,7 @@ The retained characters cover GB2312, Big5 level 1, kana, symbols and the UI.
 Usage:
   fonts.py generate <NotoSansSC-VF.ttf>  regenerate both bundled static subsets
   fonts.py latin <Inter web folder>       draw their Latin letters and digits like Inter's
+  fonts.py chat <Roboto-Regular.ttf>     generate the chat's static Android Roboto faces
   fonts.py mono <GeistMono-Regular.ttf>   regenerate the code font of the app's resources
   fonts.py apk <input.apk> <output.apk>   replace the fonts inside an unsigned APK
   fonts.py dir <makepad-dir>              replace them in an app bundle's makepad/ folder
@@ -333,6 +334,25 @@ def subsets():
     return files
 
 
+def chat(source):
+    """Keep the Android system sans outlines for Latin and let the bundled CJK face fill in."""
+    from fontTools.varLib.instancer import instantiateVariableFont
+    from fontTools.ttLib import TTFont
+
+    original = TTFont(source, recalcTimestamp=False)
+    axes = {axis.axisTag: axis.defaultValue for axis in original["fvar"].axes}
+    codes = set(range(0x20, 0x250)) | set(range(0x1E00, 0x1F00))
+    folder = WORKSPACE / "app" / "resources" / "fonts"
+    for weight, style in [(400, "Regular"), (600, "SemiBold")]:
+        font = instantiateVariableFont(original, {**axes, "wght": weight})
+        for name_id, text in [(2, style), (4, f"Roboto {style}"), (6, f"Roboto-{style}")]:
+            font["name"].removeNames(nameID=name_id)
+            font["name"].setName(text, name_id, 3, 1, 1033)
+        buffer = io.BytesIO()
+        font.save(buffer)
+        (folder / f"RobotoChat-{style}.ttf").write_bytes(subset_font(buffer.getvalue(), codes))
+
+
 def rewrite_apk(source, target):
     files = {f"assets/makepad/{path}": data for path, data in subsets().items()}
     with zipfile.ZipFile(source) as old, zipfile.ZipFile(target, "w") as new:
@@ -365,6 +385,8 @@ def main(arguments):
         latin(arguments[1])
     elif len(arguments) == 2 and arguments[0] == "mono":
         mono(arguments[1])
+    elif len(arguments) == 2 and arguments[0] == "chat":
+        chat(arguments[1])
     elif len(arguments) == 3 and arguments[0] == "apk":
         rewrite_apk(arguments[1], arguments[2])
     elif len(arguments) == 2 and arguments[0] == "dir":

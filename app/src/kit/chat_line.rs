@@ -45,7 +45,8 @@ live_design! {
 
     // The user's text in the bubble: on its own a rounded bubble; a long message is several of
     // these, square where they meet (see `fill_user_part`).
-    pub UserBubbleFont = <ConversationBody> { font_size: (12.0 * ARCO_CHAT_SCALE) }
+    // The same metrics drive the bubble measurement and the label (15.5 sp / 23.5 sp).
+    pub UserBubbleFont = <ChatBody> { font_size: (11.625 * ARCO_CHAT_SCALE), line_spacing: 1.294 }
 
     UserBubble = <View> {
         width: Fit, height: Fit
@@ -146,6 +147,44 @@ live_design! {
         }
     }
 
+    pub AnsweredLine = {{ChatLine}} <View> {
+        width: Fill, height: Fit, flow: Down
+        padding: {left: 18, right: 18, top: 4, bottom: 4}
+        <SmoothView> {
+            width: Fill, height: Fit, flow: Down, spacing: 3
+            padding: {top: 8, bottom: 8, left: 13, right: 13}
+            draw_bg: { color: (ARCO_SURFACE_MUTED), corner: 13.0 }
+            heading = <View> {
+                width: Fill, height: Fit, spacing: 6
+                align: {y: 0.5}
+                <Symbol> {
+                    icon_walk: { width: 15, height: 15 }
+                    draw_icon: { svg_file: dep("crate://self/resources/icons/done.svg"), color: (ARCO_SUCCESS_INK) }
+                }
+                title = <SmallText> {
+                    draw_text: {
+                        color: (ARCO_MUTED),
+                        text_style: <ChatBody> { font_size: (9.0 * ARCO_CHAT_SCALE), line_spacing: 1.12 }
+                    }
+                }
+            }
+            question_box = <View> {
+                width: Fill, height: Fit
+                question = <ArcoText> {
+                    width: Fill,
+                    draw_text: {
+                        color: (ARCO_TEXT2),
+                        text_style: <ChatBody> { font_size: (10.125 * ARCO_CHAT_SCALE), line_spacing: 1.14 }
+                    }
+                }
+            }
+            answer_box = <View> {
+                width: Fill, height: Fit
+                answer = <ArcoText> { width: Fill, draw_text: { text_style: <UserBubbleFont> {} } }
+            }
+        }
+    }
+
     ProjectPicture = <View> {
         visible: false
         width: Fill, height: Fit
@@ -165,6 +204,16 @@ live_design! {
         markdown_box = <View> {
             width: Fill, height: Fit
             markdown = <MessageMarkdown> {}
+        }
+        diagram = <View> {
+            visible: false
+            width: Fill, height: Fit, flow: Down
+            align: {x: 0.5}
+            picture = <RoundImage> { width: 1, height: 1, draw_bg: { radius: 6.0 } }
+            waiting = <View> {
+                width: Fill, height: Fit, padding: {top: 8, bottom: 8}
+                text = <SmallText> { draw_text: { color: (ARCO_MUTED) } }
+            }
         }
         project_picture = <ProjectPicture> {}
         images = <View> {
@@ -488,8 +537,9 @@ live_design! {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, DefaultNone)]
+#[derive(Debug, Clone, PartialEq, DefaultNone)]
 pub enum ChatLineAction {
+    Link(String),
     /// Long press or secondary click: the line's menu, with copy and what its item offers.
     Menu,
     /// The collapsible header was tapped.
@@ -558,6 +608,15 @@ impl Widget for ChatLine {
                         .is_some_and(|button| button.is_secondary()) =>
             {
                 cx.widget_action(uid, &scope.path, ChatLineAction::Menu)
+            }
+            Hit::FingerUp(up) if up.was_tap() && up.is_over => {
+                if let Some(markdown) = self
+                    .widget(ids!(markdown))
+                    .borrow::<super::message_markdown::ParsedMarkdown>()
+                    && let Some(href) = markdown.link_at(cx, up.abs)
+                {
+                    cx.widget_action(uid, &scope.path, ChatLineAction::Link(href));
+                }
             }
             _ => {}
         }

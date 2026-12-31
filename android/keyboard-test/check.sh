@@ -6,6 +6,7 @@
 # APIs" image) and a 1080x2400 screen at 420 dpi, which the taps below are made for. The app has to
 # be paired with a throwaway computer and its first conversation has to accept messages and pictures.
 # The cases with a picture also need one on the phone; one of them sends a message.
+# Set CHAT_Y to the conversation's center if a second computer shifts the home list.
 #
 #   ADB=.../adb SERIAL=emulator-5554 PROBE=.../probe.apk android/keyboard-test/check.sh app.apk
 set -u
@@ -34,7 +35,7 @@ sys.exit(0 if d[o + 2] > 120 and d[o + 2] > d[o] + 40 else 1)'
 open_chat() {
   a shell am force-stop $APP; a shell am start -W -n $APP/.MakepadApp > /dev/null
   for _ in $(seq 1 40); do at_home && break; sleep 1; done; sleep 3
-  for _ in 1 2 3 4; do a shell input tap 288 1152; sleep 3; at_home || { sleep 1; return 0; }; done
+  for _ in 1 2 3 4; do a shell input tap 288 "${CHAT_Y:-1152}"; sleep 3; at_home || { sleep 1; return 0; }; done
   echo "the conversation did not open"; return 1
 }
 composer() { # at the bottom of the page, or above the keyboard
@@ -74,10 +75,27 @@ PY
 
 hide() { shown && { a shell input keyevent BACK; sleep 1.5; }; return 0; }
 clear_draft() { composer; keyboard '[["finish"],["sel",0,0],["del",0,99999]]' 1; }
+touch_device() { a shell getevent -pl 2>/dev/null | awk '/add device/ {d=$4} /multi_touch_1"/ {print d; exit}' | tr -d '\r'; }
 finger() { # finger <x> <y> <width> : a finger as a touch screen reports it, with a size; "input tap" has none
-  local dev; dev=$(a shell getevent -pl 2>/dev/null | awk '/add device/ {d=$4} /multi_touch_1"/ {print d; exit}' | tr -d '\r')
+  local dev; dev=$(touch_device)
   a shell "for e in '3 47 0' '3 57 $((RANDOM + 1))' '3 53 $(($1 * 32767 / 1080))' '3 54 $(($2 * 32767 / 2400))' '3 48 $(($3 * 15))' '3 49 $(($3 * 15))' '3 58 300' '1 330 1' '0 0 0'; do sendevent $dev \$e; done
            sleep 0.09; sendevent $dev 3 57 4294967295; sendevent $dev 1 330 0; sendevent $dev 0 0 0"
+}
+cancel_swipe() {
+  # Sleep while three fingers are on the transcript so Android cancels the entire gesture.
+  local dev; dev=$(touch_device); [ -n "$dev" ] || return 1
+  a shell "set -e
+    for i in 0 1 2; do
+      sendevent $dev 3 47 \$i; sendevent $dev 3 57 \$((2000+i))
+      sendevent $dev 3 53 \$((9100+i*6700)); sendevent $dev 3 54 12288; sendevent $dev 3 58 300
+    done
+    sendevent $dev 1 330 1; sendevent $dev 0 0 0
+    for i in 0 1 2; do sendevent $dev 3 47 \$i; sendevent $dev 3 54 14690; done
+    sendevent $dev 0 0 0; input keyevent SLEEP; sleep 1
+    for i in 0 1 2; do sendevent $dev 3 47 \$i; sendevent $dev 3 57 4294967295; done
+    sendevent $dev 1 330 0; sendevent $dev 0 0 0
+    input keyevent WAKEUP; wm dismiss-keyguard" || return 1
+  sleep 2
 }
 opens() { # opens <x> <y> <width> : a finger there brings the keyboard up and leaves the conversation as it is
   hide; finger "$@"; for _ in 1 2 3 4 5 6; do sleep 0.5; shown && return 0; done; return 1
@@ -139,6 +157,11 @@ NAV=com.android.internal.systemui.navbar
 event "activity recreated" "a shell cmd overlay enable-exclusive --category $NAV.threebutton" "a shell cmd overlay enable-exclusive --category $NAV.gestural"
 event "activity destroyed in the background" 'a shell settings put global always_finish_activities 1; a shell input keyevent HOME; sleep 3; a shell am start -n $APP/.MakepadApp > /dev/null 2>&1' 'a shell settings put global always_finish_activities 0'
 
+if wanted "cancelled swipe"; then
+  open_chat && hide && cancel_swipe && opens 300 2060 60 && takes_text &&
+    opens 540 2075 60 && takes_text && opens 540 2140 60 && takes_text &&
+    pass "cancelled swipe" || fail "cancelled swipe"
+fi
 # A finger is as wide as the controls under the text. They once took its taps: the sheet of the
 # model came instead of the keyboard, and beside the send button the message went out.
 if wanted finger; then
@@ -157,7 +180,8 @@ fi
 # not: a picture over a slow link ended all typing.
 if wanted "on its way"; then
   open_chat; composer; keyboard '[["finish"],["sel",0,0],["del",0,99999],["commit","sent offline"]]' 1.5
-  offline I; a shell input tap 980 1422; sleep 1.5
+  # A normal send has no long-press menu. A slow release must still send once.
+  offline I; a shell input swipe 980 1422 980 1422 680; sleep 1.5
   draft | grep -q '"sent":{[^}]*"text":"sent offline"' && takes_text && ok=1 || ok=
   offline D
   hide; opens 540 2036 60 && [ -n "$ok" ] && takes_text && pass "typing with a message on its way" || fail "typing with a message on its way"

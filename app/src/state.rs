@@ -491,6 +491,7 @@ pub enum AppAction {
     },
     ToggleItem(String),
     CopyText(String),
+    Web(String, crate::services::Web),
     /// Offers a text to other apps.
     ShareText(String),
     /// Shows a text where a part of it can be chosen, in the font of code if it is some.

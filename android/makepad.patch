@@ -1,5 +1,50 @@
+diff --git a/platform/src/event/finger.rs b/platform/src/event/finger.rs
+index 6d4cc38..e90b9c3 100644
+--- a/platform/src/event/finger.rs
++++ b/platform/src/event/finger.rs
+@@ -371,6 +371,13 @@ pub struct CxFingers {
+ }
+ 
+ impl CxFingers {
++    #[cfg(target_os = "android")]
++    pub(crate) fn cancel_touches(&mut self) {
++        self.captures.clear();
++        self.hovers.clear();
++        self.tap = Default::default();
++    }
++
+     /*
+     pub (crate) fn get_captured_area(&self, digit_id: DigitId) -> Area {
+         if let Some(cxdigit) = self.captures.iter().find( | v | v.digit_id == digit_id) {
+@@ -974,7 +981,7 @@ pub fn hits_with_options_and_test<F>(&self, cx: &mut Cx, area: Area, options: Hi
+                     match t.state {
+                         TouchState::Start => {
+                             // someone did a second call on our area
+-                            if cx.fingers.find_digit_for_captured_area(area).is_some() {
++                            if cx.fingers.find_digit_for_captured_area(area) == Some(digit_id) {
+                                 let rect = area.clipped_rect(&cx);
+                                 return Hit::FingerDown(FingerDownEvent {
+                                     window_id: e.window_id,
+@@ -1030,7 +1037,7 @@ pub fn hits_with_options_and_test<F>(&self, cx: &mut Cx, area: Area, options: Hi
+                         TouchState::Stop => {
+                             let tap_count = cx.fingers.tap_count();
+                             let rect = area.clipped_rect(&cx);
+-                            if let Some(capture) = cx.fingers.find_area_capture(area) {
++                            if let Some(capture) = cx.fingers.find_area_capture(area).filter(|c| c.digit_id == digit_id) {
+                                 // Check if finger is over the widget using touch radius if available
+                                 let rect_check = if t.radius.x > 0.0 || t.radius.y > 0.0 {
+                                     let margin = Margin {
+@@ -1133,7 +1140,7 @@ pub fn hits_with_options_and_test<F>(&self, cx: &mut Cx, area: Area, options: Hi
+                                     }
+                                 }
+                             }
+-                            else if let Some(capture) = cx.fingers.find_area_capture(area) {
++                            else if let Some(capture) = cx.fingers.find_area_capture(area).filter(|c| c.digit_id == digit_id) {
+                                 return Hit::FingerMove(FingerMoveEvent {
+                                     window_id: e.window_id,
+                                     abs: t.abs,
 diff --git a/platform/src/os/linux/android/android.rs b/platform/src/os/linux/android/android.rs
-index dfcec47..f981057 100644
+index dfcec47..0327c98 100644
 --- a/platform/src/os/linux/android/android.rs
 +++ b/platform/src/os/linux/android/android.rs
 @@ -29,10 +29,12 @@
@@ -129,7 +174,23 @@ index dfcec47..f981057 100644
                  self.os.first_after_resize = true;
                  self.call_event_handler(&Event::ClearAtlasses);
              }
-@@ -354,22 +319,7 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+@@ -242,8 +207,13 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+                 });
+                 self.call_event_handler(&e);
+             }
+-            FromJavaMessage::Touch(mut touches) => {
+-                let time = touches[0].time;
++            FromJavaMessage::Touch(time, mut touches) => {
++                // An empty update cancels the drag. A new ACTION_DOWN also recovers
++                // from a lost final event when Android replaces the surface.
++                if touches.is_empty() || (touches.len() == 1 && self.fingers.any_areas_captured()
++                    && matches!(touches[0].state, crate::event::TouchState::Start)) {
++                    self.fingers.cancel_touches();
++                }
+                 let window = &mut self.windows[CxWindowPool::id_zero()];
+                 let dpi_factor = window.dpi_override.unwrap_or(self.os.dpi_factor);
+                 for touch in &mut touches {
+@@ -354,22 +324,7 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
                  self.call_event_handler(&e);
              }
              FromJavaMessage::ResizeTextIME {keyboard_height, is_open} => {
@@ -153,7 +214,7 @@ index dfcec47..f981057 100644
              }
              FromJavaMessage::HttpResponse {request_id, metadata_id, status_code, headers, body} => {
                  let out = vec![
-@@ -521,11 +471,12 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+@@ -521,11 +476,12 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
                  self.call_event_handler(&Event::Background);
              }
              FromJavaMessage::Destroy => {
@@ -168,7 +229,7 @@ index dfcec47..f981057 100644
                  self.os.ignore_destroy = false;
              }
              FromJavaMessage::WindowFocusChanged { has_focus } => {
-@@ -586,18 +537,29 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+@@ -586,18 +542,29 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
                  });
                  self.call_event_handler(&e);
              }
@@ -202,7 +263,7 @@ index dfcec47..f981057 100644
  
                  // Convert composing region from Java's -1 convention to Option<Range>
                  let composition = if composing_start >= 0 && composing_end >= 0 {
-@@ -629,12 +591,66 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
+@@ -629,12 +596,66 @@ pub(crate) fn handle_message(&mut self, msg: FromJavaMessage) {
                  let e = Event::ImeAction(ImeActionEvent { action });
                  self.call_event_handler(&e);
              }
@@ -270,7 +331,7 @@ index dfcec47..f981057 100644
          if self.any_passes_dirty() || self.need_redrawing() || !self.new_next_frames.is_empty() || self.demo_time_repaint {
              if !self.new_next_frames.is_empty() {
                  self.call_next_frame_event(self.os.timers.time_now());
-@@ -713,12 +729,13 @@ pub fn android_entry<F>(activity: *const std::ffi::c_void, startup: F) where F:
+@@ -713,12 +734,13 @@ pub fn android_entry<F>(activity: *const std::ffi::c_void, startup: F) where F:
          let already_running = android_jni::from_java_messages_already_set();
          
          if already_running{
@@ -290,7 +351,7 @@ index dfcec47..f981057 100644
              return
          }
          
-@@ -732,7 +749,8 @@ pub fn android_entry<F>(activity: *const std::ffi::c_void, startup: F) where F:
+@@ -732,7 +754,8 @@ pub fn android_entry<F>(activity: *const std::ffi::c_void, startup: F) where F:
          android_jni::jni_set_from_java_tx(from_java_tx);
                          
          // lets start a thread
@@ -300,7 +361,7 @@ index dfcec47..f981057 100644
                          
              // SAFETY: This attaches the current thread to the JVM. It's safe as long as we're in the correct thread.
              unsafe {attach_jni_env()};
-@@ -834,7 +852,7 @@ pub fn android_entry<F>(activity: *const std::ffi::c_void, startup: F) where F:
+@@ -834,7 +857,7 @@ pub fn android_entry<F>(activity: *const std::ffi::c_void, startup: F) where F:
                  (display.libegl.eglDestroyContext.unwrap())(display.egl_display, display.egl_context);
                  (display.libegl.eglTerminate.unwrap())(display.egl_display);
              }
@@ -309,7 +370,7 @@ index dfcec47..f981057 100644
      }
  
  
-@@ -991,7 +1009,9 @@ pub fn draw_pass_to_fullscreen(
+@@ -991,7 +1014,9 @@ pub fn draw_pass_to_fullscreen(
                      }));
                      unsafe {
                          if let Some(display) = &mut self.os.display { 
@@ -320,7 +381,7 @@ index dfcec47..f981057 100644
                          }
                      }
                  }
-@@ -1008,7 +1028,46 @@ pub fn draw_pass_to_fullscreen(
+@@ -1008,7 +1033,46 @@ pub fn draw_pass_to_fullscreen(
  
      }
  
@@ -367,7 +428,7 @@ index dfcec47..f981057 100644
          while let Some(op) = self.platform_ops.pop() {
              match op {
                  CxOsOp::CreateWindow(window_id) => {
-@@ -1042,31 +1101,15 @@ fn handle_platform_ops(&mut self) -> EventFlow {
+@@ -1042,31 +1106,15 @@ fn handle_platform_ops(&mut self) -> EventFlow {
                  CxOsOp::StopTimer(timer_id) => {
                      self.os.timers.timers.remove(&timer_id);
                  },
@@ -405,7 +466,7 @@ index dfcec47..f981057 100644
                  },
                  CxOsOp::CopyToClipboard(content) => {
                      unsafe {android_jni::to_java_copy_to_clipboard(content);}
-@@ -1165,6 +1208,7 @@ fn handle_platform_ops(&mut self) -> EventFlow {
+@@ -1165,6 +1213,7 @@ fn handle_platform_ops(&mut self) -> EventFlow {
                  }
              }
          }
@@ -413,7 +474,7 @@ index dfcec47..f981057 100644
          EventFlow::Poll
      }
  }
-@@ -1290,7 +1334,8 @@ fn default() -> Self {
+@@ -1290,7 +1339,8 @@ fn default() -> Self {
              frame_time: 0,
              display_size: dvec2(100., 100.),
              dpi_factor: 1.5,
@@ -423,7 +484,7 @@ index dfcec47..f981057 100644
              media: CxAndroidMedia::default(),
              display: None,
              quit: false,
-@@ -1307,6 +1352,26 @@ fn default() -> Self {
+@@ -1307,6 +1357,26 @@ fn default() -> Self {
      }
  }
  
@@ -450,7 +511,7 @@ index dfcec47..f981057 100644
  pub struct CxAndroidDisplay {
      pub libegl: LibEgl,
      pub libgl: LibGl,
-@@ -1323,7 +1388,8 @@ pub struct CxOs {
+@@ -1323,7 +1393,8 @@ pub struct CxOs {
      pub first_after_resize: bool,
      pub display_size: Vec2d,
      pub dpi_factor: f64,
@@ -460,7 +521,7 @@ index dfcec47..f981057 100644
      pub frame_time: i64,
      pub quit: bool,
      pub fullscreen: bool,
-@@ -1347,43 +1413,47 @@ impl CxOs{
+@@ -1347,43 +1418,47 @@ impl CxOs{
  }
  
  impl CxAndroidDisplay {
@@ -526,7 +587,7 @@ index dfcec47..f981057 100644
      }
  }
 diff --git a/platform/src/os/linux/android/android_jni.rs b/platform/src/os/linux/android/android_jni.rs
-index ae71870..bb82b84 100644
+index ae71870..9787c26 100644
 --- a/platform/src/os/linux/android/android_jni.rs
 +++ b/platform/src/os/linux/android/android_jni.rs
 @@ -4,7 +4,7 @@
@@ -565,6 +626,15 @@ index ae71870..bb82b84 100644
      RenderLoop,
      LongClick {
          abs: Vec2d,
+@@ -52,7 +61,7 @@ pub enum FromJavaMessage {
+         // The SystemClock time (in seconds) when the LongClick occurred.
+         time: f64,
+     },
+-    Touch(Vec<TouchPoint>),
++    Touch(f64, Vec<TouchPoint>),
+     Character {
+         character: u32,
+     },
 @@ -131,8 +140,10 @@ pub enum FromJavaMessage {
      ClipboardPaste {
          content: String,
@@ -694,7 +764,29 @@ index ae71870..bb82b84 100644
  }
  
  #[no_mangle]
-@@ -766,7 +833,7 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_onWebSocketError(
+@@ -454,6 +521,12 @@ pub extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnLongClick(
+ 
+     let time = unsafe {ndk_utils::call_long_method!(env, event, "getEventTime", "()J")} as i64;
+     
++    let seconds = time as f64 / 1000.0;
++    // ACTION_CANCEL ends the entire gesture. A synthetic finger up could press Send.
++    if action_masked == 3 {
++        send_from_java_message(FromJavaMessage::Touch(seconds, Vec::new()));
++        return;
++    }
+     let mut touches = Vec::with_capacity(touch_count as usize);
+     for touch_index in 0..touch_count {
+         let id = unsafe {ndk_utils::call_int_method!(env, event, "getPointerId", "(I)I", touch_index)};
+@@ -492,7 +565,7 @@ pub extern "C" fn Java_dev_makepad_android_MakepadNative_surfaceOnLongClick(
+             time: time as f64 / 1000.0,
+         });
+     }
+-    send_from_java_message(FromJavaMessage::Touch(touches));
++    send_from_java_message(FromJavaMessage::Touch(seconds, touches));
+ }
+ 
+ #[no_mangle]
+@@ -766,7 +839,7 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_onWebSocketError(
      });
  }
  
@@ -703,7 +795,7 @@ index ae71870..bb82b84 100644
  #[no_mangle]
  pub unsafe extern "C" fn Java_dev_makepad_android_MakepadNative_onImeTextStateChanged(
      env: *mut jni_sys::JNIEnv,
-@@ -776,10 +843,13 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_onWebSocketError(
+@@ -776,10 +849,13 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_onWebSocketError(
      selection_end: jni_sys::jint,
      composing_start: jni_sys::jint,
      composing_end: jni_sys::jint,
@@ -719,7 +811,7 @@ index ae71870..bb82b84 100644
          selection_start: selection_start as i32,
          selection_end: selection_end as i32,
          composing_start: composing_start as i32,
-@@ -799,11 +869,24 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_onWebSocketError(
+@@ -799,11 +875,24 @@ extern "C" fn Java_dev_makepad_android_MakepadNative_onWebSocketError(
      });
  }
  
@@ -748,7 +840,7 @@ index ae71870..bb82b84 100644
  }
  
  unsafe fn java_string_array_to_vec(env: *mut jni_sys::JNIEnv, object_array: jni_sys::jobject) -> Vec<String> {
-@@ -869,13 +952,8 @@ pub(crate) unsafe fn to_java_load_asset(filepath: &str)->Option<Vec<u8>> {
+@@ -869,13 +958,8 @@ pub(crate) unsafe fn to_java_load_asset(filepath: &str)->Option<Vec<u8>> {
      return None;
  }
  
@@ -764,7 +856,7 @@ index ae71870..bb82b84 100644
      let env = attach_jni_env();
  
      // Convert Makepad enums to Android integer values
-@@ -912,11 +990,16 @@ pub unsafe fn to_java_configure_keyboard(config: &TextInputConfig) {
+@@ -912,11 +996,16 @@ pub unsafe fn to_java_configure_keyboard(config: &TextInputConfig) {
          ReturnKeyType::Done => 5,
      };
  
@@ -783,7 +875,7 @@ index ae71870..bb82b84 100644
          input_mode as jni_sys::jint,
          autocapitalize as jni_sys::jint,
          autocorrect as jni_sys::jint,
-@@ -924,13 +1007,40 @@ pub unsafe fn to_java_configure_keyboard(config: &TextInputConfig) {
+@@ -924,13 +1013,40 @@ pub unsafe fn to_java_configure_keyboard(config: &TextInputConfig) {
          config.is_multiline as jni_sys::jboolean as c_uint,
          config.is_secure as jni_sys::jboolean as c_uint
      );
@@ -826,7 +918,7 @@ index ae71870..bb82b84 100644
  }
  
  pub unsafe fn to_java_paste_from_clipboard() -> String {
-@@ -961,27 +1071,6 @@ pub unsafe fn to_java_dismiss_clipboard_actions() {
+@@ -961,27 +1077,6 @@ pub unsafe fn to_java_dismiss_clipboard_actions() {
      ndk_utils::call_void_method!(env, get_activity(), "dismissClipboardActions", "()V");
  }
  
@@ -1146,7 +1238,7 @@ index 7c300c9..78014fc 100644
      Ok(())
  }
 diff --git a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
-index e0a7906..4947263 100644
+index e0a7906..9e9c678 100644
 --- a/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
 +++ b/tools/cargo_makepad/src/android/java/dev/makepad/android/MakepadActivity.java
 @@ -11,8 +11,6 @@ import android.content.Intent;
@@ -1259,7 +1351,16 @@ index e0a7906..4947263 100644
      }
  
      @Override
-@@ -298,319 +229,38 @@ class MakepadSurface
+@@ -257,6 +188,8 @@ class MakepadSurface
+             }
+         }
+ 
++        // A second finger starts a gesture, not a long press on the first message.
++        if (actionMasked == MotionEvent.ACTION_POINTER_DOWN) view.cancelLongPress();
+         MakepadNative.surfaceOnTouch(event);
+         return retval;
+     }
+@@ -298,319 +231,38 @@ class MakepadSurface
          return dist > touchSlop;
      }
  
@@ -1590,7 +1691,7 @@ index e0a7906..4947263 100644
  }
  
  public class MakepadActivity
-@@ -637,10 +287,23 @@ public class MakepadActivity
+@@ -637,10 +289,23 @@ public class MakepadActivity
      private int[] mSelectionBounds = new int[4]; // left, top, right, bottom
      private int mKeyboardShift = 0; // keyboard shift amount from Rust
  
@@ -1614,7 +1715,7 @@ index e0a7906..4947263 100644
      @Override
      public void onCreate(Bundle savedInstanceState) {
          
-@@ -653,12 +316,13 @@ public class MakepadActivity
+@@ -653,12 +318,13 @@ public class MakepadActivity
          this.requestWindowFeature(Window.FEATURE_NO_TITLE);
  
          view = new MakepadSurface(this);
@@ -1633,7 +1734,7 @@ index e0a7906..4947263 100644
          MakepadNative.activityOnCreate(this);
  
          HandlerThread decoderThreadHandler = new HandlerThread("VideoPlayerThread");
-@@ -668,26 +332,24 @@ public class MakepadActivity
+@@ -668,26 +334,24 @@ public class MakepadActivity
  
  
  
@@ -1669,7 +1770,7 @@ index e0a7906..4947263 100644
      @Override
      protected void onStart() {
          super.onStart();
-@@ -753,22 +415,23 @@ public class MakepadActivity
+@@ -753,22 +417,23 @@ public class MakepadActivity
      @Override
      public void onConfigurationChanged(android.content.res.Configuration config) {
          super.onConfigurationChanged(config);
@@ -1706,7 +1807,7 @@ index e0a7906..4947263 100644
              }
          });
      }
-@@ -951,51 +614,29 @@ public class MakepadActivity
+@@ -951,51 +616,29 @@ public class MakepadActivity
          finish();
      }
      
@@ -1777,7 +1878,7 @@ index e0a7906..4947263 100644
      }
  
      public void copyToClipboard(String content) {
-@@ -1046,7 +687,7 @@ public class MakepadActivity
+@@ -1046,7 +689,7 @@ public class MakepadActivity
                  // Start ActionMode with our callback
                  // Use TYPE_FLOATING (API 23+) to show near finger, falls back to primary for older versions
                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -1786,7 +1887,7 @@ index e0a7906..4947263 100644
                          @Override
                          public boolean onCreateActionMode(ActionMode mode, Menu menu) {
                              return onCreateActionModeInternal(mode, menu);
-@@ -1169,14 +810,11 @@ public class MakepadActivity
+@@ -1169,14 +812,11 @@ public class MakepadActivity
              return true;
          } else if (id == android.R.id.paste) {
              String content = pasteFromClipboard();

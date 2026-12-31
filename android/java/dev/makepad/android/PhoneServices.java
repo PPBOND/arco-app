@@ -292,6 +292,14 @@ final class PhoneServices {
         Exchange.saveFile(activity.getApplicationContext(), name, type);
     }
 
+    public void playFile(String name, String close, String error) {
+        activity.runOnUiThread(() -> VideoPage.play(activity, ExchangeFiles.uri(activity, name), close, error));
+    }
+
+    public void webLink(String url, String action, String close, String error, String queued) {
+        activity.runOnUiThread(() -> Exchange.webLink(activity, url, action, close, error, queued));
+    }
+
     // --- the home screen
 
     /** The limits {@link LimitsWidget} shows, as it describes them. */

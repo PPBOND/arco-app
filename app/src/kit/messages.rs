@@ -17,6 +17,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -38,6 +39,7 @@ use makepad_widgets::{
 use super::motion::Motion;
 
 use crate::{
+    diagrams,
     images::{self, Cache as ImageCache, Decoded},
     kit::{chat_line::ChatLineAction, message_markdown::visit_code_text},
     render::{self, Anchor, Line, StepIcon, Tone},
@@ -106,6 +108,8 @@ struct DrawnRow {
     choices: Vec<AppAction>,
     /// Pictures the row shows.
     pictures: usize,
+    /// A Mermaid diagram uses the same asynchronous image cache as the pictures.
+    diagram: bool,
     picture_start: usize,
     project_path: Option<String>,
     /// The row's pictures that the host sends on request.
@@ -123,6 +127,8 @@ impl DrawnRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ItemView {
     joins_work: bool,
+    /// The question accompanying each answer part. Empty entries are answer continuations.
+    questions: Option<Rc<Vec<String>>>,
     stream: Option<Box<text::MarkdownStream>>,
     /// The parts of a message's text, or of an expanded step's output.
     parts: Rc<Vec<String>>,
@@ -134,6 +140,8 @@ struct ItemView {
     links: Rc<Vec<(usize, String)>>,
     /// Inline pictures stored in the source at this part, by original image number.
     inline_pictures: Rc<Vec<(usize, usize)>>,
+    /// Complete Mermaid fences by part. The part itself keeps its code fallback.
+    diagrams: Rc<Vec<(usize, String)>>,
 }
 
 /// Bound each window's requests within the rasterizer's CPU cache capacity.
@@ -536,6 +544,9 @@ live_design! {
         icon_open: dep("crate://self/resources/icons/down.svg"),
         icon_done: dep("crate://self/resources/icons/done.svg"),
         icon_stopped: dep("crate://self/resources/icons/stop_round.svg"),
+        diagram_font: dep("crate://makepad_fonts_chinese_regular/resources/LXGWWenKaiRegular.ttf"),
+        diagram_font_tail: dep("crate://makepad_fonts_chinese_regular_2/resources/LXGWWenKaiRegular.ttf.2"),
+        diagram_latin: dep("crate://self/resources/fonts/RobotoChat-Regular.ttf"),
 
         list = <PortalList> {
             width: Fill, height: Fill
@@ -556,6 +567,7 @@ live_design! {
             OlderLine = <OlderLine> {}
             UserLine = <UserLine> {}
             UserPart = <UserPart> {}
+            AnsweredLine = <AnsweredLine> {}
             AgentLine = <AgentLine> {}
             WorkLine = <WorkLine> {}
             StepLine = <StepLine> {}
@@ -659,6 +671,14 @@ pub struct Messages {
     /// Thumbnails of the open thread's pictures.
     #[rust]
     thumbs: ImageCache,
+    #[live]
+    diagram_font: LiveDependency,
+    #[live]
+    diagram_font_tail: LiveDependency,
+    #[live]
+    diagram_latin: LiveDependency,
+    #[rust]
+    diagram_fonts: Option<Arc<diagrams::Fonts>>,
     #[rust]
     thumbs_changed: bool,
 }
@@ -1014,7 +1034,7 @@ impl Messages {
             let row = if !resized
                 && index < dirty
                 && let Some(previous) = self.drawn.get_mut(&index)
-                && (previous.pictures == 0 || !self.thumbs_changed)
+                && ((previous.pictures == 0 && !previous.diagram) || !self.thumbs_changed)
                 && (previous.requested.is_empty() || (same_session_state && !self.thumbs_changed))
                 && let Some((template, widget)) = list.get_item(index)
                 && previous.widget == Some(widget.widget_uid())
@@ -1168,6 +1188,24 @@ impl Messages {
             ..Default::default()
         };
         let row = match &item.kind {
+            ItemKind::UserMessage { from, .. } if self.rows.views[&item.id].questions.is_some() => {
+                let view = &self.rows.views[&item.id];
+                let row = list.item(cx, index, live_id!(AnsweredLine));
+                row.view(ids!(heading)).set_visible(cx, part == 0);
+                let title = if matches!(from, Some(MessageSource::Parent { .. })) {
+                    tr!("父会话 · 已回答", "Parent session · Answered")
+                } else {
+                    tr!("已回答", "Answered")
+                };
+                crate::style::set_label(cx, &row.label(ids!(title)), title);
+                let question = &view.questions.as_ref().unwrap()[part];
+                let text = &view.parts[part];
+                row.view(ids!(question_box)).set_visible(cx, !question.is_empty());
+                row.view(ids!(answer_box)).set_visible(cx, !text.is_empty());
+                crate::style::set_label(cx, &row.label(ids!(question)), question);
+                crate::style::set_label(cx, &row.label(ids!(answer)), text);
+                row
+            }
             ItemKind::UserMessage { .. } => {
                 let view = self.view_of(item);
                 let template = if part == 0 {
@@ -1197,11 +1235,32 @@ impl Messages {
                 let view = &self.rows.views[&item.id];
                 let row = list.item(cx, index, live_id!(AgentLine));
                 let body = view.parts.get(part).map_or("", String::as_str);
-                row.view(ids!(markdown_box)).set_visible(cx, !body.trim().is_empty());
-                row.widget(ids!(markdown)).set_text(cx, body);
+                let diagram = (!streaming).then(|| {
+                    view.diagrams.iter().find(|(row, _)| *row == part).map(|(_, source)| source.as_str())
+                }).flatten();
+                drawn.diagram = diagram.is_some();
+                if diagram.is_some() && self.diagram_fonts.is_none() {
+                    self.diagram_fonts = load_diagram_fonts(
+                        cx, &self.diagram_font, &self.diagram_font_tail, &self.diagram_latin,
+                    );
+                }
+                let show_diagram = fill_diagram(
+                    cx, &row, diagram.zip(self.diagram_fonts.as_ref()),
+                    self.measured_width - 36.0, &mut self.thumbs,
+                );
+                row.view(ids!(markdown_box)).set_visible(cx, !show_diagram && !body.trim().is_empty());
+                row.widget(ids!(markdown)).set_text(cx, if show_diagram { "" } else { body });
                 let last = part + 1 >= view.parts.len();
                 // A virtual row boundary within one list must not add a paragraph gap.
-                let (top, bottom) = reply_padding(&view.parts, part);
+                let (mut top, mut bottom) = reply_padding(&view.parts, part);
+                if !streaming {
+                    if view.diagrams.iter().any(|(at, _)| *at == part || at + 1 == part) {
+                        top = 4.0;
+                    }
+                    if view.diagrams.iter().any(|(at, _)| *at == part || *at == part + 1) {
+                        bottom = 4.0;
+                    }
+                }
                 row.apply_over(cx, live! { padding: { top: (top), bottom: (bottom) } });
                 set_writing(cx, &row, last && *streaming);
                 let href = view
@@ -1691,6 +1750,9 @@ impl Messages {
         let drawn = self.drawn.get(&index)?;
         let item = thread.timeline.as_ref()?.item(&drawn.item_id)?;
         match line {
+            ChatLineAction::Link(href) => {
+                Some(AppAction::Work(crate::workbench::WorkAction::Link(href)))
+            }
             ChatLineAction::Menu => Some(crate::screens::chat_actions::item_menu(&item.id)),
             ChatLineAction::Toggle => drawn.toggle.clone().map(AppAction::ToggleItem),
             ChatLineAction::Option(position) => drawn.choices.get(position).cloned(),
@@ -2001,6 +2063,57 @@ pub(crate) fn release_picture(cx: &mut Cx, image: &ImageRef) {
     }
 }
 
+fn load_diagram_fonts(
+    cx: &Cx, head: &LiveDependency, tail: &LiveDependency, latin: &LiveDependency,
+) -> Option<Arc<diagrams::Fonts>> {
+    let head = cx.get_dependency(head.as_str()).ok()?;
+    let tail = cx.get_dependency(tail.as_str()).ok()?;
+    let latin = cx.get_dependency(latin.as_str()).ok()?;
+    diagrams::Fonts::from_bytes([head.as_slice(), tail.as_slice()].concat(), latin.to_vec()).map(Arc::new)
+}
+
+fn fill_diagram(
+    cx: &mut Cx2d,
+    row: &WidgetRef,
+    source: Option<(&str, &Arc<diagrams::Fonts>)>,
+    room: f64,
+    cache: &mut ImageCache,
+) -> bool {
+    let view = row.view(ids!(diagram));
+    if source.is_none() && !view.visible() {
+        return false;
+    }
+    let image = view.image(ids!(picture));
+    let mut pending = false;
+    let dpi = cx.current_dpi_factor().clamp(0.75, 4.0);
+    let drawn = source.filter(|_| room >= 48.0).and_then(|(source, fonts)| {
+        let width = ((room * dpi / 32.0).ceil() as usize * 32).min(2048);
+        let dark = crate::style::is_dark();
+        let density = (dpi * 100.0).round() as u32;
+        let key = images::content_key(&format!("mermaid/{dark}/{width}/{density}"), source);
+        let style = diagrams::Style { dark, width, dpi: density as f32 / 100.0 };
+        let decoded = cache.get_diagram(&key, source, style, fonts.clone());
+        pending = decoded.is_none() && cache.pending(&key);
+        decoded
+    });
+    let visible = drawn.is_some() || pending;
+    view.set_visible(cx, visible);
+    view.view(ids!(waiting)).set_visible(cx, pending);
+    if pending {
+        crate::style::set_label(cx, &view.label(ids!(waiting.text)), tr!("正在绘图…", "Rendering diagram…"));
+    }
+    if let Some(decoded) = drawn {
+        let width = (decoded.width as f64 / dpi).min(room);
+        let height = width * decoded.height as f64 / decoded.width as f64;
+        image.apply_over(cx, live! { width: (width), height: (height), visible: true });
+        image.set_texture(cx, Some(decoded.texture));
+    } else {
+        image.apply_over(cx, live! { visible: false });
+        release_picture(cx, &image);
+    }
+    visible
+}
+
 /// What a row says in place of a picture.
 #[derive(Debug, Clone, Copy)]
 struct Blank {
@@ -2087,6 +2200,7 @@ fn reply_parts(
     body: &str,
     links: &mut Vec<(usize, String)>,
     inline_pictures: &mut Vec<(usize, usize)>,
+    diagrams: &mut Vec<(usize, String)>,
 ) -> Vec<String> {
     use pulldown_cmark::{Event, Parser, Tag};
     // Strip the host's hidden citation trailer before it can occupy rows of its own.
@@ -2104,16 +2218,20 @@ fn reply_parts(
     };
     let mut parts = Vec::new();
     let mut from = 0;
-    enum Picture {
+    enum Preview {
         Inline(usize),
         Project { href: String, caption: String },
+        Diagram { source: String, code: String },
     }
     let mut previews: Vec<_> = media::markdown_image_spans(body)
         .into_iter()
         .filter(|span| media::data_uri(span.target).is_some())
         .enumerate()
-        .map(|(i, span)| (span.start..span.end, Picture::Inline(i)))
+        .map(|(i, span)| (span.start..span.end, Preview::Inline(i)))
         .collect();
+    previews.extend(diagrams::fences(body).into_iter().map(|fence| {
+        (fence.span, Preview::Diagram { source: fence.source, code: fence.code })
+    }));
     if body.contains("](") {
         for (event, span) in Parser::new(body).into_offset_iter() {
             let Event::Start(tag) = event else { continue };
@@ -2140,7 +2258,7 @@ fn reply_parts(
             } else {
                 caption.trim_start_matches('[').trim().to_owned()
             };
-            previews.push((span, Picture::Project { href: dest_url.into_string(), caption }));
+            previews.push((span, Preview::Project { href: dest_url.into_string(), caption }));
         }
     }
     previews.sort_unstable_by_key(|(span, _)| span.start);
@@ -2150,14 +2268,21 @@ fn reply_parts(
         }
         let previous = &body[from..span.start];
         match picture {
-            Picture::Inline(i) => {
+            Preview::Inline(i) => {
                 if !previous.trim().is_empty() {
                     parts.extend(text::markdown_parts(&render::agent_markdown(previous)));
                 }
                 inline_pictures.push((parts.len(), i));
                 parts.push(String::new());
             }
-            Picture::Project { href, caption } => {
+            Preview::Diagram { source, code } => {
+                if !previous.trim().is_empty() {
+                    parts.extend(text::markdown_parts(&render::agent_markdown(previous)));
+                }
+                diagrams.push((parts.len(), source));
+                parts.push(code);
+            }
+            Preview::Project { href, caption } => {
                 let section = format!("{previous}{caption}");
                 let shaped = render::agent_markdown(section.trim_end());
                 parts.extend(text::markdown_parts(&shaped));
@@ -2245,22 +2370,46 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
         .collect();
     let mut links = Vec::new();
     let mut inline_pictures = Vec::new();
+    let mut diagrams = Vec::new();
     let mut stream = None;
+    let mut questions = None;
     let (parts, files) = match &item.kind {
         ItemKind::UserMessage { content, from } => {
-            let (body, files) = render::user_content_for_transcript(content);
-            // Blank lines at the ends would show as empty space inside the bubble.
-            let body = body.trim_start_matches(['\n', '\r']).trim_end();
-            let parts = match from {
-                _ if body.is_empty() => Vec::new(),
-                // It stands where the user's own messages do. What Arco writes there names itself.
-                Some(MessageSource::Parent { .. }) => {
-                    let whose = tr!("父会话", "Parent session");
-                    text::plain_parts(&format!("{whose} · {body}"))
+            if let Some(pairs) = render::question_answers(content) {
+                let mut labels = Vec::new();
+                let mut parts = Vec::new();
+                for pair in pairs {
+                    let mut prompts = text::plain_parts(pair.question.trim());
+                    let question = prompts.pop().unwrap_or_default();
+                    for prompt in prompts {
+                        labels.push(prompt);
+                        parts.push(String::new());
+                    }
+                    let mut answers = text::plain_parts(&pair.answer).into_iter();
+                    labels.push(question);
+                    parts.push(answers.next().unwrap_or_default());
+                    for answer in answers {
+                        labels.push(String::new());
+                        parts.push(answer);
+                    }
                 }
-                _ => text::plain_parts(body),
-            };
-            (parts, text::one_line(&files, 96))
+                questions = Some(Rc::new(labels));
+                (parts, String::new())
+            } else {
+                let (body, files) = render::user_content_for_transcript(content);
+                // Blank lines at the ends would show as empty space inside the bubble.
+                let body = body.trim_start_matches(['\n', '\r']).trim_end();
+                let parts = match from {
+                    _ if body.is_empty() => Vec::new(),
+                    // It stands where the user's own messages do. A parent message names itself.
+                    Some(MessageSource::Parent { .. }) => {
+                        let whose = tr!("父会话", "Parent session");
+                        text::plain_parts(&format!("{whose} · {body}"))
+                    }
+                    _ => text::plain_parts(body),
+                };
+                (parts, text::one_line(&files, 96))
+            }
         }
         ItemKind::Plan { entries } => (render::plan_parts(entries), String::new()),
         ItemKind::Notice { text, detail, .. } => (
@@ -2286,7 +2435,7 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
             stream = Some(appender);
             (parts, String::new())
         }
-        ItemKind::AgentMessage { text, .. } => (reply_parts(text, &mut links, &mut inline_pictures), String::new()),
+        ItemKind::AgentMessage { text, .. } => (reply_parts(text, &mut links, &mut inline_pictures, &mut diagrams), String::new()),
         ItemKind::Reasoning { text, .. } if open => (
             text::markdown_parts(&render::agent_markdown(text)),
             String::new(),
@@ -2299,12 +2448,14 @@ fn derive(item: &Item, open: bool, scope: &str) -> ItemView {
     };
     ItemView {
         joins_work: render::joins_work(item),
+        questions,
         stream,
         parts: Rc::new(parts),
         files: files.into(),
         pictures: Rc::new(pictures),
         links: Rc::new(links),
         inline_pictures: Rc::new(inline_pictures),
+        diagrams: Rc::new(diagrams),
     }
 }
 
@@ -2507,7 +2658,7 @@ mod tests {
                 fresh.sync(&timeline, &open, true, "h/t");
                 assert_eq!(rows.lines, fresh.lines);
                 assert_eq!(rows.anchors, fresh.anchors);
-                assert_eq!(*rows.views["i"].parts, reply_parts(text, &mut Vec::new(), &mut Vec::new()));
+                assert_eq!(*rows.views["i"].parts, reply_parts(text, &mut Vec::new(), &mut Vec::new(), &mut Vec::new()));
                 assert!(rows.views["i"].stream.is_some());
                 assert!(max_tail <= 8, "{name} batch={batch}: {max_tail} rows changed");
                 assert!(rows.views["i"].parts.len() > max_tail * 5);
@@ -2548,7 +2699,7 @@ mod tests {
                     panic!("missing streaming reply");
                 };
                 let mut links = Vec::new();
-                let expected = reply_parts(text, &mut links, &mut Vec::new());
+                let expected = reply_parts(text, &mut links, &mut Vec::new(), &mut Vec::new());
                 assert_eq!(*rows.views["i"].parts, expected, "append {delta:?}");
                 assert_eq!(*rows.views["i"].links, links);
                 assert_eq!(
@@ -2862,11 +3013,11 @@ mod tests {
             "x".repeat(900)
         );
         let mut links = Vec::new();
-        let parts = reply_parts(&body, &mut links, &mut Vec::new());
+        let parts = reply_parts(&body, &mut links, &mut Vec::new(), &mut Vec::new());
         assert!(parts.len() > 3);
-        assert_eq!(reply_parts(&format!("{body}{trailer}"), &mut links, &mut Vec::new()), parts);
+        assert_eq!(reply_parts(&format!("{body}{trailer}"), &mut links, &mut Vec::new(), &mut Vec::new()), parts);
         let code = "```html\n<oai-mem-citation>\nexample\n</oai-mem-citation>";
-        assert!(reply_parts(code, &mut links, &mut Vec::new()).concat().contains("example"));
+        assert!(reply_parts(code, &mut links, &mut Vec::new(), &mut Vec::new()).concat().contains("example"));
         let items = VecDeque::from([item(ItemKind::AgentMessage {
             text: body,
             streaming: false,

@@ -1,15 +1,19 @@
 package dev.makepad.android;
 
 import android.app.Activity;
+import android.app.DownloadManager;
 import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Environment;
 import android.provider.MediaStore;
 import android.util.Log;
 import android.webkit.MimeTypeMap;
+import android.webkit.URLUtil;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -88,6 +92,38 @@ final class Exchange {
     }
 
     // --- to other apps
+
+    static void webLink(Activity activity, String url, String action, String close, String error, String queued) {
+        try {
+            Uri uri = Uri.parse(url).normalizeScheme();
+            if (!("https".equals(uri.getScheme()) || "http".equals(uri.getScheme()))
+                    || uri.getHost() == null || uri.getHost().isEmpty() || uri.getUserInfo() != null) {
+                throw new IllegalArgumentException();
+            }
+            switch (action) {
+                case "open":
+                    activity.startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE));
+                    break;
+                case "download":
+                    String name = URLUtil.guessFileName(url, null, null).replaceAll("[/\\\\\\p{Cntrl}]", "_");
+                    if (name.isEmpty() || name.equals(".") || name.equals("..")) name = "download";
+                    DownloadManager.Request request = new DownloadManager.Request(uri)
+                            .setTitle(name)
+                            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Arco/" + name);
+                    activity.getSystemService(DownloadManager.class).enqueue(request);
+                    Toast.makeText(activity, queued, Toast.LENGTH_SHORT).show();
+                    break;
+                case "play":
+                    VideoPage.play(activity, uri, close, error);
+                    break;
+                default:
+                    throw new IllegalArgumentException();
+            }
+        } catch (RuntimeException e) {
+            Toast.makeText(activity, error, Toast.LENGTH_LONG).show();
+        }
+    }
 
     static void shareText(Activity activity, String title, String text) {
         Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);

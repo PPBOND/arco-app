@@ -32,6 +32,7 @@ pub enum WorkAction {
     ThreadMenu(String),
     /// The menu of a project, by path.
     ProjectMenu(String),
+    Link(String),
     /// The menu of a file of a project.
     FileMenu {
         cwd: String,
@@ -171,6 +172,7 @@ pub enum GitTab {
 /// What the long-press menu is about.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Menu {
+    Web(String),
     Thread(String),
     Project(String),
     /// The projects a workflow can run in.
@@ -299,6 +301,38 @@ pub fn dispatch(state: &mut AppState, action: WorkAction) {
         }
         WorkAction::ThreadMenu(thread_id) => state.work.menu = Some(Menu::Thread(thread_id)),
         WorkAction::ProjectMenu(path) => state.work.menu = Some(Menu::Project(path)),
+        WorkAction::Link(href) => {
+            let cwd = state
+                .session()
+                .and_then(|s| s.thread.as_ref())
+                .and_then(|t| t.summary.as_ref()?.cwd.as_deref());
+            if !crate::services::offered().exchange {
+                state.toast(
+                    tr!(
+                        "此设备不支持打开链接。",
+                        "Links are unavailable on this device."
+                    ),
+                    true,
+                );
+            } else if crate::services::web_host(&href).is_some() {
+                state.work.menu = Some(Menu::Web(href));
+            } else if let Some(cwd) = cwd
+                && let Some(path) = arco_mobile_core::media::file_path(cwd, &href)
+            {
+                state.work.menu = Some(Menu::File {
+                    cwd: cwd.to_owned(),
+                    path,
+                });
+            } else {
+                state.toast(
+                    tr!(
+                        "仅支持当前项目内的文件和网页链接。",
+                        "Only project files and web links are supported."
+                    ),
+                    true,
+                );
+            }
+        }
         WorkAction::FileMenu { cwd, path } => {
             state.work.menu = Some(Menu::File { cwd, path });
         }

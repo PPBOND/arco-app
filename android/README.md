@@ -28,6 +28,7 @@ always build both from the same run.
 | `java/…/ExitReport.java` | Why the app last ended by itself |
 | `java/…/PhoneServices.java` | Haptics, the screen lock and notifications, for Rust, and the splash until the first frame |
 | `java/…/TextPage.java` | A page with one text, to choose a part of it with Android's handles |
+| `java/…/VideoPage.java` | Plays a project file or a direct web video with Android's controls |
 | `java/…/LimitsWidget.java` | The plan limits on the home screen, as the app read them last |
 | `java/…/WatchService.java` | Keeps the process and its connection while something goes on in the background |
 | `java/…/EntryActivity.java` | Passes shares of other apps and launcher shortcuts on to the running activity |
@@ -167,7 +168,7 @@ font states. Then check:
 - `zipalign -c -p 4 test.apk` and `apksigner verify --verbose --print-certs test.apk`.
 - The fonts under `assets/makepad/makepad_fonts_*` are the subsets: LXGW WenKai about 5 MB per
   weight and Noto Color Emoji under 1 MB.
-- `aapt dump badging test.apk`: `dev.arco.mobile`, version `0.1.3` (code `3`), `sdkVersion:'30'`,
+- `aapt dump badging test.apk`: `dev.arco.mobile`, version `0.1.4` (code `4`), `sdkVersion:'30'`,
   `targetSdkVersion:'33'`, `native-code: 'arm64-v8a'`, the launcher icon,
   `INTERNET`, `CAMERA`, `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE` and `USE_BIOMETRIC` as the only
   permissions, and the camera as an optional feature.

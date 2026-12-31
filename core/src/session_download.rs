@@ -178,8 +178,16 @@ impl Session {
             .map_err(|error| error.to_string())?;
         let done = download.done + bytes.len() as u64;
         // A piece without a byte would be asked for again and again.
-        let whole = done >= piece.size_bytes;
-        if piece.offset != download.done || (bytes.is_empty() && !whole) {
+        let whole = done == piece.size_bytes;
+        if piece.offset != download.done
+            || done > piece.size_bytes
+            || download.size.is_some_and(|size| size != piece.size_bytes)
+            || download
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot != &piece.snapshot)
+            || (bytes.is_empty() && !whole)
+        {
             return Err(Failure::Malformed("offset".into()).to_string());
         }
         download
@@ -266,7 +274,12 @@ mod tests {
     fn a_broken_or_huge_file_leaves_nothing_behind() {
         let folder = Folder::new("broken");
         let mut session = ready();
-        for (offset, size, bytes) in [(3, 8, &b"abc"[..]), (0, 8, b""), (0, MAX_DOWNLOAD + 1, b"a")] {
+        for (offset, size, bytes) in [
+            (3, 8, &b"abc"[..]),
+            (0, 8, b""),
+            (0, MAX_DOWNLOAD + 1, b"a"),
+            (0, 2, b"abc"),
+        ] {
             session.take_outbox();
             session.download_file("/w", "a.bin", &folder.0).unwrap();
             let (id, _) = asked(&mut session);
@@ -274,6 +287,13 @@ mod tests {
             assert!(session.take_downloaded().unwrap().is_err());
             assert!(!folder.0.join("a.bin").exists());
         }
+        session.download_file("/w", "a.bin", &folder.0).unwrap();
+        let (id, _) = asked(&mut session);
+        piece(&mut session, id, 0, 8, b"abc");
+        let (id, _) = asked(&mut session);
+        piece(&mut session, id, 3, 6, b"def");
+        assert!(session.take_downloaded().unwrap().is_err());
+        assert!(!folder.0.join("a.bin").exists());
         // The host lost the connection, or the file changed on it.
         session.take_outbox();
         session.download_file("/w", "a.bin", &folder.0).unwrap();

@@ -160,6 +160,10 @@ impl App {
             .map(|session| session.download_file(cwd, path, &folder));
         if matches!(asked, Some(Ok(()))) {
             self.taking = Some((how, 0));
+            if how == Take::Play {
+                self.state
+                    .progress(tr!("正在从电脑取回视频…", "Fetching video…").to_owned());
+            }
         }
         self.report(asked);
     }
